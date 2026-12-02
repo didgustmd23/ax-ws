@@ -11,7 +11,9 @@ from ax_c4.c4_state_machine import (  # noqa: E402
     C4StateMachine,
     ExecutionResult,
     GoalSnapshot,
+    HoldStateTracker,
     LeaseGrant,
+    PeerTaskSnapshot,
 )
 
 
@@ -29,6 +31,7 @@ def make_goal(**changes):
         attempt_index=0,
         task_id="task-1",
         assignment_generation=1,
+        transfer_id="xfer-1",
         object_id="box-1",
         operation=C4StateMachine.PICK,
         peer_robot_id="",
@@ -93,9 +96,18 @@ class C4StateMachineTests(unittest.TestCase):
         wrong = LeaseGrant("r", "other-goal", "exec-1", 1, True, 1.0)
         check = self.machine.set_lease(execution.goal.execution_id, wrong, 0.0)
         self.assertEqual(check.reason_code, "GOAL_MISMATCH")
-        expired = LeaseGrant("r", execution.goal.goal_id, "exec-1", 1, True, 0.1)
+        expired = LeaseGrant("r", execution.goal.goal_id, "exec-1", 1, True, 0.0)
         check = self.machine.set_lease(execution.goal.execution_id, expired, 0.1)
         self.assertEqual(check.reason_code, "LEASE_EXPIRED")
+
+    def test_lease_duration_is_checked_against_zero_not_monotonic_timestamp(self):
+        execution, _, validation = self.machine.accept(make_goal())
+        self.assertTrue(validation.ok)
+        grant = LeaseGrant(
+            "request", execution.goal.goal_id, execution.goal.execution_id,
+            1, True, 1.5)
+        self.assertTrue(self.machine.set_lease(
+            execution.goal.execution_id, grant, 123456.789).ok)
 
     def test_runtime_budget_timeout_is_blocked(self):
         execution = self.accepted()
@@ -189,6 +201,58 @@ class C4StateMachineTests(unittest.TestCase):
         self.assertTrue(validation.ok)
         self.assertIsNone(_)
         self.assertEqual(cached, result)
+
+    def test_hold_state_republishes_at_10hz_without_revision_change(self):
+        tracker = HoldStateTracker()
+        first = tracker.update("box-1", C4StateMachine.HELD, "ATTACH_SIGNAL", 0.0)
+        samples = [tracker.current(i / 10) for i in range(1, 6)]
+        self.assertEqual(len(samples), 5)
+        self.assertTrue(all(sample.valid for sample in samples))
+        self.assertTrue(all(sample.revision == first.revision for sample in samples))
+
+    def test_hold_state_revision_changes_only_when_content_changes(self):
+        tracker = HoldStateTracker()
+        held = tracker.update("box-1", C4StateMachine.HELD, "ATTACH_SIGNAL", 0.0)
+        repeated = tracker.update("box-1", C4StateMachine.HELD, "ATTACH_SIGNAL", 0.1)
+        refreshed = tracker.update("box-1", C4StateMachine.HELD, "NEW_EVIDENCE", 0.2)
+        released = tracker.update("box-1", C4StateMachine.RELEASED, "RELEASE_SIGNAL", 0.2)
+        self.assertEqual(repeated.revision, held.revision)
+        self.assertEqual(refreshed.revision, held.revision)
+        self.assertEqual(released.revision, held.revision + 1)
+
+    def test_hold_state_session_change_resets_revision_and_expiry_is_unknown(self):
+        tracker = HoldStateTracker(session_id="session-1")
+        first = tracker.update("box-1", C4StateMachine.HELD, "ATTACH_SIGNAL", 0.0)
+        expired = tracker.current(0.51)
+        self.assertEqual(expired.state, C4StateMachine.UNKNOWN_HOLD)
+        self.assertFalse(expired.valid)
+        self.assertEqual(expired.revision, first.revision + 1)
+        tracker.begin_session("session-2")
+        self.assertIsNone(tracker.current(0.52))
+        next_session = tracker.update("box-1", C4StateMachine.RELEASED, "RELEASE_SIGNAL", 0.6)
+        self.assertEqual(next_session.revision, 1)
+
+    def test_mock_hold_evidence_is_not_valid_physical_evidence(self):
+        tracker = HoldStateTracker()
+        snapshot = tracker.update(
+            "box-1", C4StateMachine.HELD, "MOCK_ATTACH_STATE", 0.0,
+            evidence_valid=False)
+        self.assertEqual(snapshot.state, C4StateMachine.HELD)
+        self.assertFalse(snapshot.valid)
+
+    def test_peer_task_assignment_must_match(self):
+        goal = make_goal(peer_robot_id="robot_2", peer_verified=True)
+        task = PeerTaskSnapshot("task-1", "xfer-1", 1, "robot_1", "robot_2")
+        self.assertTrue(self.machine.validate_peer_task(goal, task).ok)
+        self.assertFalse(self.machine.validate_peer_task(
+            make_goal(peer_robot_id="robot_3", peer_verified=True), task).ok)
+
+    def test_peer_task_missing_or_expired_is_rejected(self):
+        goal = make_goal(peer_robot_id="robot_2", peer_verified=True)
+        self.assertFalse(self.machine.validate_peer_task(goal, None).ok)
+        expired = PeerTaskSnapshot(
+            "task-1", "xfer-1", 1, "robot_1", "robot_2", valid=False)
+        self.assertFalse(self.machine.validate_peer_task(goal, expired).ok)
 
 
 if __name__ == "__main__":

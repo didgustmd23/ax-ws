@@ -31,9 +31,21 @@ ros2 run ax_c4 manipulate_object_server --ros-args \
 않는다. 운영 모드에서는 계약에 정의된 궤적 제공자가 연결되지 않으면
 `TRAJECTORY_UNAVAILABLE` 또는 하위 노드 unavailable 오류로 종료한다.
 
+## D2 작업 상태 검증 범위
+
+C4는 `/ax/fleet/tasks`의 `GroupTaskList` 계약을 받아 작업 ID·인계 세대·상대
+로봇 배정·유효기간을 검증한다. 실제 ROS2 Action 검증에서는 계약 메시지를
+해당 운영 토픽에 주입하여, 일치하는 D2 작업은 허용하고 상대 로봇 불일치·정보
+없음·만료 상태는 거절하는 동작을 확인했다.
+
+위 검증은 D2 계약과 C4의 실제 Action 경계를 확인하기 위한 테스트용 계약 메시지
+하네스 기반이다. 현재 개발 D2의 `/ax/dev` 토픽을 실제 운영 D2가 발행하는
+`/ax/fleet/tasks`에 연결한 종단 운영 연동까지 완료했다는 뜻은 아니다.
+
 ## 구현 상태
 
 - 구현: Goal 검증, PICK/PLACE 상태 흐름, 중복·lease·예산·취소 처리,
-  A4 Action/A2 Service 연결 골격, AttachState 검증, ToolHoldState 발행
-- 미연동: C2/C3 후보 검증·IK·충돌 회피, 실제 A3 lease 서버, 실제 A2/A4
-  종단 실행, D2 작업 상태·D4 예산 원장
+  A4 Action/A2 Service 연결 골격, AttachState 검증, ToolHoldState 발행,
+  D2 작업 상태의 계약 기반 상대 로봇 검증
+- 미연동 또는 미검증: C2/C3 후보 검증·IK·충돌 회피, 실제 A3 lease 서버,
+  실제 A2/A4 종단 실행, 실제 운영 D2 publisher와의 종단 연결, D4 예산 원장

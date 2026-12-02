@@ -59,6 +59,7 @@ class GoalSnapshot:
     attempt_index: int
     task_id: str
     assignment_generation: int
+    transfer_id: str
     object_id: str
     operation: int
     peer_robot_id: str
@@ -137,6 +138,86 @@ class Validation:
     detail: str = ""
 
 
+@dataclass(frozen=True)
+class PeerTaskSnapshot:
+    """D2가 발행한 상대 로봇 대조에 필요한 작업 snapshot."""
+
+    task_id: str
+    transfer_id: str
+    assignment_generation: int
+    manipulator_robot_id: str
+    transporter_robot_id: str
+    valid: bool = True
+
+
+@dataclass(frozen=True)
+class HoldStateSnapshot:
+    """C4가 D2에 재발행할 보유 상태와 계약 metadata의 상태 부분."""
+
+    object_id: str
+    state: int
+    evidence: str
+    valid: bool
+    revision: int
+    confirmed_at_s: float
+
+
+class HoldStateTracker:
+    """보유 상태의 revision과 10 Hz 재발행 수명을 관리한다.
+
+    revision은 발행 시각이나 실행 예산과 무관하게 상태 내용이 바뀔 때만
+    증가한다. 만료는 유효한 상태에서 UNKNOWN으로의 상태 변화로 기록한다.
+    """
+
+    def __init__(self, ttl_s: float = 0.5, session_id: str = ""):
+        if not math.isfinite(ttl_s) or ttl_s <= 0:
+            raise ValueError("hold state TTL must be positive and finite")
+        self.ttl_s = ttl_s
+        self.session_id = session_id
+        self.revision = 0
+        self._current: HoldStateSnapshot | None = None
+
+    def begin_session(self, session_id: str) -> None:
+        """새 생산자 세션을 시작하고 revision 비교를 새로 시작한다."""
+
+        if session_id == self.session_id:
+            return
+        self.session_id = session_id
+        self.revision = 0
+        self._current = None
+
+    def update(
+        self, object_id: str, state: int, evidence: str, now_s: float,
+        *, evidence_valid: bool = True,
+    ) -> HoldStateSnapshot:
+        """새 판정 결과를 반영하고, 내용이 바뀐 경우에만 revision을 올린다."""
+
+        valid = evidence_valid and state in (1, 2) and bool(evidence)
+        if not valid:
+            state = state if evidence else 0
+            evidence = evidence or "HOLD_STATE_UNKNOWN"
+        previous = self._current
+        content = (object_id, state)
+        previous_content = None if previous is None else (
+            previous.object_id, previous.state)
+        if content != previous_content:
+            self.revision += 1
+        self._current = HoldStateSnapshot(
+            object_id, state, evidence, valid, self.revision, now_s)
+        return self._current
+
+    def current(self, now_s: float) -> HoldStateSnapshot | None:
+        """현재 상태를 반환하고, 0.5초를 넘긴 유효 상태는 UNKNOWN으로 만든다."""
+
+        if self._current is None:
+            return None
+        if (self._current.valid
+                and now_s - self._current.confirmed_at_s > self.ttl_s):
+            return self.update(
+                self._current.object_id, 0, "HOLD_STATE_STALE", now_s)
+        return self._current
+
+
 class C4StateMachine:
     """중복·lease·예산·취소를 결정하는 C4 핵심 상태 머신."""
 
@@ -204,6 +285,8 @@ class C4StateMachine:
             return Validation(False, "TF_STALE", "target pose timestamp is invalid")
         if goal.peer_robot_id == self.robot_id:
             return Validation(False, "PRECONDITION_FAILED", "peer robot cannot equal the executing robot")
+        if goal.peer_robot_id and not goal.transfer_id:
+            return Validation(False, "PRECONDITION_FAILED", "transfer_id is required for peer verification")
         if goal.peer_robot_id and not goal.peer_verified:
             return Validation(False, "PRECONDITION_FAILED", "peer assignment was not verified by D2 task state")
 
@@ -220,6 +303,31 @@ class C4StateMachine:
                 return Validation(False, "PERMISSION_DENIED", "execution_id is not allowed by budget")
             if not math.isfinite(budget.time_budget_s) or budget.time_budget_s <= 0:
                 return Validation(False, "BUDGET_EXHAUSTED", "budget time is invalid")
+        return Validation(True)
+
+    def validate_peer_task(
+        self, goal: GoalSnapshot, task: PeerTaskSnapshot | None,
+    ) -> Validation:
+        """D2 작업 snapshot으로 Goal의 상대 로봇 배정을 검증한다."""
+
+        if not goal.peer_robot_id:
+            return Validation(True)
+        if task is None or not task.valid:
+            return Validation(False, "PRECONDITION_FAILED", "D2 task state is unavailable or invalid")
+        if (
+            task.task_id != goal.task_id
+            or task.transfer_id != goal.transfer_id
+            or task.assignment_generation != goal.assignment_generation
+        ):
+            return Validation(False, "PRECONDITION_FAILED", "D2 task identity or assignment generation does not match")
+        if self.robot_id == task.manipulator_robot_id:
+            expected_peer = task.transporter_robot_id
+        elif self.robot_id == task.transporter_robot_id:
+            expected_peer = task.manipulator_robot_id
+        else:
+            return Validation(False, "PRECONDITION_FAILED", "C4 robot is not assigned to the D2 task")
+        if not expected_peer or goal.peer_robot_id != expected_peer:
+            return Validation(False, "PRECONDITION_FAILED", "peer robot does not match the D2 task assignment")
         return Validation(True)
 
     @staticmethod
@@ -294,7 +402,9 @@ class C4StateMachine:
             return Validation(False, grant.reason_code or "LEASE_EXPIRED", "A3 did not grant the lease")
         if grant.goal_id != execution.goal.goal_id or grant.execution_id != execution.goal.execution_id:
             return Validation(False, "GOAL_MISMATCH", "lease does not belong to this Goal")
-        if grant.lease_generation <= 0 or not math.isfinite(grant.lease_s) or grant.lease_s <= elapsed_s:
+        # lease_s는 grant를 받은 시점부터의 지속시간이며 elapsed_s는
+        # monotonic 기준의 절대 시각이다. 두 값을 직접 비교하지 않는다.
+        if grant.lease_generation <= 0 or not math.isfinite(grant.lease_s) or grant.lease_s <= 0:
             return Validation(False, "LEASE_EXPIRED", "lease is empty or already expired")
         execution.lease = grant
         execution.lease_started_at = elapsed_s

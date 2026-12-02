@@ -490,6 +490,73 @@ P1~P5를, **시험 1개월**(2026-12-28 ~ 2027-01-28)에 P6·P7을 둔다. 주�
   - W3 ROS 시험(`test_fixture_output_and_graph`)이 간헐적으로 실패한다.
   이 절은 개발 진행 기록이며 G2·종단 운반·통합 완료를 뜻하지 않는다.
 
+### W0 엄승연 D4 진행 — 2026-11-10
+
+- D4의 Python 계약 검사 기반을 만들었다. `common_contract.py`에서 `ax_interfaces` 메시지 schema와
+  표준 `Header/Time` 필드를 읽고, 필드 누락·추가, 자료형·정수 범위·ROS time의 nanosec 범위를 검사한다.
+- `make_execution_id()`로 `root_execution_id`, `step_key`, `operation`, `attempt_index`를 정규화해
+  실행 ID를 재생성하고, `RobotTaskStatus`의 schema version, robot ID, `derive-v1`, 실행 ID,
+  결과 상태·적재 상태·보유 상태·재관찰 필드를 검증하도록 했다.
+- `input_source.py`는 robot_1/robot_2의 A3 상태 토픽을 각각 구독하고 topic과 메시지의 `robot_id`가
+  다르면 전달하지 않는다. `d4_main.py`는 검증된 상태를 받아 최신 결과를 출력하고 원장에 저장한다.
+- `ledger.py`는 ROS timestamp와 수신 boottime을 함께 확인하고, 세션·revision 기준으로 이전 값,
+  중복 값, 같은 revision의 내용 변경을 구분해 SQLite의 latest/sessions/history에 기록한다.
+  유효하지 않은 초기 모의 대기는 `UNKNOWN`으로 취급해 실제 작업 이력으로 기록하지 않는다.
+- `test_d4_w0.py`로 정상 상태, 잘못된 계약, timestamp 만료, 중복 수신, 이전 revision, 세션 교체,
+  SQLite 최신성 판정을 확인했다.
+
+### W1 엄승연 A4·B4·D4 진행 — 2026-11-14
+
+- A4 `a4_supervisor_rules.py`에 `/clock` 관측과 RTF·일시정지·역행·범위 이탈 판정을 넣고,
+  입력 stream의 valid/fresh 상태, heartbeat, actuation 정지 확인, fault latch와 복구 조건을 하나의
+  안전 판단 흐름으로 묶었다. 정지 확인이 실제 actuation 상태로 증명되지 않으면 SAFE_STOP을 확정하지 않는다.
+- A4의 `clear_fault`는 시간 상태가 RUNNING이고, actuation이 실제 정지했으며, 원인이 해소되고,
+  local task와 peer/process stream이 최신일 때만 fault를 해제한다. `RestartLedger`로 컴포넌트별
+  재시작 횟수와 한도를 보존한다.
+- B4 `risk_rules.py`는 전방·후방 센서, localization, corridor, freshness를 분리해 검사하고,
+  센서 무효·stale·장애물·후방 위험을 UNKNOWN/STOP_REQUIRED 등 계약 reason code로 fail-closed 처리한다.
+  `b4_risk_node.py`는 입력을 ROS `SafetyState`로 변환하며 robot ID와 계약 metadata를 함께 채운다.
+- D4는 ROS 입력 경로와 namespace/package 구성을 정리하고, `publish_d4_w0_ros.py` 및 W1 검증 도구로
+  실제 메시지 수신·검증·원장 기록 경로를 확인했다. 관련 통합 검증·주석 기록은
+  `0218769`, `de9978f`, `aa1e597`, `0d5574b`에 남겼다.
+
+### W2 엄승연 A4·B4 진행 — 2026-11-22
+
+- A4/B4의 검증 가드를 보완해 잘못된 입력, stale observation, stop confirmation, launch 설정 오류가
+  안전 허용으로 이어지지 않도록 했다. `test_a4_stop_confirmation_ros.py`,
+  `test_b4_observation_validation.py`, `test_safety_launch_config.py`로 ROS 경로와 규칙을 확인했다.
+- B4 `battery_rules.py`에 `sensor_msgs/BatteryState`의 timestamp, present, percentage,
+  power-supply 상태를 검사하는 `valid/fresh` 판정을 추가하고, 정상·LOW·CRITICAL·UNKNOWN을
+  분리했다. `risk_rules.py`의 배터리 정책은 required 설정과 battery action level에 따라 기존 위험
+  판정을 보강하되, invalid/stale 입력은 마지막 정상값을 재사용하지 않고 UNKNOWN으로 차단한다.
+- Schema 2 `ActuationState`와 A4/B4 안전 경로를 연결하고 `test_b4_battery_rules.py`,
+  `test_b3_b4_battery_handoff.py`, `test_b3_b4_handoff_ros.py` 등으로 배터리 계약과 handoff를
+  확인했다. A4 gate와 B4 설명·주석은 `a9fdc44`·`031b97a`에서 현재 동작에 맞게 정리했다.
+
+### W3 엄승연 A4·C4 진행 — 2026-12-02
+
+- A4 `a4_supervisor_node.py`와 `a4_supervisor_rules.py`로 supervisor 진단을 구현했다. `/clock`을
+  기준으로 time validity를 판단하고, D2/D3/B3/B4 stream의 valid/fresh 상태·heartbeat·actuation
+  정지 상태를 반영해 fault, safe-stop, recovery, restart budget을 결정한다. A4 인계 게이트와
+  A4/B4 timer의 `STEADY_TIME` 전환은 각각 PR #85와 PR #86으로 `main`에 반영됐다.
+- C4 `c4_state_machine.py`에 `ManipulateObject` Goal snapshot, goal 형식·robot·ExecutionRef·TF
+  timestamp·budget 검증, duplicate execution 방지, lease 수명·renew/revoke, attempt 기록,
+  cancel/resync 및 PICK/PLACE 결과 상태를 구현했다.
+- C4의 `HoldStateTracker`는 보유 상태 내용이 바뀔 때만 revision을 증가시키고, 동일 상태는 10 Hz
+  재발행에서 revision을 유지한다. TTL이 지나면 UNKNOWN으로 전환한다. `manipulate_object_server.py`는
+  실제 AttachState의 object/robot, `meta.valid`, revision, `source_session_id`, ROS timestamp를
+  확인한 뒤에만 PICK/PLACE 결과를 확정하고, 모의 실행 결과는 `meta.valid=false`로 발행한다.
+- D2 연동은 최신 `GroupTaskList`의 session/revision과 valid/fresh 상태를 보관하고, task_id·transfer_id·
+  assignment_generation 및 manipulator/transporter와 C4의 상대 로봇이 일치할 때만 Goal을 허용한다.
+  상대 로봇 불일치, 작업 정보 없음, invalid 또는 만료 상태는 `PRECONDITION_FAILED`로 거절한다.
+- `2f3fcba`(PR #81)로 A4 감독 진단과 C4 기본 구현을 `main`에 반영했고, C4 3·4번 후속 수정은
+  `2c73c890`(PR #90)으로 별도 브랜치에 커밋·푸시했다. `test_c4_state_machine.py`와 실제
+  `test_c4_action_contract_ros.py`에서 D2 계약 배정, Action goal, hold_state 10 Hz·metadata,
+  모의 보유 결과 무효화를 확인했다.
+- 확인된 결과는 C4 단위 23개, D2 단위 55개, D2 ROS 3개, ROS 2 Jazzy build와 실제 C4 ROS2 Action
+  계약 검증 통과다. PR #90은 아직 팀 리뷰·`main` 병합 전이며, 실제 D2 운영 종단 연동과 Gazebo
+  종단 검증은 미완료다. 이 기록은 C4 계약·검증까지의 진행을 뜻하며 전체 C/D 운영 통합 완료를 뜻하지 않는다.
+
 ## A2 기본 제어·하중 시험 도구 상태 — 2026-11-04
 
 - 구현: 로봇별 ros2_control 구성(`ax_control/config`), 흡착 부착 플러그인·공구 노드(`ToolCommand`·`AttachState`, A3 lease·A4 `arm_allowed` 확인), 개발 시험 도구.

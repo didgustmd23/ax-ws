@@ -27,6 +27,7 @@ from ax_safety.a4.a4_supervisor_rules import (
     SupervisorState,
     TimeState,
 )
+from ax_safety.a4.control_anomaly import validate_actuation_observation
 
 
 TIME_STATES = {
@@ -59,6 +60,18 @@ class A4SupervisorNode(Node):
         ttl_s = float(self.declare_parameter("state_ttl_s", 0.5).value)
         max_restarts = int(self.declare_parameter("max_restart_attempts", 0).value)
         ledger_path = str(self.declare_parameter("restart_ledger_path", "").value)
+        required_components_value = self.declare_parameter(
+            "required_supervised_components", ""
+        ).value
+        # launch에서 쉼표로 전달한 문자열과 직접 설정한 문자열 배열을
+        # 모두 같은 tuple로 정규화한다. 빈 값은 감독 대상을 지정하지
+        # 않았다는 뜻이며, 그 경우 A4가 특정 팀원 노드를 추측하지 않는다.
+        if isinstance(required_components_value, str):
+            required_components = tuple(
+                item.strip() for item in required_components_value.split(",") if item.strip()
+            )
+        else:
+            required_components = tuple(required_components_value or ())
         self.auto_request_system_stop = bool(
             self.declare_parameter("request_system_safe_stop", False).value
         )
@@ -66,7 +79,8 @@ class A4SupervisorNode(Node):
         self.clock_monitor = ClockMonitor(window_s, pause_s, min_rtf, max_rtf)
         from ax_safety.a4.a4_supervisor_rules import RestartLedger
         self.rules = SafetySupervisorRules(
-            self.robot_id, max_restarts, RestartLedger(ledger_path), ttl_s
+            self.robot_id, max_restarts, RestartLedger(ledger_path), ttl_s,
+            required_components=required_components,
         )
         self._safe_stop_client = self.create_client(
             RequestSafeStop, "/ax/fleet/safe_stop/request"
@@ -129,9 +143,16 @@ class A4SupervisorNode(Node):
     def _on_actuation(self, message: ActuationState) -> None:
         """Schema 2의 실제 정지 결과를 감독 상태에 반영한다."""
         now = self._wall_now()
-        valid = bool(getattr(message.meta, "valid", False)) and message.robot_id == self.robot_id
+        # 이 검사는 Isolation Forest를 대신하지 않는다. 모델이 학습되기
+        # 전에도 A4가 잘못된 로봇·schema·속도값을 정상 관측으로 사용하지
+        # 않도록, 모델 입력으로 쓰기 전 계약 형식부터 fail-closed로 막는다.
+        verdict = validate_actuation_observation(message, self.robot_id)
+        valid = verdict.valid
         stopped = getattr(message, "state", ActuationState.UNKNOWN) == ActuationState.STOPPED
         self.rules.update_actuation(now, valid, stopped)
+        if not valid:
+            self._raise_fault("SENSOR_INVALID", verdict.reason, now)
+            return
         if self.rules.fault:
             self.rules.confirm_stop(now)
 
@@ -180,6 +201,10 @@ class A4SupervisorNode(Node):
         for name, stream in self.rules.streams.items():
             if name.startswith("process:") and not stream.fresh(now, self.rules.stream_ttl_s):
                 self._raise_fault("PEER_STATE_STALE", f"{name} stale", now)
+        for component in self.rules.missing_required_components(now):
+            # required_supervised_components에 명시된 프로세스가 heartbeat를
+            # 보내지 않으면 SROS2 권한이 있다고 가정하지 않고 감독을 중단한다.
+            self._raise_fault("PEER_STATE_STALE", f"process:{component} missing or stale", now)
         if now - self.last_clock_wall >= self.clock_monitor.pause_s:
             self._raise_fault("TIME_INVALID", "clock topic stale", now)
         if self.rules.fault:

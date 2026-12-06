@@ -3,14 +3,14 @@
 B3 김성민 담당의 통로·접근·작업대·대기 영역 장부와 통로 관측 발행 노드다. 다른 담당자의 지도·제어·허가 코드는 바꾸지 않는다.
 통로 허가·해제·정지 명령은 하지 않는다(D3·A4 소유). 이 패키지의 관측은 그 판단의 입력일 뿐이다.
 
-지도 교체에 따른 수정과 검증 한계는 [revision 2 연동 점검](../../docs/guides/KIM_REVISION2_INTEGRATION_2026-11-15.md)을 본다.
+이전 지도 검증 기록은 [revision 2 연동 점검](../../docs/guides/KIM_REVISION2_INTEGRATION_2026-11-15.md)을 본다.
 완료·모의·미검증 구분과 실제 승인 절차는 [B3/A3 공동 검증 기록](../../docs/guides/KIM_B3_A3_VALIDATION_2026-11-17.md)을 따른다.
 
 ## 파일과 의미
 
 - `config/ax_warehouse_regions.json`: 현재 기준 월드 `planned/ax_warehouse.world`(단색 보존 월드 `ax_warehouse_plain.world`와 구조 동일)의
-  개발용 영역이다. `frame_id` map, `map_revision` 2, **`approved=false`**(팀 확인 전).
-  두 월드의 영역 형상은 같지만 지도 revision 2 적용 근거는 현재 질감 월드만 있다.
+  개발용 영역이다. `frame_id` map, `map_revision` 3, **`approved=false`**(팀 확인 전).
+  두 월드의 영역 형상은 같지만 지도 revision 3 적용 근거는 현재 질감 월드만 있다.
   단색 월드는 B2 `applicable_worlds.yaml`에서 미확인 상태이므로 운영 적용을 주장하지 않는다.
   - `tools/generate_b3_regions.py`가 world SDF 형상에서 계산해 만든다(손으로 고치지 않는다. `--check`로 일치 확인).
   - 통로 `corridor_1~3`: SDF `corridor_<n>_wall_north/south` 안쪽 면(y)과 문 벽 `wall_*_door_section` 바깥 면(x ±4.2) 사이.
@@ -18,7 +18,7 @@ B3 김성민 담당의 통로·접근·작업대·대기 영역 장부와 통로
     `corridor_id`(소속 통로)와 `entry_heading_rad`(진입 방향: 서쪽 입구 0, 동쪽 입구 π)를 가진다.
   - 작업대 `station_src`·`station_dst`: SDF `source_pickup_zone`·`destination_unload_zone` 바닥 표시 상자.
   - 대기 지점 `wait_src`·`wait_dst`: B3 개발 제안 빈 바닥(접근 구역에서 0.8 m 이상). 안전 주차 승인이 아니다.
-  - world→map: 채택 지도 revision 2의 검증용 `T_world_map` 초기값 (−6.8, 0, 0)(map 원점 = robot_2 출발 자세).
+  - world→map: 채택 지도 revision 3의 검증용 `T_world_map` 초기값 (−6.8, 0, 0)(map 원점 = robot_2 출발 자세).
     `bounds`는 map, `world_bounds`는 world 좌표다. 최적 정합이나 지도 이미지 원점을 대신 사용하지 않았다.
     생성기는 B2 번호·초기 변환 변경을 검사해 불일치하면 재검증을 요구한다. 실제 TF·오차 검증과 승인은 별도다.
 - `config/ax_test_regions.json`: 빈 시험 월드의 논리 영역(실제 작업대 없음).
@@ -131,3 +131,29 @@ AX_1/AX_2 외곽, 통로 3개 양방향의 접근·최초 접촉·진입·완전
 접힌 팔·적재물 외곽, 통로 양방향 진입/이탈 시각을 기록해 확인한다. 기록에는 사용한 지도·영역·
 모델 해시, 경계 근처 지연과 오차, 불명/만료 시 UNKNOWN 전이, 관련 담당자의 검토 근거를 남긴다.
 영역 파일 승인과 D3 허가 정책 합의는 별개이며 현재 D3 발급 보류를 영역 승인으로 해제하지 않는다.
+
+## 2026-12-06 지도 revision 3 연결
+
+영역 파일과 B3/A3 팀 launch 기본값을 B2의 채택 revision 3에 맞췄다.
+생성 전 지도 번호, B2가 기록한 지도 작성 월드 SHA-256, 적용 목록의 현재 월드 항목,
+초기 T_world_map을 함께 대조한다. 통로·입구·완전 이탈의 SDF 기반 정적 경계 시험을 다시 수행했다.
+`approved=false`는 유지하며 통로 허가 정책도 바꾸지 않았다.
+
+이는 실제 TF 정합 검증이나 운영 승인이 아니다. B2가 기록한 초기 정합과 최적 정합의 y 약 5.7cm 차이,
+revision 3 AMCL 회귀와 실제 로봇 외곽 주행 확인은 공동 검증 대상이다.
+단색 월드의 영역 형상 계산은 통과해도 B2 applicable_worlds의 적용 보류를 해제하지 않는다.
+지도 번호가 다시 바뀌거나 현재 파일이 B2 적용 목록의 해시와 다르면 생성기는 재검증을 요구한다.
+
+## 2026-12-07 main의 작성·현재 월드 구분 연결
+
+지도 작성 당시의 `map_info.yaml`은 과거 실행 기록이므로 현재 파일 해시로 고쳐 쓰지 않는다.
+생성기는 `authored_world`의 이름·경로·해시와 지도 기록, 과거 적용 항목의 작성 커밋을 대조한다.
+별도로 현재 기준 월드가 `applicable_worlds`의 source_commit 없는 단일 항목에 정확한
+SHA-256으로 등록돼 있어야 한다. 작성 당시와 현재의 해시가 같아야 한다는 조건은 제거했다.
+주석이 바뀌었다는 이유만으로 임의의 새 해시를 허용하는 것이 아니라 B2의 등록 근거를 따른다.
+
+`build(world=...)`로 다른 파일을 넘겨도 해당 파일의 바이트를 검사한다. 적용 대기 중인
+단색 월드는 SDF 경계의 정적 비교만 수행하며 채택 지도용 영역 장부 생성은 거절한다.
+다른 월드·잘못된 작성 커밋·중복된 현재 항목·과거 항목만 남은 목록도 거절하는 회귀 검사를 추가했다.
+영역 파일 자체는 생성 결과와 같아 다시 쓰지 않았고 `approved=false`와 기존 좌표를 유지했다.
+실제 TF·주행·안전 승인은 이 근거 대조로 대체하지 않는다.

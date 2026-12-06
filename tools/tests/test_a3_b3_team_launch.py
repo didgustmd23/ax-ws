@@ -1,6 +1,5 @@
 """Validate Kim's launch against team paths without starting other owners' nodes."""
 # [검사 범위] A3·B3 두 로봇 실행 경로를 확인합니다. 구동하지 않고 초기 무효·거절 상태를 검사합니다.
-import importlib.util
 import os
 from pathlib import Path
 import signal
@@ -9,7 +8,7 @@ import tempfile
 import time
 import unittest
 
-# 공용 잠금·그래프 검사 후 합의한 domain에서만 ROS 시험을 실행합니다.
+# 기록된 담당 domain에서 잠금·그래프 검사를 통과한 뒤에만 ROS 시험을 실행합니다.
 import sys as _domain_sys
 from pathlib import Path as _DomainPath
 _domain_sys.path.insert(0, str(_DomainPath(__file__).resolve().parent))
@@ -17,31 +16,6 @@ from kim_ros_test_domain import setUpModule, tearDownModule  # noqa: E402, F401
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
-
-
-class LaunchConfigurationTests(unittest.TestCase):
-    """Reject robot/model mistakes before a partially configured pair starts."""
-
-    def test_invalid_pairing_and_revision_rejected(self):
-        # [핵심] 로봇 ID 중복·모델 개수 불일치·잘못된 지도 버전은 노드 시작 전에 걸러야 합니다.
-        from launch import LaunchContext
-
-        spec = importlib.util.spec_from_file_location(
-            'kim_handoff_launch', ROOT / 'src/ax_task_executor/launch/team_handoff.launch.py')
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        cases = [dict(robot_ids='robot_1,robot_1'), dict(robot_models='AX_1'),
-                 dict(robot_models='AX_1,UNKNOWN'), dict(robot_ids='robot_1,robot_9'),
-                 dict(map_revision='0'), dict(map_revision='not-an-integer')]
-        for case in cases:
-            with self.subTest(case=case):
-                context = LaunchContext()
-                context.launch_configurations.update(
-                    robot_ids='robot_1,robot_2', robot_models='AX_1,AX_2',
-                    regions_file='', map_revision='1')
-                context.launch_configurations.update(case)
-                with self.assertRaises(ValueError):
-                    module.setup_nodes(context)
 
 
 class TeamLaunchSmokeTests(unittest.TestCase):

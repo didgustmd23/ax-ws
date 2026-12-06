@@ -7,8 +7,9 @@ import sqlite3
 import threading
 import uuid
 
-from ax_grasp_planner.c2_handoff import prepare_c2_candidates
-from ax_interfaces.msg import CandidateSet, CandidateSetList, GraspCandidate
+from ax_grasp_planner.c2_handoff import C2HandoffResult, prepare_c2_candidates
+from ax_grasp_planner.c2_message_input import C2MessageInput
+from ax_interfaces.msg import CandidateSet, CandidateSetList, GraspCandidate, SurfaceObservation
 import rclpy
 from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
@@ -33,6 +34,13 @@ class CandidatePublisher(Node):
         self._plan_lock = threading.RLock()
         self._ensure_history()
         self.previous_content = None
+        # 새 계약의 C2 입력을 기존 후보 판정에 연결한다. 작업 근거를 관측만으로 추정하지 않는다.
+        self.c2_input = C2MessageInput(self.robot_id)
+        self.last_c2_result = None
+        # C2는 EVENT reliable/depth50이다. 센서 QoS나 STATE 재발행으로 취급하지 않는다.
+        self.c2_subscription = self.create_subscription(
+            SurfaceObservation, f'/ax/{self.robot_id}/perception/surfaces',
+            self.on_c2_surface, QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE))
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                          durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.publisher = self.create_publisher(
@@ -45,6 +53,25 @@ class CandidatePublisher(Node):
         # 버전 확인과 저장을 묶어, 동시에 도착한 결과가 최신 후보를 덮어쓰지 않게 합니다.
         with self._plan_lock:
             self._accept_plan(plan)
+
+    def configure_c2_input(self, context_provider, message_adapter):
+        """상대의 관측과 내 작업 근거를 명시적으로 연결합니다."""
+        self.c2_input.configure(context_provider, message_adapter)
+
+    def on_c2_surface(self, message):
+        """C2 토픽을 받아 근거를 통과한 후보만 기존 게시 경로로 전달합니다."""
+        result = self.c2_input.handle(message, self.get_clock().now().nanoseconds)
+        self.last_c2_result = result
+        if result.ready:
+            try:
+                # 기존 TTL·버전·지문 검사를 우회하지 않는다.
+                self.publish_plan(result.plan)
+            except Exception as error:
+                self.last_c2_result = C2HandoffResult(
+                    None, ('C3_CANDIDATE_REJECTED',), result.stamp_ns, result.provenance)
+                self.get_logger().error(f'C2 candidate publish rejected: {error!r}')
+        elif self.c2_input.last_error:
+            self.get_logger().error(f'C2 message input held: {self.c2_input.last_error}')
 
     def publish_c2_result(self, adapted, constraints, now_ns, *,
                           reachability=None, collision=None):

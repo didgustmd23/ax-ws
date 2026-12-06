@@ -117,17 +117,24 @@ class WarehouseRegionTests(unittest.TestCase):
     def kind(self, name):
         return [r for r in self.catalog['regions'] if r['kind'] == name]
 
-    # 파일이 생성기 결과와 같고, 단색 보존 월드에서 만들어도 같다(구조 동일).
+    # 저장 장부는 현재 기준 월드와 같고 단색 월드 경계는 별도 정적 계산으로 비교한다.
     def test_file_matches_generator_and_plain_world(self):
         # [핵심] 영역 파일을 임의로 바꾸지 않았는지 생성기 결과와 기준 월드에 대조합니다.
         self.assertEqual(json.loads(WAREHOUSE.read_text(encoding='utf-8')), gen.build())
-        self.assertEqual(gen.build(PLAIN_WORLD)['regions'], gen.build()['regions'])
+        # 단색 월드는 B2 적용 대기다. 형상 비교는 허용해도 채택 지도용 장부 생성은 거절한다.
+        with self.assertRaisesRegex(ValueError, '월드 해시'):
+            gen.build(PLAIN_WORLD)
+        plain, current = gen.model_boxes(PLAIN_WORLD), gen.model_boxes()
+        for number in (1, 2, 3):
+            self.assertEqual(gen.corridor_world(plain, number), gen.corridor_world(current, number))
+        for model in gen.STATIONS.values():
+            self.assertEqual(gen.box_bounds(plain[model]), gen.box_bounds(current[model]))
 
     # 미승인·개발용 표시, 현재 채택 지도 번호, 기준 월드 이름
     def test_development_flags(self):
         self.assertFalse(self.catalog['approved'])
         self.assertIn('DEVELOPMENT_ONLY', self.catalog['reason'])
-        self.assertEqual((self.catalog['frame_id'], self.catalog['map_revision']), ('map', 2))
+        self.assertEqual((self.catalog['frame_id'], self.catalog['map_revision']), ('map', 3))
         self.assertEqual(self.catalog['world'], 'planned/ax_warehouse.world')
 
     # world→map 변환이 채택 지도 README의 T_world_map 초기값과 같고, 모든 영역이 그 규칙을 따른다.

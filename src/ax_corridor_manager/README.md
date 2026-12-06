@@ -195,3 +195,14 @@ REGIONS_NOT_APPROVED였다. 빈 owner가 물리 비점유를 확정하는 것은
 현장·실제 Gazebo 주행으로 경계를 검증하기 전 승인값을 바꾸지 않았다.
 근거는 로컬 docs/reports/lease_corridor_review_20261127/gazebo_configured/summary.json,
 b3_outside_fixture_20261127.json과 해당 ROS 시험 로그에 보존했다.
+
+## 2026-12-06 D2 입력 호환성
+
+새 D2 개발 launch의 출력 `/ax/dev/d2_live/fleet_tasks`는 기존 fleet_tasks_topic 인자로 선택할 수 있다.
+내 D3가 해당 형식의 세션·순서·신선도와 실제 배정 필드를 읽는 경로는 유지한다.
+입력 선택은 배정 승인이나 운영 허가가 아니다. 개발 입력을 운영 Topic에 재발행하지 않는다.
+예: `ros2 launch ax_task_executor team_handoff.launch.py with_w3:=true fleet_tasks_topic:=/ax/dev/d2_live/fleet_tasks`.
+이 명령은 상대 D2 노드를 시작하지 않는다. 양쪽의 ROS 시계와 입력 경로를 맞춰야 한다.
+D2의 현재 개발 카탈로그가 revision 2이고 내 B3가 3인 사실을 감추거나 상대 설정을 변경하지 않았다.
+GroupTaskStatus에는 map_revision이 없어 이 작업 목록만으로 등록 지점의 지도 정합을 검증할 수 없다.
+운영 연결 전 D2 담당의 카탈로그 재검증과 실제 D4 배정 확인이 필요하며 허가 정책 보류는 유지한다.

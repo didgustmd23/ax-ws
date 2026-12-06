@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 
 import rclpy
 from rclpy.action import ActionServer, GoalResponse, CancelResponse
@@ -234,15 +235,45 @@ def main():
                 adapter.close()
                 adapter = NavigationClient(client_node, 'robot_1', restart_db)
                 until(adapter.client.server_is_ready)
-                adapter.reconcile(orphan_id)
-                until(lambda: adapter.ledger.get(orphan_id)['state'] == 'ARRIVED')
+                reconciled = adapter.reconcile(orphan_id)
+                until(reconciled.done)
+                assert adapter.get_execution(orphan_id)['state'] == 'ARRIVED'
+                assert adapter.last_reconcile(orphan_id)['outcome'] == 'RECONCILED'
                 assert received.count(orphan['goal_uuid']) == 1
+
+                # A saved goal absent from Nav2 returns STATUS_UNKNOWN.
+                missing_id = 'transport-result-unknown'
+                missing, created = adapter.ledger.reserve(robot='robot_2',
+                    **(request | dict(execution_id=missing_id)))
+                assert created
+                adapter.ledger.transition(missing_id, 'PREPARED', 'SENDING')
+                adapter.close()
+                adapter = NavigationClient(client_node, 'robot_2', restart_db)
+                unknown = NavigateToPose.Impl.GetResultService.Response()
+                answer = Future()
+                with patch.object(adapter.result_service, 'service_is_ready', return_value=True), \
+                        patch.object(adapter.result_service, 'call_async', side_effect=[answer, Future(), Future()]):
+                    completion = adapter.reconcile(missing_id)
+                    answer.set_result(unknown)
+                    until(completion.done)
+                    assert adapter.last_reconcile(missing_id)['outcome'] == 'RECONCILE_INCONCLUSIVE'
+                    completion = adapter.reconcile(missing_id, timeout_s=.06)
+                    until(completion.done)
+                    assert adapter.last_reconcile(missing_id)['outcome'] == 'RECONCILE_TIMEOUT'
+                    completion = adapter.reconcile(missing_id)
+                    assert adapter.abandon_reconciliation() and completion.done()
+                    assert adapter.last_reconcile(missing_id)['outcome'] == 'RECONCILE_ABANDONED'
+                assert adapter.get_execution(missing_id)['state'] == 'SENDING'
+                assert adapter.get_execution(missing_id)['goal_uuid'] == missing['goal_uuid']
+                adapter.close()
+                adapter = NavigationClient(client_node, 'robot_2', restart_db)
+                assert adapter.last_reconcile(missing_id)['outcome'] == 'RECONCILE_ABANDONED'
                 print(json.dumps(dict(fake_nav2=True, uuid_match=True, arrival=True,
                     post_arrival_stop_and_expiry=True, retired_and_invalid_stop_rejected=True,
                     conflicting_stop_revision_rejected=True,
                     duplicate_not_sent=True, rejection=True, lost_cancels=True,
                     retry_requires_stop_drive_release=True, approved_retry_arrived_and_stopped=True,
-                    persisted_uuid_reconciled_without_replay=True,
+                    persisted_uuid_reconciled_without_replay=True, reconciliation_timeout_and_abandon=True,
                     expiry_cancels=expiry_results, recovery_stays_held=True,
                     actual_driving_tested=False)))
             finally:

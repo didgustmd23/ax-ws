@@ -12,6 +12,7 @@ from ax_interfaces.msg import ActuationState, LocalizationHealth
 from sensor_msgs.msg import LaserScan
 from rclpy.qos import qos_profile_sensor_data, QoSProfile, DurabilityPolicy
 from rclpy.clock import Clock, ClockType
+from rclpy.task import Future
 
 if __package__:
     from .navigation_execution import ExecutionLedger, NavigationExecution, RetryApproval
@@ -144,6 +145,10 @@ class NavigationClient:
                 and 0 <= self._boot() - received <= self.STOP_STATE_MAX_AGE_NS / 1e9)
 
     def _supervise(self):
+        if self.pending_reconciliation is not None:
+            _, _, _, deadline = self.pending_reconciliation
+            if self._boot() >= deadline:
+                self._end_reconciliation('RECONCILE_TIMEOUT')
         self._stop_clock()
         if not self.current:
             return
@@ -208,8 +213,16 @@ class NavigationClient:
         row = self.ledger.get(execution_id)
         return row if row is not None and row['robot'] == self.robot else None
 
-    def reconcile(self, execution_id):
+    def last_reconcile(self, execution_id):
+        """Read the last completed reconciliation without changing execution state."""
+        if self.get_execution(execution_id) is None:
+            return None
+        return self.ledger.last_reconciliation(execution_id)
+
+    def reconcile(self, execution_id, *, timeout_s=10.0):
         """Ask Nav2 for the result of a persisted UUID. Never recreates a goal."""
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError('Reconciliation timeout must be finite and positive')
         row = self.get_execution(execution_id)
         if not row or row['state'] in ('PREPARED', 'REJECTED'):
             raise ValueError('No owned, possibly accepted goal to reconcile')
@@ -222,13 +235,41 @@ class NavigationClient:
             raise RuntimeError('Nav2 GetResult service unavailable')
         request = NavigateToPose.Impl.GetResultService.Request()
         request.goal_id = UUID(uuid=list(bytes.fromhex(row['goal_uuid'])))
+        deadline = self._boot() + timeout_s
         future = self.result_service.call_async(request)
-        self.pending_reconciliation = future
-        future.add_done_callback(lambda done: self._reconciled(execution_id, done))
-        return future
+        completion = Future()
+        self.pending_reconciliation = (execution_id, future, completion, deadline)
+        future.add_done_callback(self._reconciled)
+        return completion
 
-    def _reconciled(self, key, future):
+    def abandon_reconciliation(self):
+        """Stop waiting for GetResult. The goal and its reservation stay intact."""
+        return self._end_reconciliation('RECONCILE_ABANDONED')
+
+    def _end_reconciliation(self, outcome):
+        if self.pending_reconciliation is None:
+            return False
+        key, future, completion, _ = self.pending_reconciliation
         self.pending_reconciliation = None
+        self.result_service.remove_pending_request(future)
+        future.cancel()
+        self._complete_reconciliation(key, completion, outcome)
+        return True
+
+    def _complete_reconciliation(self, key, completion, outcome, detail='', response=None):
+        try:
+            self.ledger.record_reconciliation(key, outcome, detail)
+        except Exception as error:
+            completion.set_exception(error)
+            raise
+        completion.set_result(response)
+
+    def _reconciled(self, future):
+        if self.pending_reconciliation is None or self.pending_reconciliation[1] is not future:
+            return
+        key, _, completion, _ = self.pending_reconciliation
+        self.pending_reconciliation = None
+        response = None
         try:
             response = future.result()
             self.ledger.record_result(key, response.status, reconciled=True,
@@ -239,6 +280,10 @@ class NavigationClient:
                 self._record_terminal_time(key)
         except Exception as error:
             self.node.get_logger().warning('D1 reconciliation inconclusive: ' + str(error))
+            self._complete_reconciliation(key, completion, 'RECONCILE_INCONCLUSIVE', str(error),
+                                          response=response)
+        else:
+            self._complete_reconciliation(key, completion, 'RECONCILED', response=response)
 
     def _record_terminal_time(self, key):
         now = self._stop_clock()
@@ -322,9 +367,7 @@ class NavigationClient:
             self._unknown(key, error)
 
     def close(self):
-        if self.pending_reconciliation is not None:
-            self.result_service.remove_pending_request(self.pending_reconciliation)
-            self.pending_reconciliation = None
+        self.abandon_reconciliation()
         self.node.destroy_client(self.result_service)
         self.node.destroy_timer(self.timer)
         for subscription in self.subscriptions:

@@ -9,6 +9,9 @@ D2가 제공한 ROS 노드를 executor에서 spin하고 D1 원장은 이전과 �
   기록이 없거나 다른 로봇의 실행이면 `None`이다. 조회는 목표를 재전송하지 않는다.
 - 미확정 기록은 `reconcile(execution_id)`로 기존 UUID의 Nav2 결과 조회를 시작하고, executor가 처리한 뒤
   `get_execution`으로 상태를 다시 읽는다. D2는 같은 프로세스에서 이 API로 결과를 가져올 수 있다.
+  기본 대기 한도는 단조 시계 10초이며, 격리 시험에서 `timeout_s`를 넘겨 비교할 수 있다.
+  `last_reconcile(execution_id)`는 마지막 조회의 결과를 원장에서 읽고, `abandon_reconciliation()`은
+  답변 대기를 끝낸다. 시간 초과나 포기 뒤에도 목표 상태·UUID와 실행 예약을 유지한다.
 - 현재 지원 ID는 모델·Nav2 런치와 동일한 `robot_1`~`robot_4`다. 추가 로봇은 모델 역할·런치·운영 등록을
   함께 연결한 후 지원 목록을 확장한다.
 

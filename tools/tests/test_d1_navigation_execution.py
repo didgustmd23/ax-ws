@@ -3,6 +3,9 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parents[2] / 'src/ax_navigation/scripts/navigation_execution.py'
 spec = importlib.util.spec_from_file_location('navigation_execution', SOURCE)
@@ -77,8 +80,9 @@ class NavigationExecutionTest(unittest.TestCase):
         self.manager.cancel(key, lambda row: None)
         self.manager.cancel_response(key, False)
         self.assertEqual(self.ledger.get(key)['state'], 'ACTIVE')
-        self.manager.result(key, 6)
+        self.manager.result(key, 6, error_code=42, error_msg='planner timed out')
         self.assertEqual(self.ledger.get(key)['state'], 'ABORTED')
+        self.assertIn('planner timed out', self.ledger.get(key)['detail'])
 
     def test_invalid_goal_does_not_reserve(self):
         with self.assertRaises(ValueError):
@@ -88,6 +92,130 @@ class NavigationExecutionTest(unittest.TestCase):
     def test_prepared_crash_is_not_resent(self):
         self.ledger.reserve(**self.request)
         self.manager.submit(lambda row: self.fail('resent'), **self.request)
+
+    def approval(self, **override):
+        release = SimpleNamespace(state=3, RELEASED=3, hold_id='release-1',
+                                  scope_robot_ids=['robot_1'], recovery_context_id='context')
+        grant = SimpleNamespace(kind='NAV_RETRY', recovery_context_id='context',
+            budget_grant_id='budget-1', allowed_execution_ids=['retry-1', 'retry-2'],
+            granted_attempts=2, time_budget_s=10.)
+        return module.RetryApproval.from_dispatch('robot_1', self.request['execution_id'],
+            override.get('release', release), override.get('grant', grant), 110.)
+
+    def submit_retry(self, approval, *, key='retry-1', boot=100., send=None, **changes):
+        with patch.object(module.time, 'clock_gettime', return_value=boot, create=True), \
+             patch.object(module.time, 'CLOCK_BOOTTIME', 7, create=True), \
+             patch.object(module.Path, 'read_text', return_value='test-boot'):
+            return self.manager.submit(send or (lambda row: None), retry=approval,
+                **(self.request | dict(execution_id=key) | changes))
+
+    def test_retry_rejects_unrelated_release_and_grant(self):
+        release = SimpleNamespace(state=1, RELEASED=3, hold_id='release-1',
+                                  scope_robot_ids=['robot_1'], recovery_context_id='context')
+        for field, value in [('state', 1), ('hold_id', ''), ('scope_robot_ids', ['robot_2']),
+                             ('recovery_context_id', 'other-context')]:
+            invalid = SimpleNamespace(**(vars(release) | dict(state=3) | {field: value}))
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.approval(release=invalid)
+        grant = SimpleNamespace(kind='NAV_RETRY', recovery_context_id='context',
+            budget_grant_id='budget-1', allowed_execution_ids=['retry-1'],
+            granted_attempts=1, time_budget_s=5.)
+        for field, value in [('kind', 'RECOVERY_MOVE'), ('granted_attempts', 0),
+                             ('allowed_execution_ids', []), ('time_budget_s', float('inf'))]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.approval(grant=SimpleNamespace(**(vars(grant) | {field: value})))
+
+    def test_retry_cannot_skip_terminal_assignment_goal_or_deadline(self):
+        key = self.start()
+        approval = self.approval()
+        self.ledger.hold('robot_1', key, 'LOCALIZATION_INVALID')
+        with self.assertRaises(ValueError):
+            self.submit_retry(approval)
+        self.manager.result(key, 5)
+        for change in (dict(assignment_generation=2), dict(x=3.), dict(key='ungranted'), dict(boot=110.)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.submit_retry(approval, **change)
+        self.assertEqual(self.ledger.held('robot_1')['reason'], 'LOCALIZATION_INVALID')
+        self.assertIsNone(self.ledger.get('retry-1'))
+
+    def test_explicit_retry_record_survives_restart_and_duplicate(self):
+        key = self.start()
+        self.manager.result(key, 6)
+        with self.assertRaises(ValueError):
+            self.manager.submit(lambda row: self.fail('ordinary bypass'),
+                **(self.request | dict(execution_id='unreserved')))
+        approval = self.approval()
+        sent = []
+        row = self.submit_retry(approval, send=lambda item: sent.append(item['goal_uuid']))
+        self.assertNotEqual(row['goal_uuid'], self.ledger.get(key)['goal_uuid'])
+        self.ledger.close()
+        self.ledger = module.ExecutionLedger(self.path)
+        self.manager = module.NavigationExecution(self.ledger)
+        self.assertIsNone(self.ledger.held('robot_1'))
+        same = self.submit_retry(approval, send=lambda item: self.fail('duplicate after restart'))
+        self.assertEqual(sent, [same['goal_uuid']])
+
+    def test_existing_w3_aborted_route_is_held_on_reopen(self):
+        key = self.start()
+        # W3 stored the terminal status without inserting a hold on Nav2 failure.
+        self.ledger.transition(key, 'ACTIVE', 'ABORTED', 'NAV2_STATUS_6')
+        self.ledger.close()
+        self.ledger = module.ExecutionLedger(self.path)
+        self.assertEqual(self.ledger.held('robot_1')['execution_id'], key)
+
+    def test_failed_reservation_restores_hold_and_budget_atomically(self):
+        self.manager.result(self.start(), 6)
+        self.ledger.db.execute("""CREATE TEMP TRIGGER fail_retry_insert BEFORE INSERT ON executions
+            BEGIN SELECT RAISE(ABORT, 'injected failure'); END""")
+        with self.assertRaisesRegex(module.sqlite3.IntegrityError, 'injected failure'):
+            self.submit_retry(self.approval())
+        self.assertEqual(self.ledger.held('robot_1')['reason'], 'NAV2_ABORTED')
+        self.assertIsNone(self.ledger.retry_deadline('retry-1'))
+        self.ledger.db.execute('DROP TRIGGER fail_retry_insert')
+        self.assertEqual(self.submit_retry(self.approval())['state'], 'SENDING')
+
+    def test_rejected_retry_keeps_hold_and_does_not_refund_attempt(self):
+        key = self.start()
+        self.manager.result(key, 6)
+        approval = replace(self.approval(), attempts=1)
+        self.submit_retry(approval)
+        self.manager.accepted('retry-1', False)
+        self.assertEqual(self.ledger.held('robot_1')['reason'], 'NAV2_RETRY_REJECTED')
+        with self.assertRaisesRegex(ValueError, 'exhausted'):
+            self.submit_retry(replace(approval, previous_id='retry-1', hold_id='release-2'),
+                              key='retry-2')
+
+    def test_consumed_grant_and_reissued_deadline_cannot_authorize_again(self):
+        key = self.start()
+        self.manager.result(key, 6)
+        approval = self.approval()
+        self.submit_retry(approval)
+        self.manager.accepted('retry-1', True)
+        self.manager.result('retry-1', 6)
+        next_approval = replace(approval, previous_id='retry-1')
+        with self.assertRaisesRegex(ValueError, 'release was already used'):
+            self.submit_retry(next_approval, key='retry-2')
+        next_approval = replace(next_approval, hold_id='release-2', deadline=500.)
+        with self.assertRaisesRegex(ValueError, 'expired'):
+            self.submit_retry(next_approval, key='retry-2', boot=111.)
+        with self.assertRaisesRegex(ValueError, 'terms'):
+            self.submit_retry(replace(next_approval, attempts=3), key='retry-2')
+        self.assertEqual(self.ledger.held('robot_1')['execution_id'], 'retry-1')
+
+    def test_lost_response_can_only_be_reconciled_by_terminal_result(self):
+        def fail(row):
+            raise RuntimeError('transport failed')
+        key = self.request['execution_id']
+        with self.assertRaises(RuntimeError):
+            self.manager.submit(fail, **self.request)
+        with self.assertRaises(ValueError):
+            self.ledger.record_result(key, 0, reconciled=True)
+        self.assertEqual(self.ledger.get(key)['state'], 'UNKNOWN')
+        self.ledger.record_result(key, 5, reconciled=True)
+        self.ledger.record_result(key, 5, reconciled=True)
+        self.assertEqual(self.ledger.held('robot_1')['execution_id'], key)
+        with self.assertRaises(ValueError):
+            self.ledger.record_result(key, 4, reconciled=True)
 
 
 if __name__ == '__main__':

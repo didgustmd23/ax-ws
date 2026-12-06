@@ -1,4 +1,40 @@
-# D1 Nav2 기본 구성 — W2
+# D1 Nav2 주행·정차·복구
+
+## D2 연동 API
+
+빌드 후 설치 환경을 source하면 `from ax_navigation.navigation_client import NavigationClient`로 가져올 수 있다.
+D2가 제공한 ROS 노드를 executor에서 spin하고 D1 원장은 이전과 같은 경로로 연다.
+
+- `get_execution(execution_id)`는 같은 로봇의 저장된 `goal_uuid`, `state`, `detail`을 포함한 실행 기록을 읽는다.
+  기록이 없거나 다른 로봇의 실행이면 `None`이다. 조회는 목표를 재전송하지 않는다.
+- 미확정 기록은 `reconcile(execution_id)`로 기존 UUID의 Nav2 결과 조회를 시작하고, executor가 처리한 뒤
+  `get_execution`으로 상태를 다시 읽는다. D2는 같은 프로세스에서 이 API로 결과를 가져올 수 있다.
+- 현재 지원 ID는 모델·Nav2 런치와 동일한 `robot_1`~`robot_4`다. 추가 로봇은 모델 역할·런치·운영 등록을
+  함께 연결한 후 지원 목록을 확장한다.
+
+## W6 대기 지점
+
+`ax_navigation.waiting_location.waiting_goal`은 D가 제공한 최신 `RegisteredLocation`의
+대기 용도, 가용 상태, 지도·지점 revision과 역할별 map 정차 자세를 대조한다.
+승인된 B3 영역과 로봇 footprint를 사용해 위치·방향 허용 오차를 포함한 전체 외곽이
+대기 구역 안에 들어가고 접근·통로·작업대 구역과 겹치지 않을 때 map 목표를 반환한다.
+D는 이 목표를 보내기 전에 최신 관측, 점유와 배정, 경로 및 필요한 허가를 확인한다.
+도착과 A4 정차는 기존 D1 API로 각각 확인한다. 저장소의 B3 개발 영역은 미승인 상태다.
+
+## W4 주행 복구
+
+입력 손실 또는 Nav2 실패 뒤 D1은 기존 goal의 종료와 새 A4 정지 표본을 확인한다.
+모든 재시도는 D가 해제한 보류와 위임한 `NAV_RETRY` 예산을 전제로 한다.
+
+- `NavigationClient.recovery_status(execution_id)`로 저장된 UUID, Action 결과, 입력 이상,
+  보류 원인, 종료 뒤 현재까지 유효한 정지·구동 허가를 읽는다.
+- 프로세스 재시작이나 응답 유실 뒤에는 `reconcile(execution_id)`가 저장된 UUID로 Nav2에
+  `GetResult`를 요청한다. 종료 결과를 확인할 수 없으면 실행은 미확정으로 남는다.
+- 신뢰된 D 호출자는 종료된 실행과 동일한 배정·지도 목표, 새 실행 ID, 해당 해제·예산 및
+  단조 시계 기한을 `retry(...)`로 전달한다. D1은 입력, A4 정지·주행 허가, 로컬 예산 사용 이력을
+  확인한 뒤 UUID를 예약한다. 운영 D2/D4 발급·호출 연결과 실제 주행 복구는 공동 시험 항목이다.
+
+[W4 시험 결과와 재현 방법](../../docs/evidence/w4_d1/README.md)
 
 ## W3 실행 관리 기반 — 2026-11-17
 
@@ -10,9 +46,8 @@
   이 모듈은 ID를 발급하거나 배정의 유효성을 승인하지 않는다.
 - 최초 전송 전에 인자·UUID·SENDING을 커밋한다. 같은 ID 재호출은 저장된 상태를 반환하며
   목표·배정 변경은 거절한다. 로봇별 미확정 실행이 있으면 다른 실행도 거절한다.
-- 전송 예외는 UNKNOWN으로 유지한다. 재시작 후 PREPARED/SENDING/ACTIVE/UNKNOWN을
-  자동 재전송하거나 새 UUID로 대체하지 않는다. 실제 Nav2 상태·배정과의 수동/상위 대조가 필요하다.
-  복원 조회·관리자 해제 API는 아직 제공하지 않는다.
+- 전송 예외는 UNKNOWN으로 유지한다. 재시작 뒤 송신 가능성이 있는 목표는 W4 복구 조회를 사용하며,
+  최초 예약만 남은 PREPARED는 상위 대조가 필요하다.
 - 수락 거절·ABORTED·CANCELED·ARRIVED를 저장한다. 취소 응답 수락만으로 CANCELED로 만들지 않는다.
   ARRIVED는 Nav2 성공이며 실제 정차·조작 가능 상태를 뜻하지 않는다.
 - `stopped_after_arrival(execution_id)`는 현재 실행의 Nav2 도착 시각 이후에 발행·수신한
@@ -53,8 +88,8 @@ NaN·음수·음의 무한대는 무효, 양의 무한대는 기존 costmap의 i
 - 입력 미준비 시 새 목표를 전송하지 않는다. 이동/수락 대기 중 문제가 생기면 첫 원인을
   로컬 holds 테이블에 저장한다. ACTIVE 목표에는 취소를 요청하고, 수락 대기 중이면
   수락 직후 취소한다. STEADY_TIME 50 ms 타이머는 sim time 정지 중에도 검사한다.
-- 입력 회복·Action 종료·프로세스 재시작으로 보류를 자동 해제하지 않는다.
-  보류 해제/재승인은 아직 상위 계약과 실제 상태 대조가 필요한 미구현 경계다.
+- 입력 회복·Action 종료·프로세스 재시작 뒤에도 보류를 유지한다.
+  상위 해제와 재승인을 받은 경우 위 W4 재시도 경로를 쓴다.
   취소 거절/통신 예외는 UNKNOWN으로 남기며 취소 요청만으로 정지했다고 선언하지 않는다.
 - 감시는 D1 취소 요청이며 A4 구동 차단을 대신하지 않는다. 실제 정차·정지 지연,
   WSL 호스트 절전 복귀 및 실제 B2/Gazebo 주행 시험은 미검증이다.
@@ -93,7 +128,7 @@ robot_3/4는 동일 역할의 개발 모델 외곽을 재사용하며, 이번 �
 - 각 LiDAR 관측의 갱신 기대 시간은 0.5 s다. 미갱신 시 costmap을 최신으로 간주하지 않는다.
 - 개발값: 선속도 0.15 m/s, 각속도 0.2 rad/s, 가속도 0.15 m/s²·0.2 rad/s²,
   목표 허용 오차 0.1 m·0.1 rad. 실제 정차 허용값이나 성능 검증값이 아니다.
-- A* Navfn + DWB footprint collision critic. 센서 높이 밖의 장애물·팔 자세·적재 안정성·통로 허가를 판정하지 않는다.
+- A* Navfn과 Regulated Pure Pursuit를 사용한다. 경로 추종기는 전진 기준 속도 0.15 m/s와 costmap footprint 충돌 예측을 사용한다. 센서 높이 밖의 장애물·팔 자세·적재 안정성·통로 허가는 별도 입력과 검증이 필요하다.
 - W2 BT는 경로 계산·추종만 연결한다. Spin/BackUp/자율 복구/강제 costmap 지우기는 추가하지 않았다.
 - 기본 `autostart=false`: 실제 입력과 A4 연결을 확인하기 전 주행 기능을 활성화하지 않는다.
   lifecycle manager의 자동 프로세스 재시작은 구성하지 않았다.
@@ -125,7 +160,7 @@ python3 tools/check_w2_navigation.py
 두 로봇에 ComputePathToPose만 요청하며 NavigateToPose·FollowPath·바퀴 명령은 보내지 않는다.
 확인 뒤 두 프로세스를 종료한다. 모의 입력을 실제 운용 domain에 섞지 않는다.
 
-결과: [W2 증거](../../docs/evidence/w2/). 실제 주행·정차 W3, 복구 W4와 G1은 미완료다.
+W2 기초 시험 결과는 [W2 증거](../../docs/evidence/w2/)에 있다. 이후 검증 범위는 위 W3·W4 기록을 따른다.
 
 2026-11-13 최신 AX_2 외곽으로 재검증했다. 두 로봇의 lifecycle 활성화와 각각 78 pose의 경로 계산,
 robot_2의 1.30 × 1.06 m footprint 적용, TwistStamped 출력 및 제어기 직접 발행자 부재를 확인했다.

@@ -8,26 +8,29 @@
 # 적용 근거가 확보된 월드만 applicable_worlds에 둔다. 근거가 부족한 월드는 pending_worlds에 사유와 함께 둔다.
 # 이전 상자 143개 월드(0e88885, 35a8c0ef…·9b5bb281…)는 이 지도와 동등하다고 등록하지 않는다(rev1 근거 월드, 상자 배치 다름).
 #
-# 아래 sha256은 tools/tests/test_map_applicable_worlds.py가 실제 월드 파일과 대조한다.
-# 월드가 바뀌어 시험이 실패하면 LiDAR 동등성을 다시 확인한 뒤에만 해시를 고친다.
+# source_commit이 있는 항목은 해당 커밋의 월드 바이트에만 적용한다.
+# 현재 실행 파일의 해시는 tools/tests/test_map_applicable_worlds.py가 대조한다.
 map_revision: 2
 authored_world:
-  # 지도를 작성한 월드(map_info.yaml world 절과 같은 바이트)
+  # 지도를 작성한 월드. source는 map_info.yaml의 code.git_commit 기준 경로다.
   launch_name: planned/ax_warehouse.world
   source: src/ax_description/worlds/planned/ax_warehouse.world
   sha256: 6c78d56ceacea586469b224813a2c990fd5ff81328d5db089eb8a075895c33f3
   mapping_session: log/b2_map_current/20261115_083857/run_d141/session_base_dir  # 작성 PC 기록, Git 제외
-  note: 최신 main(c365b03) 기준 월드. 이동 상자 2개는 LiDAR 평면 아래라 점유 없음(실재).
+  note: 작성 당시(c365b03) 기준 월드. 이동 상자 2개는 LiDAR 평면 아래라 점유 없음(실재).
 applicable_worlds:
   - launch_name: planned/ax_warehouse.world
     sha256: 6c78d56ceacea586469b224813a2c990fd5ff81328d5db089eb8a075895c33f3
-    basis: 지도를 작성하고 평가한 월드
+    source_commit: c365b037ce2dc9d6b52cbcf6792f8f694f4f3610
+    basis: 2026-11-15 지도를 작성하고 평가한 월드. 도착 창고 남쪽에 4번 선반이 있던 형상.
 pending_worlds:
-  # 선택 가능하지만 이 지도 적용 근거가 아직 부족한 월드(적용하지 않음)
-  - launch_name: planned/ax_warehouse_plain.world
-    sha256: 6cd3d46358ab8dd0d8a22773f75613793df813d85e6484b1275cd83aeeb8ba5c
+  - launch_name: planned/ax_warehouse.world
+    sha256: ef86285a0bf96f18b09d9f894e61fd98af53aa6df407f9d1ab090a9def2c053c
     reason: >-
-      revision 2 지도와의 LiDAR 관측 동등성을 직접 측정하지 않았다. 간접 근거만 있다:
-      make_textured_world.py --check 구조 차이 0(2026-11-15), 시설 101모델 collision·visual XML이 2026-11-12 LiDAR 동일
-      실측 쌍(35a8c0ef…·9b5bb281…)과 바이트 같음(log/b2_map_baseline_prep/20261115_093443/results/signature_*.json).
-      실측(같은 자세 앞·뒤 LiDAR 거리 대조) 뒤 applicable_worlds로 옮긴다.
+      도착 창고 남쪽 (19, -5.8) m의 4번 선반과 충돌 형상을 제거했다.
+      revision 2 지도에 남은 선반 점유와 새 월드의 LiDAR 관측·위치 추정을 재검증해야 한다.
+  - launch_name: planned/ax_warehouse_plain.world
+    sha256: 9ac2351fd4b28bd7e839462b7c4cffe20565c7264bbc87797d45dafeb0d26375
+    reason: >-
+      같은 4번 선반을 제거했다. 변경된 형상에서 revision 2 지도와의 정합 및
+      질감 월드와 단색 월드의 LiDAR 관측 동등성을 확인해야 한다.

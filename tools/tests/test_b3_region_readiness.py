@@ -20,6 +20,8 @@ class RegionReadinessTests(unittest.TestCase):
         before = path.read_bytes()
         report = readiness.audit()
         self.assertTrue(report['static_passed'])
+        self.assertCountEqual([row['name'] for row in report['checks'] if row['name'].startswith('world_hash:')],
+                              ['world_hash:planned/ax_warehouse.world', 'world_hash:planned/ax_warehouse_plain.world'])
         self.assertEqual(len(report['boundary_cases']), 72)
         self.assertFalse(report['approved'])
         self.assertFalse(report['ready_for_approval'])

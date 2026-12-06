@@ -13,8 +13,9 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.task import Future
 from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
 from nav2_msgs.action import NavigateToPose
-from ax_interfaces.msg import ActuationState, LocalizationHealth
+from ax_interfaces.msg import ActuationState, BudgetGrant, HoldStatus, LocalizationHealth
 from sensor_msgs.msg import LaserScan
+from unique_identifier_msgs.msg import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src/ax_navigation/scripts'))
 from navigation_client import NavigationClient
@@ -25,9 +26,10 @@ def main():
     server_node = rclpy.create_node('d1_fake_nav2')
     client_node = rclpy.create_node('d1_transport_check')
     received = []
+    delayed_goal = True
     async def execute(handle):
         received.append(bytes(handle.goal_id.uuid).hex())
-        if handle.request.pose.pose.position.x == 2.:
+        if delayed_goal and handle.request.pose.pose.position.x == 2.:
             while not handle.is_cancel_requested:
                 wake = Future()
                 timer = server_node.create_timer(.02, lambda: wake.set_result(True)
@@ -151,8 +153,49 @@ def main():
                 try:
                     adapter.submit(**(moving | dict(execution_id='must-not-resume')))
                     raise AssertionError('Input recovery resumed a held robot')
-                except RuntimeError:
+                except (RuntimeError, ValueError):
                     pass
+                # Model the upper-level decision explicitly, using only this fixture's robot/IDs.
+                prior_id = moving['execution_id']
+                next_id = 'transport-reauthorized'
+                grant = BudgetGrant(kind='NAV_RETRY', budget_grant_id='fixture-grant-1',
+                    recovery_context_id='fixture-context-1', granted_attempts=1,
+                    allowed_execution_ids=[next_id], time_budget_s=15.)
+                release = HoldStatus(hold_id='fixture-hold-1', state=HoldStatus.RELEASED,
+                    recovery_context_id=grant.recovery_context_id, scope_robot_ids=['robot_1'])
+                retry = moving | dict(previous_execution_id=prior_id, execution_id=next_id,
+                    grant=grant, released_hold=release,
+                    authorized_until_boot=time.clock_gettime(time.CLOCK_BOOTTIME) + 12.)
+                def expect_retry_blocked():
+                    try:
+                        adapter.retry(**retry)
+                    except (ValueError, RuntimeError):
+                        assert adapter.ledger.get(next_id) is None
+                    else:
+                        raise AssertionError('Retry sent before prerequisites were satisfied')
+                def publish_stop(drive_allowed):
+                    stop.meta.revision += 1
+                    stop.meta.header.stamp = server_node.get_clock().now().to_msg()
+                    stop.state, stop.drive_allowed = ActuationState.STOPPED, drive_allowed
+                    publishers['actuation'].publish(stop)
+                    until(lambda: adapter.actuation is not None
+                          and adapter.actuation[0].meta.revision == stop.meta.revision)
+                expect_retry_blocked()
+                publish_stop(False)
+                expect_retry_blocked()
+                publish_stop(True)
+                release.state = HoldStatus.HELD
+                expect_retry_blocked()
+                release.state = HoldStatus.RELEASED
+                delayed_goal = False
+                retried = adapter.retry(**retry)
+                until(lambda: adapter.ledger.get(next_id)['state'] == 'ARRIVED')
+                assert retried['goal_uuid'] != adapter.ledger.get(prior_id)['goal_uuid']
+                assert received.count(retried['goal_uuid']) == 1
+                assert not adapter.stopped_after_arrival(next_id)
+                publish_stop(True)
+                assert adapter.stopped_after_arrival(next_id)
+                delayed_goal = True
                 expiry_results = []
                 for source in ('front', 'rear', 'localization'):
                     adapter.close()
@@ -169,10 +212,37 @@ def main():
                     enabled[source] = True
                     until(lambda: not adapter._input_reason())
                     expiry_results.append(source)
+                # The server has the goal, but the original client lost its acceptance/result.
+                # Reopen its persisted SENDING row and query the original UUID.
+                adapter.close()
+                restart_db = Path(directory) / 'restart.sqlite'
+                adapter = NavigationClient(client_node, 'robot_1', restart_db)
+                until(adapter.client.server_is_ready)
+                orphan_id = 'transport-result-lost'
+                orphan, created = adapter.ledger.reserve(robot='robot_1',
+                    **(request | dict(execution_id=orphan_id)))
+                assert created
+                adapter.ledger.transition(orphan_id, 'PREPARED', 'SENDING')
+                goal = NavigateToPose.Goal()
+                goal.pose.header.frame_id = 'map'
+                goal.pose.pose.position.x = request['x']
+                goal.pose.pose.orientation.w = 1.
+                accepted = adapter.client.send_goal_async(goal,
+                    goal_uuid=UUID(uuid=list(bytes.fromhex(orphan['goal_uuid']))))
+                until(lambda: accepted.done() and orphan['goal_uuid'] in received)
+                assert accepted.result().accepted
+                adapter.close()
+                adapter = NavigationClient(client_node, 'robot_1', restart_db)
+                until(adapter.client.server_is_ready)
+                adapter.reconcile(orphan_id)
+                until(lambda: adapter.ledger.get(orphan_id)['state'] == 'ARRIVED')
+                assert received.count(orphan['goal_uuid']) == 1
                 print(json.dumps(dict(fake_nav2=True, uuid_match=True, arrival=True,
                     post_arrival_stop_and_expiry=True, retired_and_invalid_stop_rejected=True,
                     conflicting_stop_revision_rejected=True,
                     duplicate_not_sent=True, rejection=True, lost_cancels=True,
+                    retry_requires_stop_drive_release=True, approved_retry_arrived_and_stopped=True,
+                    persisted_uuid_reconciled_without_replay=True,
                     expiry_cancels=expiry_results, recovery_stays_held=True,
                     actual_driving_tested=False)))
             finally:

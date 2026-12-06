@@ -1,0 +1,8 @@
+/**:
+  ros__parameters:
+    arm_operation_verified: false
+    enable_simulation_drive: false
+    operational_permits_verified: false
+    robot_id: robot_2
+    travel_envelope_verified: false
+    use_sim_time: true

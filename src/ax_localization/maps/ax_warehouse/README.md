@@ -3,7 +3,7 @@
 - **상태:** 2026-11-15 사용자 채택 지시로 채택했다(`map_revision: 2`). 도구 판정(`check_map_accuracy.py --criteria`, 개발용 [`acceptance_criteria_dev.yaml`](acceptance_criteria_dev.yaml), 운영·실물 기준 아님)은 `judgment: PASS`다.
   - **별도 검사 1건이 기준을 넘었다:** "큰 도약 0"(`max_large_jumps: 0`)에 0.1072 m 보정 1건이 있다. 이 이력을 알고 사용자가 채택을 지시했다. 별도 검사 전체 PASS가 아니며, 기준 값은 바꾸지 않았다(아래 [판정](#판정-개발용-기준)).
   - 채택은 개발용 지도 지정이다. 운영·안전 검증이나 Nav2 실제 주행 승인이 아니다([사용 범위와 한계](#사용-범위와-한계)).
-- **월드:** 최신 main(c365b03)의 기준(질감) 월드 `6c78d56c…`.
+- **작성 월드:** 2026-11-15 당시 main(c365b03)의 기준(질감) 월드 `6c78d56c…`.
   - 이동 상자 2개(`sample_fit_medium_01` 0.30×0.25×0.24 m, `sample_reject_wide_01` 0.85×0.85×0.25 m)가 실제로 있다.
   - 두 상자는 두 LiDAR 평면(robot_2 앞 0.409 m·뒤 0.289 m) 아래라 지도에 점유가 없고, 그 자리는 free다. 상자가 없는 월드에서 수집한 지도가 아니다.
 - **AMCL 회귀:** robot_2 단독 무부하 중앙 경로 1회(2026-11-15, `log/b2_health/20261115_100907_rev2_center/REPORT.md`): 판정 항목 모두 PASS(정지 최대 0.043 m·yaw 0.0024 rad, 주행 p95 0.052 m·최대 0.058 m, OK 비율 1.0, 과신 0, scan 수신 1.0), 사건 시험 미노출로 회차 전체 not_judged. 평가 변환은 채택 기록 최적 정합(초기 변환으로도 기준 안). 반복·부하·두 로봇·A4는 미실시. 아래 revision 1 이력의 회귀 결과를 이 지도에 적용하지 않는다.
@@ -25,14 +25,10 @@
 - pose graph 두 파일은 용량(약 17 MB) 때문에 저장소에 넣지 않는다(2026-11-12 사용자 결정을 따름).
   - `map_info.yaml`의 `pose_graph.files`·`files` 해시는 채택 당시 이 폴더에 둔 파일 기준이며, 위 보존 위치의 파일과 같다.
   - 이어 작성·재로딩이 필요하면 보존 파일을 해시로 확인한 뒤 이 폴더에 둔다.
-- **적용 월드**([`applicable_worlds.yaml`](applicable_worlds.yaml)):
-  - 적용: 기준(질감) 월드 `planned/ax_warehouse.world` `6c78d56c…`(작성·평가 월드)
-  - **미적용:** 단색 보존 월드 `planned/ax_warehouse_plain.world` `6cd3d463…`
-    - revision 2와의 LiDAR 관측 동등성을 직접 측정하지 않았다.
-    - 간접 근거만 있다: `tools/make_textured_world.py --check` 구조 차이 0, 시설 collision·visual XML이 11-12 LiDAR 동일 실측 쌍과 같다.
-    - 실측 뒤에 적용 목록으로 옮긴다.
-  - 이전 상자 143개 월드(0e88885)는 등록하지 않는다.
-  - 해시 대조 시험: `tools/tests/test_map_applicable_worlds.py`.
+- **월드별 지도 적용 여부**는 [해시 목록](applicable_worlds.yaml)에 기록한다.
+  - 2026-11-15 작성·평가 회차는 질감 월드 `6c78d56c…`를 사용했다.
+  - 현재 질감 월드 `ef86285a…`와 단색 월드 `9ac2351f…`는 도착 창고 남쪽 4번 선반을 제거했다. 두 월드 모두 지도 적용을 보류한다.
+  - 저장된 최적 정합으로 계산하면 기존 선반 바닥 범위(world 중심 (19, −5.8) m, 2.8 × 1.0 m)에 중심이 든 지도 셀 1,120개 중 22개가 여전히 점유 상태다. 변경된 월드에 적용하려면 B2에서 지도 정합과 위치 추정을 다시 검증해야 한다.
 
 ## 좌표계
 - map 원점은 robot_2 출발 자세다.
@@ -74,7 +70,7 @@
 - **재로딩:** 채택 전 같은 바이트의 후보 자료로 2026-11-15에 격리 domain에서 실행한 결과(`log/b2_map_current/20261115_083857/eval/reload/reload.json`)를 재사용한다.
   - 원 세션 해시가 같아 근거로 쓴다. 채택 뒤 다시 실행하지는 않았다.
   - 채택 도구의 파일 재로딩 검사(`map_info.yaml` `reload_check`)는 채택 때 통과했다.
-- **잔상:** 최신 월드 collision 격자 대조에서 삭제 상자 잔상 0, 현재 구조에서 0.15 m 넘는 점유 0(`log/b2_map_current/20261115_083857/eval/candidate_map_check/`).
+- **잔상:** 11-15 작성 월드 collision 격자 대조에서 삭제 상자 잔상 0, 당시 구조에서 0.15 m 넘는 점유 0(`log/b2_map_current/20261115_083857/eval/candidate_map_check/`).
 
 ## 사용 범위와 한계
 - **낮은 상자 2개:** 지도에서 free지만 물체가 있다. LiDAR 평면 아래라 Nav2 LiDAR 장애물 층에도 보이지 않는다. 지도의 free는 차량 통과 가능을 보장하지 않는다.
@@ -85,9 +81,7 @@
 - **미완료(채택과 무관하게 남음):** revision 2 AMCL 반복·부하·사건 시험·두 로봇(단독 1회만 실시), Nav2 keepout, 낮은 물체 관측(RGB-D 장애물 출처), A4 주행 허가 경로, D1 목표 관리, 두 로봇 동시.
 - **시뮬레이션 조건:** 바퀴 odom이 매우 정확하다(odom 단독 위치 최대 0.104 m). 실물 odom 오차나 마찰 변경 조건에서의 지도 품질은 알 수 없다.
 - **회차 간 편차:** 같은 설정이라도 회차마다 SLAM 결과가 다를 수 있다(revision 1 때 d105 0.222 m). 재생성하면 같은 품질을 보장하지 않는다.
-- **소비자:** B3 영역 장부(`src/ax_environment/config/ax_warehouse_regions.json`)는 아직 `map_revision: 1`이다.
-  - 좌표 변환은 같은 (−6.8, 0, 0)이지만 revision 대조가 맞지 않는다. 그래서 `tools/check_b3_region_readiness.py`의 `map_frame_revision`이 실패한다.
-  - B3 담당이 생성기(`tools/generate_b3_regions.py` `MAP_REVISION`)를 확인해 갱신해야 한다.
+- **B3 영역 장부**(`src/ax_environment/config/ax_warehouse_regions.json`)는 현재 revision 2의 검증용 좌표 변환을 사용하며 운영 승인은 대기 중이다. 4번 선반을 제거한 월드의 지도 적용 여부는 위 해시 목록을 따른다.
 - **메타정보 경로:** `map_info.yaml`의 설정·병합 노드·경로 `source`·`file`은 작업공간 기준 상대 경로다. 대조에는 해시를 쓴다. `code.git_dirty`는 true다(다른 작업자 미커밋 변경, diff 해시 기록).
 
 ## 이력

@@ -1,0 +1,39 @@
+"""Run C1 on the B1 color stream that shares C2's RGB-D measurement header."""
+from pathlib import Path
+
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
+
+
+def setup(context):
+    robot = LaunchConfiguration('robot_id').perform(context)
+    camera = LaunchConfiguration('camera').perform(context)
+    weights = Path(LaunchConfiguration('weights').perform(context)).expanduser().resolve()
+    if not weights.is_file():
+        raise ValueError(f'C1 weights file does not exist: {weights}')
+    if camera == 'arm_rgbd' and robot not in ('robot_1', 'robot_3'):
+        raise ValueError(f'{robot} has no arm RGB-D camera')
+    return [Node(
+        package='ax_perception', executable='object_detection.py', namespace=f'/ax/{robot}',
+        arguments=['--weights', str(weights)], output='screen',
+        parameters=[{
+            'use_sim_time': ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool),
+            'input_topic': f'sensors/{camera}/processed/image',
+            'camera_frame': f'{robot}/{camera}_optical_frame',
+        }],
+    )]
+
+
+def generate_launch_description():
+    return LaunchDescription([
+        DeclareLaunchArgument('weights'),
+        DeclareLaunchArgument('robot_id', default_value='robot_2',
+                              choices=['robot_1', 'robot_2', 'robot_3', 'robot_4']),
+        DeclareLaunchArgument('camera', default_value='front_rgbd',
+                              choices=['front_rgbd', 'arm_rgbd']),
+        DeclareLaunchArgument('use_sim_time', default_value='true', choices=['true', 'false']),
+        OpaqueFunction(function=setup),
+    ])

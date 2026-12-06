@@ -13,7 +13,7 @@ B2 지도 작성·위치 추정 패키지다. 이 패키지가 제공하는 것�
 
 ## 두 창고 월드 지도 작성 — 개발용, revision 2 채택(2026-11-15, 사용자 채택 지시)
 
-- **채택 지도:** `maps/ax_warehouse/map.yaml` revision 2(도구 `judgment: PASS`, 개발용 기준 `acceptance_criteria_dev.yaml`, 운영·실물 기준 아님). 최신 기준 월드(상자 141개 제거 뒤, 낮은 상자 2개는 LiDAR 평면 아래)에서 앞·뒤 병합 스캔 2026-11-15 회차로 만들었다. 별도 검사 '큰 도약 0'은 0.1072 m 보정 1건으로 불통과였고, 이 이력을 알고 사용자가 채택을 지시했다. revision 2 지도 AMCL 회귀는 robot_2 단독 중앙 경로 1회만 했다(판정 항목 모두 PASS, 사건 미노출로 not_judged). 판정 값·한계·revision 1 이력은 [두 창고 지도 안내](maps/ax_warehouse/README.md)에 있다. 아래 2026-11-11 실행은 채택하지 않은 이전 후보 기록이다.
+- **채택 지도:** `maps/ax_warehouse/map.yaml` revision 2(도구 `judgment: PASS`, 개발용 기준 `acceptance_criteria_dev.yaml`, 운영·실물 기준 아님). 2026-11-15 기준 월드(상자 141개 제거 뒤, 낮은 상자 2개는 LiDAR 평면 아래)에서 앞·뒤 병합 스캔으로 만들었다. 도착 창고 4번 선반을 제거한 현재 질감·단색 월드는 지도 재검증을 기다리고 있다. 별도 검사 '큰 도약 0'은 0.1072 m 보정 1건으로 불통과였고, 이 이력을 알고 사용자가 채택을 지시했다. revision 2 지도 AMCL 회귀는 robot_2 단독 중앙 경로 1회만 했다(판정 항목 모두 PASS, 사건 미노출로 not_judged). 판정 값·한계·revision 1 이력은 [두 창고 지도 안내](maps/ax_warehouse/README.md)에 있다. 아래 2026-11-11 실행은 채택하지 않은 이전 후보 기록이다.
 - **경로:** `config/routes/ax_warehouse_center.yaml`(robot_2 무부하). 출발 world (-6.8, 0) → 서쪽 입구 앞 관문 P1(world x -5.4, 통로 밖) → 중앙 통로 직진 → 동쪽 출구 뒤 관문 P2(world x 5.6, 통로 밖). 통로 안 회전·경유점은 없다.
 - **전체 경로:** `config/routes/ax_warehouse_full.yaml`(20경유점, 회전 정렬 모드, 관문 P1~P6 = 세 통로의 입구·출구). 2026-11-11 실행 1회:
   - 주행: completed. 보호·입력·진척 정지 0, 접촉 없음. 입구 관문 P1·P3·P5의 odom 정렬은 측면 ≤ 0.026 m, 방향 ≤ 0.00185 rad. 실제(평가 전용) 측면은 +0.008·−0.074·−0.047 m.

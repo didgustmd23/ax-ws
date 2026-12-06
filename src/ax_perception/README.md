@@ -43,6 +43,19 @@ ros2 launch ax_perception sensors.launch.py robot_ids:=robot_1,robot_2 tool:=epi
 
 B1 노드와 센서 브리지는 큰 영상·점군 누락을 막기 위해 `ax_description/config/fastdds_large_data.xml`을 `FASTRTPS_DEFAULT_PROFILES_FILE`로 받는다(launch가 비어 있을 때만 지정). B1을 `ros2 run`으로 띄우거나 bag을 재생할 때는 `export FASTRTPS_DEFAULT_PROFILES_FILE=$(ros2 pkg prefix ax_description)/share/ax_description/config/fastdds_large_data.xml`을 먼저 실행한다.
 
+### W5 C1 RGB-D 연결
+
+ROS 설치 환경과 YOLO 실행 환경을 불러온 뒤 같은 ROS 도메인에서 B1과 아래 C1 런치를 실행한다.
+
+```bash
+ros2 launch ax_perception c1_detection.launch.py robot_id:=robot_2 camera:=front_rgbd \
+  weights:="$PWD/vision_models/box_w4_textured/weights/last.pt"
+```
+
+C2의 `camera`·`camera_frame`을 같은 카메라로 맞추고 `detection_topic:=perception/detections`를
+설정한다. 검출은 B1 컬러 영상의 원본 stamp와 optical frame을 유지한다. 클래스 검출은 작업의
+대상 물체 ID 대응이나 자동 입고 승인과 별도로 다룬다.
+
 ## 모델·센서 코드 검사
 
 B1 수신 누락·ToF TF 대기는 `CLOCK_BOOTTIME`으로 경과 시간을 잰다.

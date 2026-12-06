@@ -964,8 +964,8 @@ class WorldPolicy(unittest.TestCase):
 
         return CHECK.judge_localization(good_result(), criteria, REF, context)
 
-    # 등록(적용 목록) 월드를 모두 인정하고 실제 출처를 남긴다(revision 1: 단색·질감 2개, revision 2: 질감 1개·단색 미적용).
-    def test_both_registered_worlds_accepted(self):
+    # 작성 당시 해시는 계속 인정한다. 같은 실행 이름의 현재 월드 해시는 별도로 검사한다.
+    def test_registered_worlds_accepted(self):
         worlds = self.worlds()
 
         for entry in worlds['applicable_worlds']:
@@ -980,7 +980,10 @@ class WorldPolicy(unittest.TestCase):
             self.assertEqual(method['target_world_source']['authored_world'], worlds['authored_world']['launch_name'])
             self.assertEqual(judged['judged_subset'], 'PASS')
 
-        self.assertEqual(len(worlds['applicable_worlds']) + len(worlds.get('pending_worlds') or []), 2)
+        for entry in worlds['pending_worlds']:
+            judged = self.judge(entry['sha256'])
+            self.assertTrue(judged['judgment_reason'].startswith('대상 불일치'), entry['launch_name'])
+            self.assertIsNone(judged['criteria_method']['target_world_source']['registered'])
 
     # 미등록 해시는 대상 불일치로 거절한다.
     def test_unregistered_world_rejected(self):

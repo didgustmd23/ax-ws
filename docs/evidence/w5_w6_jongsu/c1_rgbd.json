@@ -1,0 +1,18 @@
+{
+  "passed": true,
+  "negative_stamp_ns": 2000000,
+  "positive_stamp_ns": 264000000,
+  "matched": [
+    "color",
+    "depth",
+    "camera_info",
+    "detection"
+  ],
+  "frame": "robot_2/front_rgbd_optical_frame",
+  "detections": [
+    {
+      "class_id": "box",
+      "score": 0.8075835704803467
+    }
+  ]
+}

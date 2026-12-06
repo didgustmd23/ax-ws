@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 import rclpy
 from rclpy.clock import Clock, ClockType
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data as SENSOR
 from rclpy.utilities import remove_ros_args
@@ -157,7 +158,7 @@ def main():
     node = ObjectDetection(args.weights)
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         node.close()

@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 
 import yaml
 
@@ -37,7 +38,7 @@ TOOL = load_tool()
 
 class TexturedWorld(unittest.TestCase):
 
-    # 두 상자 배치에서 단색 월드와 구조가 같고, 차이는 material 아래 pbr 99개뿐이다.
+    # 도착 충전소의 랙을 제거한 두 월드는 재질만 다르다.
     def test_structure_matches_base_except_pbr(self):
         base = TOOL.BASE_WORLD.read_text(encoding='utf-8')
         textured = TOOL.TEXTURED_WORLD.read_text(encoding='utf-8')
@@ -45,7 +46,7 @@ class TexturedWorld(unittest.TestCase):
         errors, pbr_list = TOOL.compare_structure(base, textured)
 
         self.assertEqual(errors, [])
-        self.assertEqual(len(pbr_list), 99)
+        self.assertEqual(len(pbr_list), 92)
         self.assertNotIn('<pbr>', base)
 
     # 단색 월드에 없는 줄은 pbr 블록뿐이고, 단색 월드 줄은 하나도 빠지지 않는다
@@ -61,7 +62,15 @@ class TexturedWorld(unittest.TestCase):
         kept = [line for line in textured_lines if not line.strip().startswith(allowed)]
 
         self.assertEqual(kept, base_lines)
-        self.assertEqual(len(textured_lines) - len(base_lines), 99 * 8)
+        self.assertEqual(len(textured_lines) - len(base_lines), 92 * 8)
+
+    def test_destination_racks_around_charging_station(self):
+        for path in (TOOL.BASE_WORLD, TOOL.TEXTURED_WORLD):
+            with self.subTest(world=path.name):
+                models = ET.parse(path).findall('world/model')
+                racks = [m.get('name').split('_')[2] for m in models
+                         if m.get('name').startswith('destination_rack_')]
+                self.assertCountEqual(racks, ['1', '2', '3'] * 7)
 
     # Gazebo 월드 이름은 도구 호환을 위해 단색 월드와 같은 ax_test다
     def test_world_name_kept(self):

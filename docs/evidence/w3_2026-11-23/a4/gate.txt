@@ -1,0 +1,2 @@
+[WARN] [1795440335.531346288] [ax.robot_2.a4_safety_gate]: A4 gate started locked. A1 pose envelope and D2/D3 permits must be explicitly verified.
+[INFO] [1795440393.505976318] [rclcpp]: signal_handler(SIGINT/SIGTERM)

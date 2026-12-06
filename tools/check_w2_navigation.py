@@ -17,7 +17,7 @@ from nav_msgs.msg import OccupancyGrid, Odometry
 from geometry_msgs.msg import TransformStamped
 from sensor_msgs.msg import LaserScan
 from tf2_ros import TransformBroadcaster, StaticTransformBroadcaster
-from nav2_msgs.srv import ManageLifecycleNodes
+from nav2_msgs.srv import GetCostmap, ManageLifecycleNodes
 from nav2_msgs.action import ComputePathToPose
 from rclpy.action import ActionClient
 from lifecycle_msgs.srv import GetState
@@ -27,7 +27,7 @@ from rcl_interfaces.srv import GetParameters
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, default=Path('log/w2/navigation_mock.json'))
-    parser.add_argument('--scenario', choices=['baseline', 'obstacle', 'blocked', 'missing_map',
+    parser.add_argument('--scenario', choices=['baseline', 'obstacle', 'blocked', 'blocked_then_clear', 'missing_map',
                                                'missing_tf', 'missing_scan', 'stale_tf', 'stale_scan'],
                         default='baseline')
     args = parser.parse_args()
@@ -43,11 +43,11 @@ def main():
     grid.info.origin.position.x = grid.info.origin.position.y = -10.
     grid.info.origin.orientation.w = 1.
     grid.data = [0]*(400*400)
-    if args.scenario in ('obstacle', 'blocked'):
+    if args.scenario in ('obstacle', 'blocked', 'blocked_then_clear'):
         # A wall across the map blocks all routes; a short wall must be detoured.
         for row in range(grid.info.height):
             y = -10. + (row + .5) * .05
-            if args.scenario == 'blocked' or abs(y) < .4 or abs(y - 3.) < .4:
+            if args.scenario != 'obstacle' or abs(y) < .4 or abs(y - 3.) < .4:
                 for column in range(218, 222):
                     grid.data[row * grid.info.width + column] = 100
     if args.scenario != 'missing_map':
@@ -125,6 +125,7 @@ def main():
             result['passed'] = ('planner_server' in names and
                                 (not future.done() or not future.result().success))
             return 0 if result['passed'] else 1
+        recovery_plans = {}
         for robot in ('robot_1','robot_2'):
             root='/ax/'+robot
             manager=node.create_client(ManageLifecycleNodes,root+'/lifecycle_manager_navigation/manage_nodes')
@@ -197,11 +198,51 @@ def main():
             while not done.done() and time.monotonic()<deadline:rclpy.spin_once(node,timeout_sec=.05)
             if not done.done():raise RuntimeError('Planning timed out')
             response=done.result();path=response.result.path
+            if args.scenario == 'blocked_then_clear':
+                if response.status != 6 or response.result.error_code != ComputePathToPose.Result.NO_VALID_PATH or path.poses:
+                    raise RuntimeError(f'{robot}: expected an aborted NO_VALID_PATH before removing wall')
+                recovery_plans[robot] = (planner, goal)
             result['robots'][robot]['plan']={'status':response.status,'pose_count':len(path.poses),
                 'frame':path.header.frame_id,'start_y':path.poses[0].pose.position.y if path.poses else None,
                 'end_x':path.poses[-1].pose.position.x if path.poses else None,
                 'max_lateral_deviation_m':max((abs(p.pose.position.y - (0. if robot=='robot_1' else 3.))
                                                 for p in path.poses), default=0.)}
+        if recovery_plans:
+            grid.data = [0] * (grid.info.width * grid.info.height)
+            map_pub.publish(grid)
+            for robot, (planner, goal) in recovery_plans.items():
+                client = node.create_client(GetCostmap, f'/ax/{robot}/global_costmap/get_costmap')
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    costmap = call(client, GetCostmap.Request(), timeout=4).map
+                    meta = costmap.metadata
+                    col = math.floor((1.0 - meta.origin.position.x) / meta.resolution)
+                    row = math.floor((goal.goal.pose.position.y - meta.origin.position.y) / meta.resolution)
+                    if (0 <= col < meta.size_x and 0 <= row < meta.size_y
+                            and costmap.data[row * meta.size_x + col] == 0):
+                        break
+                else:
+                    raise RuntimeError(f'{robot}: cleared wall not observed by global costmap')
+                sent = planner.send_goal_async(goal)
+                rclpy.spin_until_future_complete(node, sent, timeout_sec=10)
+                if not sent.done() or not sent.result().accepted:
+                    raise RuntimeError(f'{robot}: replan request was not accepted')
+                finished = sent.result().get_result_async()
+                rclpy.spin_until_future_complete(node, finished, timeout_sec=10)
+                if not finished.done():
+                    raise RuntimeError(f'{robot}: replan timed out')
+                response = finished.result()
+                path = response.result.path
+                if (response.status != 4 or response.result.error_code != 0
+                        or path.header.frame_id != 'map' or len(path.poses) < 2):
+                    raise RuntimeError(f'{robot}: no valid path after clearing the wall')
+                target = goal.goal.pose.position
+                endpoint = path.poses[-1].pose.position
+                error = math.hypot(target.x - endpoint.x, target.y - endpoint.y)
+                if error > .1:
+                    raise RuntimeError(f'{robot}: replan did not reach original goal')
+                result['robots'][robot]['after_clear'] = {
+                    'status': response.status, 'pose_count': len(path.poses), 'goal_error_m': error}
         end=time.monotonic()+2
         while time.monotonic()<end:rclpy.spin_once(node,timeout_sec=.05)
         topics=dict(node.get_topic_names_and_types())
@@ -216,7 +257,7 @@ def main():
                     for name,_ in node.get_service_names_and_types())}
         result['passed']=all(all(v=='active' for v in row['states'].values())
             and row['global_base_frame']==robot+'/base_link' and row['map_topic']=='/map'
-            and ((row['plan']['status']!=4 and row['plan']['pose_count']==0) if args.scenario in ('blocked', 'missing_map') else
+            and ((row['plan']['status']!=4 and row['plan']['pose_count']==0) if args.scenario in ('blocked', 'blocked_then_clear', 'missing_map') else
                  (row['plan']['status']==4 and row['plan']['pose_count']>=2
                   and row['plan']['frame']=='map'
                   and abs(row['plan']['start_y']-(0. if robot=='robot_1' else 3.))<.1

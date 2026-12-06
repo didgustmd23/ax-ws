@@ -13,8 +13,12 @@ from sensor_msgs.msg import LaserScan
 from rclpy.qos import qos_profile_sensor_data, QoSProfile, DurabilityPolicy
 from rclpy.clock import Clock, ClockType
 
-from navigation_execution import ExecutionLedger, NavigationExecution
-from navigation_watchdog import InputWatchdog
+if __package__:
+    from .navigation_execution import ExecutionLedger, NavigationExecution, RetryApproval
+    from .navigation_watchdog import InputWatchdog
+else:
+    from navigation_execution import ExecutionLedger, NavigationExecution, RetryApproval
+    from navigation_watchdog import InputWatchdog
 
 
 class NavigationClient:
@@ -31,10 +35,15 @@ class NavigationClient:
         self.ledger = ExecutionLedger(database)
         self.manager = NavigationExecution(self.ledger)
         self.client = ActionClient(node, NavigateToPose, '/ax/' + robot + '/navigate_to_pose')
+        self.result_service = node.create_client(NavigateToPose.Impl.GetResultService,
+            '/ax/' + robot + '/navigate_to_pose/_action/get_result')
+        self.pending_reconciliation = None
         self.handles = {}
         self.current = None
+        self.retry_deadline = None
         self.watchdog = InputWatchdog()
         self.arrival = None
+        self.terminal_anchor = None
         self.actuation = None
         self.actuation_cursor = None
         self.retired_actuation_sessions = set()
@@ -82,6 +91,7 @@ class NavigationClient:
         now = self.node.get_clock().now().nanoseconds
         if now <= 0 or (self.last_stop_clock is not None and now < self.last_stop_clock):
             self.arrival = None
+            self.terminal_anchor = None
             self.actuation = None
             self.actuation_cursor = None
         self.last_stop_clock = now
@@ -100,7 +110,7 @@ class NavigationClient:
                 or not 0 < stamp <= now):
             self.actuation = None
             return
-        stop_fields = (meta.valid, message.state)
+        stop_fields = (meta.valid, message.state, message.drive_allowed)
         if self.actuation_cursor is not None:
             last_session, last_revision, last_stamp, last_stop_fields = self.actuation_cursor
             if stamp < last_stamp:
@@ -119,11 +129,14 @@ class NavigationClient:
 
     def stopped_after_arrival(self, execution_id):
         """Check current A4 stop evidence for this process's most recent Nav2 arrival."""
+        return self._stopped_after(execution_id, self.arrival)
+
+    def _stopped_after(self, execution_id, anchor):
         now = self._stop_clock()
-        if (self.arrival is None or self.arrival[0] != execution_id
+        if (anchor is None or anchor[0] != execution_id or self.terminal_anchor != anchor
                 or self.current != execution_id or self.actuation is None):
             return False
-        _, arrived, received_after = self.arrival
+        _, arrived, received_after = anchor
         message, stamp, received = self.actuation
         return (message.meta.valid and message.state == ActuationState.STOPPED
                 and arrived < stamp <= now and received > received_after
@@ -138,6 +151,8 @@ class NavigationClient:
         if row['state'] not in ('SENDING', 'ACTIVE', 'CANCEL_REQUESTED'):
             return
         reason = self._input_reason()
+        if not reason and self.retry_deadline is not None and self._boot() >= self.retry_deadline:
+            reason = 'NAV_RETRY_TIME_EXHAUSTED'
         if reason:
             self.ledger.hold(self.robot, self.current, reason)
         if self.ledger.held(self.robot) and row['state'] == 'ACTIVE':
@@ -147,19 +162,96 @@ class NavigationClient:
                 self._unknown(self.current, error)
 
     def submit(self, *, execution_id, assignment_id, assignment_generation, x, y, yaw):
+        return self.manager.submit(self._send, execution_id=execution_id, robot=self.robot,
+            assignment_id=assignment_id, assignment_generation=assignment_generation,
+            x=x, y=y, yaw=yaw, check_ready=self._check_ready)
+
+    def _check_ready(self):
         reason = self._input_reason()
-        if reason or self.ledger.held(self.robot):
-            raise RuntimeError('D1 inputs unavailable or robot held: ' + reason)
+        if reason:
+            raise RuntimeError('D1 inputs unavailable: ' + reason)
         # Readiness failure before reservation is safe to retry: nothing was sent.
         if not self.client.server_is_ready():
             raise RuntimeError('Nav2 action server unavailable')
+
+    def recovery_status(self, execution_id):
+        """Local evidence for D's review. Reading it never sends or releases a goal."""
+        row = self.ledger.get(execution_id)
+        if not row or row['robot'] != self.robot:
+            raise ValueError('Execution does not belong to this robot')
+        hold = self.ledger.held(self.robot)
+        stopped = self._stopped_after(execution_id, self.terminal_anchor)
+        return dict(execution_id=execution_id, goal_uuid=row['goal_uuid'], state=row['state'],
+                    detail=row['detail'],
+                    input_reason=self._input_reason(),
+                    hold_reason=hold['reason'] if hold and hold['execution_id'] == execution_id else '',
+                    stopped_after_terminal=stopped,
+                    drive_allowed=bool(stopped and self.actuation[0].drive_allowed))
+
+    def retry(self, *, previous_execution_id, execution_id, assignment_id, assignment_generation,
+              x, y, yaw, released_hold, grant, authorized_until_boot):
+        """Trusted D dispatch only: D pairs the release and its reserved grant with this failure."""
+        approval = RetryApproval.from_dispatch(self.robot, previous_execution_id, released_hold,
+                                               grant, authorized_until_boot)
+
+        def ready():
+            self._check_ready()
+            if not self.recovery_status(previous_execution_id)['drive_allowed']:
+                raise RuntimeError('Fresh post-terminal A4 STOPPED and drive permission required')
+
         return self.manager.submit(self._send, execution_id=execution_id, robot=self.robot,
             assignment_id=assignment_id, assignment_generation=assignment_generation,
-            x=x, y=y, yaw=yaw)
+            x=x, y=y, yaw=yaw, retry=approval, check_ready=ready)
+
+    def get_execution(self, execution_id):
+        """Read this robot's persisted execution, or return None if absent."""
+        row = self.ledger.get(execution_id)
+        return row if row is not None and row['robot'] == self.robot else None
+
+    def reconcile(self, execution_id):
+        """Ask Nav2 for the result of a persisted UUID. Never recreates a goal."""
+        row = self.get_execution(execution_id)
+        if not row or row['state'] in ('PREPARED', 'REJECTED'):
+            raise ValueError('No owned, possibly accepted goal to reconcile')
+        if self.pending_reconciliation is not None:
+            raise RuntimeError('A GetResult request is pending')
+        if (row['state'] in ('SENDING', 'ACTIVE', 'CANCEL_REQUESTED')
+                and execution_id == self.current):
+            raise RuntimeError('The live Action still owns this result')
+        if not self.result_service.service_is_ready():
+            raise RuntimeError('Nav2 GetResult service unavailable')
+        request = NavigateToPose.Impl.GetResultService.Request()
+        request.goal_id = UUID(uuid=list(bytes.fromhex(row['goal_uuid'])))
+        future = self.result_service.call_async(request)
+        self.pending_reconciliation = future
+        future.add_done_callback(lambda done: self._reconciled(execution_id, done))
+        return future
+
+    def _reconciled(self, key, future):
+        self.pending_reconciliation = None
+        try:
+            response = future.result()
+            self.ledger.record_result(key, response.status, reconciled=True,
+                error_code=response.result.error_code, error_msg=response.result.error_msg)
+            hold = self.ledger.held(self.robot)
+            if hold and hold['execution_id'] == key and self.current in (None, key):
+                self.current = key
+                self._record_terminal_time(key)
+        except Exception as error:
+            self.node.get_logger().warning('D1 reconciliation inconclusive: ' + str(error))
+
+    def _record_terminal_time(self, key):
+        now = self._stop_clock()
+        self.terminal_anchor = (key, now, self._boot()) if now > 0 else None
 
     def _send(self, row):
         self.current = row['execution_id']
+        self.retry_deadline = self.ledger.retry_deadline(self.current)
         self.arrival = None
+        self.terminal_anchor = None
+        if self.retry_deadline is not None and self._boot() >= self.retry_deadline:
+            self.ledger.hold(self.robot, self.current, 'NAV_RETRY_TIME_EXHAUSTED')
+            raise RuntimeError('NAV_RETRY deadline passed before transmission')
         request = json.loads(row['request'])
         goal = NavigateToPose.Goal()
         goal.pose.header.frame_id = 'map'
@@ -185,18 +277,22 @@ class NavigationClient:
                 self.handles[key] = handle
                 handle.get_result_async().add_done_callback(lambda done: self._result(key, done))
                 self._supervise()  # Covers input loss while goal acceptance was pending.
+            else:
+                self._record_terminal_time(key)
         except Exception as error:
             self._unknown(key, error)
 
     def _result(self, key, future):
         try:
             result = future.result()
-            self.manager.result(key, result.status)
+            self.manager.result(key, result.status, error_code=result.result.error_code,
+                                error_msg=result.result.error_msg)
+            if result.status in (GoalStatus.STATUS_SUCCEEDED, GoalStatus.STATUS_ABORTED,
+                                 GoalStatus.STATUS_CANCELED):
+                self._record_terminal_time(key)
             # ARRIVED is Nav2 success only. No STOPPED or manipulation permit is issued.
             if result.status == GoalStatus.STATUS_SUCCEEDED:
-                now = self._stop_clock()
-                if now > 0:
-                    self.arrival = (key, now, self._boot())
+                self.arrival = self.terminal_anchor
                 self.node.get_logger().info('D1 ARRIVED; independent A4 stop confirmation required')
             self.handles.pop(key, None)
         except Exception as error:
@@ -226,6 +322,10 @@ class NavigationClient:
             self._unknown(key, error)
 
     def close(self):
+        if self.pending_reconciliation is not None:
+            self.result_service.remove_pending_request(self.pending_reconciliation)
+            self.pending_reconciliation = None
+        self.node.destroy_client(self.result_service)
         self.node.destroy_timer(self.timer)
         for subscription in self.subscriptions:
             self.node.destroy_subscription(subscription)

@@ -1,0 +1,82 @@
+{
+  "passed": true,
+  "outage": "b2",
+  "observed": [
+    "simulated_clock_and_odom",
+    "b2_ok_and_both_filtered_scans",
+    "controller_server_available",
+    "planner_server_available",
+    "bt_navigator_available",
+    "nav_startup_response",
+    "real_nav2_and_disabled_gate_ready",
+    "nav2_accepted",
+    "d1_hold_recorded",
+    "nav2_canceled",
+    "actual_inputs_recovered_and_new_a4_stop"
+  ],
+  "launches": [
+    [
+      "ros2",
+      "launch",
+      "ax_control",
+      "simulation.launch.py",
+      "gui:=false",
+      "robot_ids:=robot_2",
+      "safety:=true",
+      "safety_stop_evidence_files:=robot_2=/home/ljs3837/ax-w3-20261123/install/ax_safety/share/ax_safety/config/stop_evidence_ax2.yaml"
+    ],
+    [
+      "ros2",
+      "launch",
+      "ax_perception",
+      "sensors.launch.py",
+      "robot_ids:=robot_2"
+    ],
+    [
+      "ros2",
+      "launch",
+      "ax_localization",
+      "localization.launch.py",
+      "robot_ids:=robot_2",
+      "map:=/home/ljs3837/ax-w4-gazebo-d1/src/ax_localization/maps/ax_warehouse/map.yaml",
+      "initial_poses:=robot_2=0,0,0"
+    ],
+    [
+      "ros2",
+      "launch",
+      "ax_navigation",
+      "navigation.launch.py",
+      "robot_ids:=robot_2"
+    ]
+  ],
+  "domain": 71,
+  "partition": "ax_w4_d1_11605",
+  "gate_block_reasons": [
+    "SAFETY_STOP",
+    "TRAVEL_POSE_UNVERIFIED",
+    "HANDOFF_LOCK",
+    "SIMULATION_DRIVE_DISABLED"
+  ],
+  "goal_uuid": "968a5a054b544135b7477ff30f8188ae",
+  "hold_reason": "LOCALIZATION_STALE",
+  "outage_sim_s": 0.557,
+  "recovery_status": {
+    "execution_id": "w4-gazebo-loss",
+    "goal_uuid": "968a5a054b544135b7477ff30f8188ae",
+    "state": "CANCELED",
+    "detail": "NAV2_STATUS_5",
+    "input_reason": "",
+    "hold_reason": "LOCALIZATION_STALE",
+    "stopped_after_terminal": true,
+    "drive_allowed": false
+  },
+  "terminal": "CANCELED",
+  "held_after_inputs_returned": {
+    "robot": "robot_2",
+    "execution_id": "w4-gazebo-loss",
+    "reason": "LOCALIZATION_STALE"
+  },
+  "odom_samples": 477,
+  "max_odom_displacement_m": 7.388911592781535e-19,
+  "unapproved_retry_blocked": true
+}

@@ -155,7 +155,13 @@ Action 결과에는 `ExecutionRef`가 없으므로 원장에 먼저 기록한 go
 
 **혼합 모드의 COMPLETED는 종단 완료가 아니다.** 열지 않은 종류(LOAD·PLACEMENT·ARM_RETRACTED·로컬 작업)는 모의 근거이며, 실제 집기·배치·적재를 확인하지 않는다. 완료 사건의 `evidence_used`로 어떤 근거가 live였는지 구분한다.
 
-내부 사유 코드(계약 D-13 미반영): `LIVE_KIND_NOT_OPENABLE`, `LIVE_KINDS_REQUIRE_MIXED_MODE`, `DUPLICATE_LIVE_KIND`, `INVALID_LIVE_KINDS`, `STORE_MODE_MISMATCH`.
+내부 사유 코드(계약 D-13 미반영): `LIVE_KIND_NOT_OPENABLE`, `LIVE_KINDS_REQUIRE_MIXED_MODE`, `DUPLICATE_LIVE_KIND`, `INVALID_LIVE_KINDS`, `STORE_MODE_MISMATCH`, `STORE_MAP_REVISION_MISMATCH`.
+
+### 지도 revision 전환과 원장
+
+- runtime은 원장을 복원할 때 모든 작업(종료 작업 포함)의 `map_revision`을 runtime의 지도 revision(카탈로그 값)과 대조한다. 하나라도 다르면 원장에 쓰기 전에 `STORE_MAP_REVISION_MISMATCH`로 시작을 거부한다(#126). 원장을 버리거나 고치지 않으며 자동 이관 코드는 없다.
+- 새 작업 수용 경로의 불일치는 기존대로 `MAP_REVISION_MISMATCH`다.
+- **전환 절차:** 지도 revision을 바꾸기 전에 진행 중 작업을 완료하거나 취소한다. 그다음 새 원장 경로(`store_path`)로 시작한다. 이전 원장은 기록으로 보관한다.
 
 ## ETA 주행 표본과 예비 재배정 사전 검사(W6 선행)
 

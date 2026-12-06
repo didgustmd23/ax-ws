@@ -64,6 +64,15 @@ def check_store_mode(states, mode, live_kinds):
                                f'!= {mode}{list(live_kinds)}')
 
 
+# 원장 작업의 지도 revision이 runtime 카탈로그와 같은지. 다르면 STORE_MAP_REVISION_MISMATCH로 거부한다.
+# 종료 작업도 포함한다(지도 revision이 바뀌면 새 원장으로 시작한다). 원장을 버리거나 고치지 않는다
+def check_store_map_revision(states, map_revision):
+    for state in states:
+        if state.spec.map_revision != map_revision:
+            raise gm.SpecError('STORE_MAP_REVISION_MISMATCH',
+                               f'{state.spec.task_id}: {state.spec.map_revision} != {map_revision}')
+
+
 # 원장 쓰기를 생략할 수 있는 사건 종류(관측·주기)
 SKIPPABLE_EVENTS = (ObservationReceived, Tick)
 
@@ -82,8 +91,9 @@ def observation_only(previous, event, decision):
 class GroupRuntime:
     """작업 모음 하나의 실행 결합. ports는 {'LOCAL_TASK': 포트, 'NAVIGATION': 포트}."""
 
-    # 원장에서 상태를 복원하고(새 명령 차단) 포트·시계를 연결한다. 원장 작업의 모드·live 허용 종류가
-    # 이 runtime과 다르면 아무것도 쓰지 않고 거부한다(모의 원장을 혼합 모드로 열지 않는다)
+    # 원장에서 상태를 복원하고(새 명령 차단) 포트·시계를 연결한다. 원장 작업의 모드·live 허용 종류·
+    # 지도 revision이 이 runtime과 다르면 아무것도 쓰지 않고 거부한다(모의 원장을 혼합 모드로,
+    # 이전 지도 revision 원장을 새 카탈로그로 열지 않는다)
     def __init__(self, store, ports, clock, map_revision, locations,
                  mode=gm.MODE_DEVELOPMENT_MOCK, max_tasks=64, live_kinds=(),
                  limits=EngineLimits()):
@@ -100,6 +110,7 @@ class GroupRuntime:
 
         states = store.load_states()
         check_store_mode(states, self.registry.mode, self.registry.live_kinds)
+        check_store_map_revision(states, self.registry.map_revision)
 
         # 복원 상태(관측 폐기·진행 중 단계 미확정·RESTORED_UNRECONCILED)를 먼저 원장에 남긴다
         for state in states:

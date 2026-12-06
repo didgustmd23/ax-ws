@@ -1,6 +1,6 @@
 """D2 runtime + 모의 상대 포트 시나리오: 정상 운반, 동시 작업, 부분 성공, 취소, 재시작.
 
-모의 상대(MockCounterpart)는 시험 코드 안의 개발 흉내이며 실제 A3·C4·D1 동작이 아니다.
+모의 상대(MockCounterpart, ax_fleet_manager.dev_counterpart)는 개발 흉내이며 실제 A3·C4·D1 동작이 아니다.
 실행: .venv/bin/python -m pytest -q -p no:launch_testing -p no:launch_ros \
       tools/tests/test_d2_workflow_scenarios.py
 """
@@ -13,12 +13,12 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'src' / 'ax_fleet_manager'))
 
 from ax_fleet_manager import group_model as gm  # noqa: E402
-from ax_fleet_manager.dev_fixtures import (  # noqa: E402
-    MockObservationSource, clock, make_assignment, make_spec,
+from ax_fleet_manager.dev_counterpart import (  # noqa: E402,F401 - 다른 시험이 이 모듈에서 가져간다
+    EVIDENCE, LOAD_RESULT, MockCounterpart,
 )
+from ax_fleet_manager.dev_fixtures import clock, make_assignment, make_spec  # noqa: E402
 from ax_fleet_manager.group_events import (  # noqa: E402
-    AssignRoles, CancelRequested, FailTerminate, GoalResponse, ObservationReceived,
-    StartTask, StepResult,
+    AssignRoles, CancelRequested, FailTerminate, StartTask, StepResult,
 )
 from ax_fleet_manager.ports import MockLocalTaskPort, MockNavigationPort  # noqa: E402
 from ax_fleet_manager.runtime import GroupRuntime  # noqa: E402
@@ -27,23 +27,6 @@ from ax_fleet_manager.task_store import TaskStore  # noqa: E402
 
 MOCK = gm.PROVENANCE_MOCK
 LOCATIONS = {'station_src': 1, 'station_dst': 1, 'station_b': 1, 'station_c': 1}
-
-# 단계별 모의 상대가 결과 전에 내는 관측(이름은 MockCounterpart.publish 참조)
-EVIDENCE = {
-    'src_nav_manipulator': ['stopped'], 'src_nav_transporter': ['stopped'],
-    'src_lock_manipulator': ['stopped'], 'src_lock_transporter': ['stopped'],
-    'load_pick_and_stow': ['stowed'], 'load_confirm': ['stowed'],
-    'load_retract': ['stowed', 'released', 'retracted', 'stopped'],
-    'src_unlock_manipulator': ['stowed', 'released', 'retracted', 'stopped'],
-    'src_unlock_transporter': ['stowed', 'released', 'retracted', 'stopped'],
-    'dst_nav_manipulator': ['stopped', 'stowed'], 'dst_nav_transporter': ['stopped', 'stowed'],
-    'dst_lock_manipulator': ['stopped', 'stowed'], 'dst_lock_transporter': ['stopped', 'stowed'],
-    'unload_place': ['placed'], 'unload_retract': ['placed', 'empty'],
-    'unload_confirm_empty': ['empty', 'placed', 'released', 'retracted', 'stopped'],
-    'dst_unlock_manipulator': ['empty', 'placed', 'released', 'retracted', 'stopped'],
-    'dst_unlock_transporter': ['empty', 'placed', 'released', 'retracted', 'stopped'],
-}
-LOAD_RESULT = {'load_confirm': gm.LOAD_STOWED, 'unload_confirm_empty': gm.LOAD_EMPTY}
 
 
 class Clock:
@@ -56,65 +39,6 @@ class Clock:
     # 현재 시각
     def __call__(self):
         return clock(self.t)
-
-
-class MockCounterpart:
-    """모의 A3·D1 상대: 받은 요청에 수락·관측·결과를 돌려준다."""
-
-    # runtime과 포트를 연결한다
-    def __init__(self, runtime, local, nav, clk):
-        self.runtime = runtime
-        self.ports = (local, nav)
-        self.clock = clk
-        self.done = set()
-        self.source = MockObservationSource('d2_mock_counterpart')
-        self.overrides = {}
-
-    # 작업의 배정 로봇·물체로 관측을 낸다
-    def publish(self, task_id, names):
-        state = self.runtime.registry.states[task_id]
-        m, t = state.assignment.robots()
-        obj = state.spec.object_id
-        table = {
-            'stopped': [('ACTUATION', m, gm.ACTUATION_STOPPED, ''),
-                        ('ACTUATION', t, gm.ACTUATION_STOPPED, '')],
-            'stowed': [('LOAD', t, gm.LOAD_STOWED, obj)],
-            'empty': [('LOAD', t, gm.LOAD_EMPTY, obj)],
-            'released': [('HOLD', m, gm.HOLD_RELEASED, obj)],
-            'retracted': [('ARM_RETRACTED', m, 1, '')],
-            'placed': [('PLACEMENT', m, 1, obj)],
-        }
-        for name in names:
-            for kind, robot, value, object_id in table[name]:
-                self.runtime.handle(task_id, ObservationReceived(self.source.make(
-                    kind, robot, value, self.clock(), object_id=object_id)))
-
-    # 아직 답하지 않은 요청에 응답한다. 한 번 호출로 지금 있는 요청만 처리한다
-    def respond(self):
-        pending = [r for port in self.ports for r in port.requests
-                   if r['goal_uuid'] not in self.done]
-        for request in pending:
-            self.done.add(request['goal_uuid'])
-            task_id = request['fields']['execution']['task_id']
-            key = request['step_key']
-            outcome = self.overrides.get((task_id, key), gm.OUTCOME_SUCCEEDED)
-            self.clock.t += 0.02
-            self.runtime.handle(task_id, GoalResponse(request['goal_uuid'], True, MOCK))
-            if outcome is None:
-                continue
-            self.publish(task_id, EVIDENCE[key])
-            self.runtime.handle(task_id, StepResult(
-                request['goal_uuid'], request['robot_id'], outcome, MOCK, '',
-                gm.HOLD_RELEASED if key == 'load_retract' else 0, LOAD_RESULT.get(key, 0)))
-
-        return len(pending)
-
-    # 새 요청이 없을 때까지 응답한다
-    def run(self, limit=100):
-        for _ in range(limit):
-            if not self.respond():
-                return
-        raise AssertionError('응답 반복 상한 초과')
 
 
 # runtime·모의 상대 묶음

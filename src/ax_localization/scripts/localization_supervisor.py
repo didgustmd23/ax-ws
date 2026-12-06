@@ -224,7 +224,7 @@ class LocalizationSupervisor(Node):
 
         decision = self.monitor.on_amcl(stamp, pose, self.odom_history)
         self.note_input("amcl", stamp, verdict, decision, pose)
-        std = lh.covariance_std(tuple(message.pose.covariance)) if lh.finite_pose(pose) else None
+        std = lh.covariance_std(tuple(message.pose.covariance), pose) if lh.finite_pose(pose) else None
         reset = self.reset_detector.on_estimate(std, stamp, self.clock_valid_at)
 
         # 산포 있는 추정 뒤의 공분산 0 추정은 AMCL 재초기화(재시작)다. 차이가 작아도 의도된 변경이 아니므로 latch한다.
@@ -423,7 +423,8 @@ class LocalizationSupervisor(Node):
             return None
 
         return {"epsilon": lh.ROUNDOFF_VARIANCE,
-                "normalized": lh.covariance_std_detail(self.inputs.amcl_covariance)[1]}
+                "bounds": list(lh.roundoff_bounds(self.inputs.amcl_pose)),
+                "normalized": lh.covariance_std_detail(self.inputs.amcl_covariance, self.inputs.amcl_pose)[1]}
 
     # 입력 판정(수용·배제와 도약 판단)을 진단에 남긴다. 받아들인 TF가 같은 값이면(재발행) 남기지 않는다.
     def note_input(self, stream, stamp, verdict, decision, value):
@@ -603,7 +604,8 @@ class LocalizationSupervisor(Node):
     # launch initial_poses 최초 초기화의 산포 만들기: 초기 위치가 확인됐는데 공분산이 0이면 현재 자세를 initial_spread
     # 표준편차로 한 번 보내고, 그 뒤 OK·새 추정 수가 찰 때까지(또는 제한시간까지) 무이동 갱신을 요청한다.
     def maybe_spread_initial(self, now, health):
-        std = lh.covariance_std(self.inputs.amcl_covariance) if self.inputs.amcl_covariance is not None else None
+        std = (lh.covariance_std(self.inputs.amcl_covariance, self.inputs.amcl_pose)
+               if self.inputs.amcl_covariance is not None else None)
         enabled = self.expected_initial is not None and self.monitor.latched is None and not self.reinit.active()
 
         if (self.spread.due(enabled, self.monitor.established, std, health.pose, self.clock_valid)

@@ -333,8 +333,10 @@ def test_event_log_bounded(tmp_path):
                                    'NAVIGATION': MockNavigationPort()},
                            Clock(), map_revision=1, locations=LOCATIONS)
     runtime.admit(make_spec())
+    # 원장에 기록되는 사건으로 채운다(Tick은 아무것도 바꾸지 않으면 원장 쓰기를 생략한다).
+    # 배정 전 StartTask는 매번 START_REJECTED 판정으로 기록된다
     for _ in range(20):
-        runtime.handle('task_dev_1', Tick())
+        runtime.handle('task_dev_1', StartTask())
     assert len(store.events('task_dev_1')) == 5
 
 
@@ -366,7 +368,8 @@ def test_store_is_d2_only(tmp_path):
     store = TaskStore(str(tmp_path / 'd2.sqlite'))
     tables = {r[0] for r in store.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     # W4 schema 2(K9 승인)는 입고 표 3개, W5 schema 3은 재고·지점·예약 표 3개를 더한다.
+    # W6 schema 4는 ETA 표본 표 1개를 더한다.
     # 정확한 표 집합 비교는 유지한다
     assert tables == {'meta', 'tasks', 'dispatches', 'events', 'sqlite_sequence',
                       'receipt_events', 'receipt_observations', 'register_requests',
-                      'inventory', 'locations', 'reservations'}
+                      'inventory', 'locations', 'reservations', 'eta_samples'}

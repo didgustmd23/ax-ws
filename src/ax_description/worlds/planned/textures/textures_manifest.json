@@ -1053,104 +1053,6 @@
    ]
   },
   {
-   "model": "destination_rack_4_leg_-1.3_-0.44",
-   "kind": "rack_upright",
-   "size_m": [
-    0.08,
-    0.08,
-    2.0
-   ],
-   "texture": "rack_upright.jpg",
-   "pixels_wh": [
-    41,
-    1024
-   ]
-  },
-  {
-   "model": "destination_rack_4_leg_-1.3_0.44",
-   "kind": "rack_upright",
-   "size_m": [
-    0.08,
-    0.08,
-    2.0
-   ],
-   "texture": "rack_upright.jpg",
-   "pixels_wh": [
-    41,
-    1024
-   ]
-  },
-  {
-   "model": "destination_rack_4_leg_1.3_-0.44",
-   "kind": "rack_upright",
-   "size_m": [
-    0.08,
-    0.08,
-    2.0
-   ],
-   "texture": "rack_upright.jpg",
-   "pixels_wh": [
-    41,
-    1024
-   ]
-  },
-  {
-   "model": "destination_rack_4_leg_1.3_0.44",
-   "kind": "rack_upright",
-   "size_m": [
-    0.08,
-    0.08,
-    2.0
-   ],
-   "texture": "rack_upright.jpg",
-   "pixels_wh": [
-    41,
-    1024
-   ]
-  },
-  {
-   "model": "destination_rack_4_shelf_0.25",
-   "kind": "shelf_deck",
-   "size_m": [
-    2.8,
-    1.0,
-    0.08
-   ],
-   "texture": "shelf_deck.jpg",
-   "pixels_wh": [
-    717,
-    256
-   ]
-  },
-  {
-   "model": "destination_rack_4_shelf_1.0",
-   "kind": "shelf_deck",
-   "size_m": [
-    2.8,
-    1.0,
-    0.08
-   ],
-   "texture": "shelf_deck.jpg",
-   "pixels_wh": [
-    717,
-    256
-   ]
-  },
-  {
-   "model": "destination_rack_4_shelf_1.75",
-   "kind": "shelf_deck",
-   "size_m": [
-    2.8,
-    1.0,
-    0.08
-   ],
-   "texture": "shelf_deck.jpg",
-   "pixels_wh": [
-    717,
-    256
-   ]
-  },
-  {
    "model": "floor_transfer_corridor_1",
    "kind": "concrete",
    "size_m": [
@@ -1447,20 +1349,6 @@
     550
    ],
    "signs": []
-  },
-  {
-   "model": "sample_fit_medium_01",
-   "kind": "sample",
-   "size_m": [
-    0.3,
-    0.25,
-    0.24
-   ],
-   "texture": "sample_grain.jpg",
-   "pixels_wh": [
-    256,
-    256
-   ]
   },
   {
    "model": "sample_reject_wide_01",

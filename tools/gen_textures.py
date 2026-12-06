@@ -18,6 +18,7 @@
 """
 import argparse
 import hashlib
+import itertools
 import json
 import sys
 import xml.etree.ElementTree as ET
@@ -334,7 +335,8 @@ def target_models(world_path):
             kind = 'shelf_deck'
         elif name.startswith('cargo_box_'):
             kind = 'cargo_box'
-        elif name.startswith('sample_'):
+        # Keep the C1 box's original training material.
+        elif name.startswith('sample_') and name != 'sample_fit_medium_01':
             kind = 'sample'
         else:
             continue
@@ -378,16 +380,13 @@ def main():
     records = []
 
     cargo_sizes = []
-    env_index = -1
+    # 최초 월드의 바닥·벽 시드 번호를 보존한다. 중간의 9~78은 공유 질감을 쓰는 랙 부품 번호였다.
+    surface_seeds = itertools.chain(range(9), itertools.count(79))
 
     for target in targets:
         name, kind, size = target['model'], target['kind'], target['size_m']
-        # 시드 순번은 1차 대상(바닥·벽·랙·선반)만 센다. 상자 대상을 추가해도 1차 질감이 바뀌지 않게 한다.
-        if kind not in ('cargo_box', 'sample'):
-            env_index += 1
-        index = env_index
-        # 대상마다 시드를 고정 파생해 재생성 결과가 같게 한다.
-        rng = np.random.default_rng([args.seed, index])
+        if kind in ('concrete', 'wall'):
+            rng = np.random.default_rng([args.seed, next(surface_seeds)])
         extra = {}
 
         if kind == 'concrete':

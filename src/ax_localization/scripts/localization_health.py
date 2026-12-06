@@ -129,32 +129,55 @@ def difference(a, b):
 
 
 # 공분산(6×6 행 우선 36개)에서 위치·방향 표준편차를 꺼낸다. 유한하지 않거나 음수 분산이면 None.
-# 판단에 쓰는 대각(xx·yy m², yaw rad²)이 [−ROUNDOFF_VARIANCE, 0)이면 반올림 오차로 보고 내부 계산에서만 0으로 쓴다.
-def covariance_std(covariance):
-    return covariance_std_detail(covariance)[0]
+# 판단에 쓰는 대각(xx·yy m², yaw rad²)이 [−경계, 0)이면 반올림 오차로 보고 내부 계산에서만 0으로 쓴다.
+# pose: 그 공분산을 낸 추정 자세(map x, y, yaw). 주면 xx·yy 경계가 평균 위치에 비례해 커진다(roundoff_bounds).
+def covariance_std(covariance, pose=None):
+    return covariance_std_detail(covariance, pose)[0]
 
 
-# 반올림 오차로 볼 대각 분산 음수의 경계(분산 단위). Nav2 Jazzy AMCL은 initial_poses(set_initial_pose) 경로에서
+# 반올림 오차로 볼 대각 분산 음수의 고정 경계(분산 단위). Nav2 Jazzy AMCL은 initial_poses(set_initial_pose) 경로에서
 # 초기 공분산 0으로 필터를 시작하고, pf 통계가 yaw 분산을 −2·ln(sqrt((Σw·cosθ)² + (Σw·sinθ)²)), 선형 분산을 E[x²]−평균²로
 # 계산한다. 입자 2000개(config/amcl.yaml max_particles) 합의 반올림으로 본 yaw 분산 오차 규모는 설명용 추정으로
 # 1e-12 이하이며(설치본 동일 커밋·모든 연산 오차를 증명한 엄밀 상한 아님), 관측값은 −1.09e-13이었다.
-# 정확도·수렴 근거가 아니며, 이보다 큰 음수는 계속 무효다. 원점에서 먼 위치의 선형 분산은 상쇄 오차가 이 경계를
-# 넘을 수 있으며, 이는 미지원 범위로 두고 보수적으로 무효 처리한다(경계 확대·위치 비례 경계 없음).
+# 정확도·수렴 근거가 아니며, 이보다 큰 음수는 계속 무효다. yaw 경계는 이 값으로 고정한다.
 ROUNDOFF_VARIANCE = 1e-12
+
+# 선형 분산(xx·yy)의 위치 비례 경계 계수(무차원). 경계 = ROUNDOFF_VARIANCE + ROUNDOFF_RELATIVE·평균².
+# 2026-12-06 변경(GitHub #101): 이전에는 "원점에서 먼 위치는 미지원, 위치 비례 경계 없음"으로 두었으나, 4대 구성
+# robot_3 launch 초기 위치 map (−10.2, −2.4)에서 공분산 0 시작 추정이 cov[0] −8.19e-12·cov[1] −2.44e-12로 와
+# std가 None(LOST ESTIMATE_INVALID)이 됐고, 초기 산포(INITIAL_SPREAD)와 재시작 감지(AmclResetDetector)가 모두 빠졌다.
+# 같은 자세 입자 2000개·균일 가중으로 E[x²]−평균²를 double 순차 누적해 재연하면 −8.185e-12·−2.441e-12로 관측과 같고,
+# 상쇄 오차는 평균²에 비례한다(|xx|/x² 실측·재연 최대 약 1.2e-13, x 3~28 m). 계수 1e-12는 그 최대의 약 8배 여유이며,
+# 지도 끝(|x| 29 m)에서도 경계 8.4e-10 m²(std 2.9e-5 m)라 판정 임계(위치 std 하한 등)에 영향이 없다.
+# 0으로 본 결과는 COVARIANCE_COLLAPSED(OK 아님)로 판정되므로 무효를 정상으로 바꾸지 않는다. 경계 밖 음수·NaN·inf는 계속 무효.
+ROUNDOFF_RELATIVE = 1e-12
+
+
+# 대각(xx, yy, yaw) 음수 허용 경계. 자세가 없거나 유한하지 않으면 고정 경계만 쓴다.
+def roundoff_bounds(pose=None):
+    if (pose is None or len(pose) < 2
+            or not all(isinstance(value, (int, float)) and math.isfinite(value) for value in pose[:2])):
+        return ROUNDOFF_VARIANCE, ROUNDOFF_VARIANCE, ROUNDOFF_VARIANCE
+
+    x, y = pose[0], pose[1]
+
+    return (ROUNDOFF_VARIANCE + ROUNDOFF_RELATIVE * x * x,
+            ROUNDOFF_VARIANCE + ROUNDOFF_RELATIVE * y * y,
+            ROUNDOFF_VARIANCE)
 
 
 # covariance_std와 같고, 0으로 본 대각 항목 목록 [{"index", "value"}](진단용, 원래 값)을 함께 돌려준다.
 # 입력 배열은 바꾸지 않는다.
-def covariance_std_detail(covariance):
+def covariance_std_detail(covariance, pose=None):
     if len(covariance) != 36:
         return None, []
 
     variances, normalized = [], []
 
-    for index in (0, 7, 35):
+    for index, bound in zip((0, 7, 35), roundoff_bounds(pose)):
         value = covariance[index]
 
-        if not math.isfinite(value) or value < -ROUNDOFF_VARIANCE:
+        if not math.isfinite(value) or value < -bound:
             return None, []
 
         if value < 0:
@@ -443,7 +466,9 @@ def evaluate(inputs, now, config, clock_valid=True, std_floor=0.0):
         return Health(UNKNOWN, False, "NOT_INITIALIZED")
 
     lost, degraded = [], []
-    std = covariance_std(inputs.amcl_covariance) if inputs.amcl_covariance is not None else None
+    # 반올림 경계는 그 공분산을 낸 amcl_pose 위치에 비례한다(#101).
+    std = (covariance_std(inputs.amcl_covariance, inputs.amcl_pose)
+           if inputs.amcl_covariance is not None else None)
 
     # 추정 수치
     if inputs.amcl_pose is not None and (std is None or not finite_pose(inputs.amcl_pose)):
@@ -1321,7 +1346,7 @@ class Reinitializer:
     # 초기 위치 전달 뒤의 AMCL 추정을 기록한다. 실패 뒤의 추정은 회복 근거 판단용으로 따로 쌓는다.
     # 비유한·같은·역행 stamp는 새 추정이 아니므로 회복 근거(갱신 수)에 넣지 않는다.
     def on_amcl(self, stamp, pose, covariance):
-        std = covariance_std(covariance)
+        std = covariance_std(covariance, pose)
 
         if not new_stamp(self.last_amcl, stamp):
             return

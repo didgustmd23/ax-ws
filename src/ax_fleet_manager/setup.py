@@ -25,6 +25,7 @@ setup(
         'console_scripts': [
             'group_dev_publisher = ax_fleet_manager.group_node:main',
             'd2_dev_intake = ax_fleet_manager.intake_node:main',
+            'd2_dev_live = ax_fleet_manager.live_node:main',
         ],
     },
 )

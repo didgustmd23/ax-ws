@@ -114,10 +114,15 @@ class Ax2Revision(unittest.TestCase):
                 self.assertEqual(sum(n.startswith('cargo_box_') for n in models),0)
                 self.assertEqual({n for n in models if n.startswith('sample_')},
                                  {'sample_fit_medium_01', 'sample_reject_wide_01'})
-                for name, channel in (('sample_fit_medium_01', 1),
-                                      ('sample_reject_wide_01', 0)):
-                    color=np.fromstring(models[name].findtext('link/visual/material/diffuse'),sep=' ')
-                    self.assertGreater(color[channel],max(color[(channel+1)%3],color[(channel+2)%3]))
+                brown = models['sample_fit_medium_01']
+                training_box = ET.parse(ROOT / 'docs/evidence/w4_c1/test_box.sdf').find('model/link')
+                for tag in ('collision/geometry/box/size', 'visual/geometry/box/size',
+                            'visual/material/ambient', 'visual/material/diffuse'):
+                    self.assertEqual(brown.findtext('link/' + tag), training_box.findtext(tag))
+                self.assertIsNone(brown.find('link/visual/material/pbr'))
+                red = models['sample_reject_wide_01']
+                color = np.fromstring(red.findtext('link/visual/material/diffuse'), sep=' ')
+                self.assertGreater(color[0], max(color[1:3]))
                 for name,m in models.items():
                     if not name.startswith('floor_transfer_corridor'):continue
                     self.assertEqual(m.findtext('static'),'true')

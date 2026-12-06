@@ -8,12 +8,14 @@
 
 from dataclasses import dataclass, replace
 import math
+import threading
 import time
 import uuid
 
 import rclpy
 from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.clock import Clock, ClockType
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -26,6 +28,7 @@ from ax_interfaces.msg import (
     ExecutionLeaseGrant,
     ExecutionLeaseRequest,
     ExecutionLeaseRevoke,
+    GroupTaskList,
     ToolHoldState,
 )
 from ax_interfaces.srv import ToolCommand
@@ -35,7 +38,10 @@ from .c4_state_machine import (
     C4StateMachine,
     ExecutionResult,
     GoalSnapshot,
+    HoldStateSnapshot,
+    HoldStateTracker,
     LeaseGrant,
+    PeerTaskSnapshot,
     Phase,
     Validation,
 )
@@ -49,6 +55,16 @@ class _AttachCache:
     received_at: float = 0.0
 
 
+@dataclass
+class _FleetTaskCache:
+    """D2 작업 목록과 수신 시각. 무효 목록은 보관하지 않는다."""
+
+    message: GroupTaskList | None = None
+    received_at: float = 0.0
+    source_session_id: str = ""
+    revision: int = 0
+
+
 class ManipulateObjectServer(Node):
     """한 로봇의 조작 Goal을 순차적으로 보호 실행하는 C4 노드."""
 
@@ -59,11 +75,18 @@ class ManipulateObjectServer(Node):
         self.mock_execution = bool(p("mock_execution", False).value)
         self.feedback_period_s = float(p("feedback_period_s", 0.1).value)
         self.state_ttl_s = float(p("state_ttl_s", 0.3).value)
+        self.hold_publish_period_s = 0.1
+        self.hold_state_ttl_s = 0.5
         self.arm_joint_names = list(p("mock_arm_joint_names", ["joint_1"]).value)
         self.mock_arm_positions = list(p("mock_arm_positions", [0.0]).value)
         self.session_id = uuid.uuid4().hex
         self.machine = C4StateMachine(self.robot_id)
         self.attach = _AttachCache()
+        self.fleet_tasks = _FleetTaskCache()
+        self.hold_states = HoldStateTracker(
+            ttl_s=self.hold_state_ttl_s, session_id=self.session_id)
+        self._hold_lock = threading.RLock()
+        self._fleet_tasks_lock = threading.RLock()
         self.grants: dict[str, ExecutionLeaseGrant] = {}
         self.revoked: dict[str, str] = {}
         self.active_goal = None
@@ -96,10 +119,20 @@ class ManipulateObjectServer(Node):
         self.create_subscription(
             AttachState, f"{base}/manipulation/attach_state",
             self._on_attach, state_qos, callback_group=self._callback_group)
+        # 계약 운영 토픽을 사용한다. 개발 D2의 /ax/dev 토픽은 운영 토픽과
+        # 분리되어 있으므로, 직접 remap하지 않고 별도 relay 또는 계약 메시지
+        # 주입 하네스를 통해 이 구독에 연결한다.
+        self.create_subscription(
+            GroupTaskList, "/ax/fleet/tasks", self._on_fleet_tasks,
+            state_qos, callback_group=self._callback_group)
 
         # C4 → D2: 공구 보유 판정. 수락 응답만으로 HELD를 발행하지 않는다.
         self.hold_pub = self.create_publisher(
             ToolHoldState, f"{base}/manipulation/hold_state", state_qos)
+        self.hold_timer = self.create_timer(
+            self.hold_publish_period_s, self._republish_hold,
+            clock=Clock(clock_type=ClockType.STEADY_TIME),
+            callback_group=self._callback_group)
 
         # C4 → A4: 실제 팔 제어기는 A4만 호출한다.
         self.arm_client = self.create_action_client(
@@ -156,6 +189,7 @@ class ManipulateObjectServer(Node):
             attempt_index=int(goal.execution.attempt_index),
             task_id=goal.execution.task_id,
             assignment_generation=int(goal.execution.assignment_generation),
+            transfer_id=goal.execution.transfer_id,
             object_id=goal.object_id,
             operation=int(goal.operation),
             peer_robot_id=goal.peer_robot_id,
@@ -176,7 +210,7 @@ class ManipulateObjectServer(Node):
                 goal.target_pose.header.stamp.sec > 0
                 or goal.target_pose.header.stamp.nanosec > 0
             ),
-            peer_verified=self.mock_execution or not goal.peer_robot_id,
+            peer_verified=not goal.peer_robot_id,
             budgets=budgets,
             has_candidate_preference=bool(goal.has_candidate_preference),
         )
@@ -189,7 +223,9 @@ class ManipulateObjectServer(Node):
         if goal_request.operation not in (ManipulateObject.Goal.PICK,
                                           ManipulateObject.Goal.PLACE):
             return GoalResponse.REJECT
-        return GoalResponse.ACCEPT_AND_EXECUTE
+        # Jazzy rclpy는 ACCEPT_AND_EXECUTE가 아니라 ACCEPT를 사용한다.
+        # ActionServer의 기본 실행 경로는 execute_callback으로 이어진다.
+        return GoalResponse.ACCEPT
 
     def _on_cancel(self, goal_handle):
         """취소는 무조건 새 하위 명령을 만들지 않는 방향으로 수락한다."""
@@ -221,6 +257,66 @@ class ManipulateObjectServer(Node):
         if message.robot_id != self.robot_id:
             return
         self.attach = _AttachCache(message=message, received_at=time.monotonic())
+
+    def _on_fleet_tasks(self, message):
+        """D2 작업 목록을 세션·revision 순서대로 보관한다."""
+
+        meta = message.meta
+        session_id = meta.source_session_id
+        revision = int(meta.revision)
+        with self._fleet_tasks_lock:
+            if not meta.valid or not session_id or revision <= 0:
+                self.fleet_tasks = _FleetTaskCache(received_at=time.monotonic())
+                return
+            if (session_id == self.fleet_tasks.source_session_id
+                    and revision < self.fleet_tasks.revision):
+                return
+            self.fleet_tasks = _FleetTaskCache(
+                message=message,
+                received_at=time.monotonic(),
+                source_session_id=session_id,
+                revision=revision,
+            )
+
+    def _peer_task_snapshot(self, goal: GoalSnapshot) -> PeerTaskSnapshot | None:
+        """Goal 식별자와 일치하는 신선한 D2 작업의 상대 배정을 추출한다."""
+
+        if not goal.peer_robot_id:
+            return None
+        with self._fleet_tasks_lock:
+            cache = self.fleet_tasks
+            message = cache.message
+            if message is None or time.monotonic() - cache.received_at > 3.0:
+                return None
+            meta = message.meta
+            stamp_s = meta.header.stamp.sec + meta.header.stamp.nanosec / 1e9
+            now_s = self.get_clock().now().nanoseconds / 1e9
+            if (not meta.valid or not meta.source_session_id
+                    or int(meta.revision) <= 0 or stamp_s <= 0
+                    or now_s <= 0 or now_s < stamp_s
+                    or now_s - stamp_s > 3.0):
+                return None
+            task = next(
+                (item for item in message.tasks
+                 if item.task_id == goal.task_id), None)
+            if task is None:
+                return None
+            if (not task.transfer_id or task.assignment_generation <= 0
+                    or not task.manipulator_robot_id
+                    or not task.transporter_robot_id):
+                return None
+            return PeerTaskSnapshot(
+                task_id=task.task_id,
+                transfer_id=task.transfer_id,
+                assignment_generation=int(task.assignment_generation),
+                manipulator_robot_id=task.manipulator_robot_id,
+                transporter_robot_id=task.transporter_robot_id,
+            )
+
+    def _verify_peer_task(self, goal: GoalSnapshot) -> Validation:
+        """상대 작업 검증 실패 시 어떤 물리 단계도 시작하지 않는다."""
+
+        return self.machine.validate_peer_task(goal, self._peer_task_snapshot(goal))
 
     def _attempt_usage_messages(self, execution):
         """상태 머신의 시도 기록을 Action의 AttemptUsage 배열로 변환한다."""
@@ -260,19 +356,40 @@ class ManipulateObjectServer(Node):
         feedback.usage = self._attempt_usage_messages(execution)
         goal_handle.publish_feedback(feedback)
 
-    def _publish_hold(self, goal: GoalSnapshot, state: int, evidence: str):
-        """C4가 판정한 보유 상태를 D2에 발행한다."""
+    def _publish_hold(
+        self, goal: GoalSnapshot, state: int, evidence: str,
+        *, evidence_valid: bool = True,
+    ):
+        """새 보유 판정을 기록하고 즉시 발행한다."""
+
+        with self._hold_lock:
+            snapshot = self.hold_states.update(
+                goal.object_id, state, evidence, time.monotonic(),
+                evidence_valid=evidence_valid)
+            self._publish_hold_snapshot(snapshot)
+
+    def _republish_hold(self):
+        """마지막 상태를 10 Hz로 재발행하되, 만료 상태는 UNKNOWN으로 보낸다."""
+
+        with self._hold_lock:
+            snapshot = self.hold_states.current(time.monotonic())
+            if snapshot is not None:
+                self._publish_hold_snapshot(snapshot)
+
+    def _publish_hold_snapshot(self, snapshot: HoldStateSnapshot):
+        """snapshot을 ROS 메시지로 변환한다. 재발행은 revision을 바꾸지 않는다."""
 
         message = ToolHoldState()
         message.robot_id = self.robot_id
-        message.object_id = goal.object_id
-        message.state = state
-        message.evidence = evidence
-        message.meta.valid = bool(evidence)
+        message.object_id = snapshot.object_id
+        message.state = snapshot.state
+        message.evidence = snapshot.evidence
+        message.meta.valid = snapshot.valid
+        message.meta.validity_reason = "" if snapshot.valid else snapshot.evidence
         message.meta.schema_version = 1
         message.meta.source_id = "c4_manipulate_object_server"
         message.meta.source_session_id = self.session_id
-        message.meta.revision = int(time.monotonic_ns() & 0x7FFFFFFFFFFFFFFF)
+        message.meta.revision = snapshot.revision
         message.meta.header.stamp = self.get_clock().now().to_msg()
         self.hold_pub.publish(message)
 
@@ -571,7 +688,9 @@ class ManipulateObjectServer(Node):
                     need_reobservation_move=True,
                     observation_reason="NEED_REOBSERVATION_MOVE",
                 )
-            self._publish_hold(goal, C4StateMachine.HELD, reason)
+            self._publish_hold(
+                goal, C4StateMachine.HELD, reason,
+                evidence_valid=not self.mock_execution)
             return ExecutionResult("SUCCEEDED", hold_state=C4StateMachine.HELD)
 
         execution.phase = Phase.PLACING
@@ -598,7 +717,9 @@ class ManipulateObjectServer(Node):
                 need_reobservation_move=True,
                 observation_reason="NEED_REOBSERVATION_MOVE",
             )
-        self._publish_hold(goal, C4StateMachine.RELEASED, reason)
+        self._publish_hold(
+            goal, C4StateMachine.RELEASED, reason,
+            evidence_valid=not self.mock_execution)
         return ExecutionResult("SUCCEEDED", hold_state=C4StateMachine.RELEASED)
 
     def _execute(self, goal_handle):
@@ -609,6 +730,13 @@ class ManipulateObjectServer(Node):
         """
 
         goal = self._snapshot(goal_handle)
+        peer_check = self._verify_peer_task(goal)
+        if not peer_check.ok:
+            goal_handle.abort()
+            return self._result_message(
+                ExecutionResult("FAILED", peer_check.reason_code, peer_check.detail))
+        if goal.peer_robot_id:
+            goal = replace(goal, peer_verified=True)
         execution, cached, validation = self.machine.accept(goal)
         if cached is not None:
             message = self._result_message(cached)

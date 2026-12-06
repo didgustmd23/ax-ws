@@ -9,20 +9,20 @@
     {
       "model": "sample_fit_medium_01",
       "size_m": [
-        0.3,
-        0.25,
-        0.24
+        0.2,
+        0.2,
+        0.2
       ],
       "position_m": [
         -11.200000000000001,
         -5.1,
-        0.122
+        0.102
       ],
       "individual_size_fit": true,
       "reason": "fits_empty_deck",
       "mass_kg": 0.36,
       "stack_level": 1,
-      "stack_height_m": 0.242
+      "stack_height_m": 0.202
     },
     {
       "model": "sample_reject_wide_01",
@@ -46,7 +46,7 @@
   "layout": {
     "zone": "source_warehouse_south",
     "box_count": 2,
-    "description": "Two individual ground-level boxes: one green size-fit sample and one red oversize sample; all other cargo removed.",
+    "description": "Two individual ground-level boxes: one brown C1 training sample and one red oversize sample; all other cargo removed.",
     "clear_lanes": [
       {
         "name": "south_rear_return",
@@ -76,7 +76,7 @@
           -11.200000000000001,
           -5.1
         ],
-        "height_m": 0.242
+        "height_m": 0.202
       },
       {
         "models": [

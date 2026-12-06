@@ -5,14 +5,14 @@
 
 | 색 | 모델 이름 | 크기(X×Y×Z) | 중심 위치(X,Y,Z), m |
 |---|---|---|---|
-| 초록 | `sample_fit_medium_01` | 30×25×24 cm | (-11.2, -5.1, 0.122) |
+| 갈색 | `sample_fit_medium_01` | 20×20×20 cm | (-11.2, -5.1, 0.102) |
 | 빨강 | `sample_reject_wide_01` | 85×85×25 cm | (-11.2, -3.8, 0.127) |
 
 두 상자는 기존 지면 위치의 동적 물체로 개별 충돌 형상·질량을 유지한다.
-초록은 빈 적재판 72×72×50cm에 개별 크기가 들어가고, 빨강은 폭·깊이가 초과한다는 시험용 표시다.
+갈색은 빈 적재판 72×72×50cm에 개별 크기가 들어가고, 빨강은 폭·깊이가 초과한다는 시험용 표시다.
 무게·집기 성공이나 자동 인식 결과를 뜻하지 않는다. `box_samples.json`에 현재 두 상자만 기록한다.
 
-벽·선반·바닥·3개 통로·로봇 출발 위치는 유지한다. 출발 창고는 X -22~-4m, 도착 창고는 X 4~22m다.
+출발 창고는 X -22~-4m, 도착 창고는 X 4~22m다.
 통로는 길이 8m·유효 폭 1.8m, 중심 Y 약 -5.02/0/5.08m다.
 로봇 1~4 출발 좌표는 (-10,-2.4), (-6.8,0), (-17,-2.4), (-13,-2.4)m다.
 
@@ -24,6 +24,7 @@
 | 도착 창고 남쪽 | (18.0, -6.5) |
 
 `robot_test.launch.py`가 두 월드 모두에 반경 0.45 m의 파란색 충전 패드를 배치한다.
+도착 충전 패드와 겹치던 4번 선반(판 3개와 기둥 4개)은 두 월드에서 제거했다.
 패드는 충돌 형상이 없는 바닥 표시다. 로봇 중심이 반경 안에서 1초간 정지하면 충전이 시작된다.
 시뮬레이션 시작 잔량은 100%다. 완충 상태에서 연속 주행하면 18시간 후 방전되며,
 대기전력은 주행 소비전력의 15%다. 완전 방전 상태에서 완충까지 4시간이 걸린다.
@@ -41,8 +42,7 @@ source install/setup.bash
 ros2 launch ax_control simulation.launch.py
 ```
 
-채택 지도 revision 1은 이전 상자 배치에서 만든 결과다. 제거한 상자의 점유가 남을 수 있으므로 현재 월드와 동일한 지도라고 간주하지 않는다.
-지도 재생성·평가·채택은 B2 절차로 별도 진행하며 기존 지도나 과거 증거는 덮어쓰지 않는다.
+채택 지도 revision 2는 도착 충전소의 4번 선반이 있던 월드에서 만들었다. 충전소 주변에는 이전 선반의 점유가 남을 수 있다. 두 월드에 대한 지도 적용 상태는 [B2 적용 월드 목록](../../../ax_localization/maps/ax_warehouse/applicable_worlds.yaml)에 기록한다.
 
 ## 질감과 단색 보존 월드
 
@@ -51,10 +51,10 @@ ros2 launch ax_control simulation.launch.py
 
 | 파일 | 내용 | sha256 |
 |---|---|---|
-| `ax_warehouse.world` | 기준(기본). 단색 월드의 재질 99개에 `<pbr><metal><albedo_map>`만 더한 생성 파일 | `6c78d56c…` |
-| `ax_warehouse_plain.world` | 단색 보존본. 같은 두 상자 배치의 단색 원본 | `9b5bb281…` |
+| `ax_warehouse.world` | 기준(기본). 단색 월드의 재질 91개에 `<pbr><metal><albedo_map>`만 더한 생성 파일 | `ed592550…` |
+| `ax_warehouse_plain.world` | 단색 보존본. 같은 두 상자 배치의 단색 원본 | `3feeba92…` |
 
-- **구조:** 대상 재질은 바닥 5·벽 22·랙 기둥 40·선반판 30·운반 상자 0·샘플 2개다.
+- **구조:** 대상 재질은 바닥 5·벽 22·랙 기둥 36·선반판 27·운반 상자 0·샘플 1개다. 갈색 상자는 C1 학습에 사용한 재질을 쓴다.
   geometry·pose·collision·inertial·plugin과 월드 이름 `ax_test`는 두 파일이 같다.
 - **단색 보존 이유:** 채택 지도 revision 1은 상자를 제거하기 전 단색 월드에서 만들었다(`map_info.yaml` 월드 해시 `9b5bb281…`).
   구조를 바꿀 때 고치는 원본도 이 파일이다. 질감과 무관한 비교·회귀가 필요할 때 단색 월드로 실행한다.
@@ -89,6 +89,4 @@ ros2 launch ax_description robot_test.launch.py world:=planned/ax_warehouse_plai
 - **LiDAR 영향:** 같은 경로 주행에서 두 월드의 LiDAR 거리가 같았다(차이 0 m, RTF 약 0.22로 같음).
   - 근거: `log/b2_textured_world/20261112_074753/runs/20261112_093103/REPORT.md`. C 회차 1·2에서도 같은 자세 86·92쌍의 최대 차이가 0.0·0.055 mm였다(`log/b2_custom_warehouse/20261112_100617/option_c/REPORT.md`, 작성 PC 기록, Git 제외).
   - 같은 조건 S2 지도 작성의 위치 오차 차이(예: C 회차 1 단색 0.225 m, 질감 0.198 m)는 질감 효과가 아니다. 회차 간 SLAM 변동이다.
-- **지도:** 채택 지도 `ax_localization/maps/ax_warehouse`(revision 1)는 단색 월드(`9b5bb281…`)에서 만들었다.
-  - LiDAR가 같으므로 기준(질감) 월드에서도 지도 내용은 유효하다. 적용 월드 목록은 `ax_localization/maps/ax_warehouse/applicable_worlds.yaml`이며 `map_info.yaml`(생성 파일)과 `map_revision: 1`은 그대로다.
-  - B2 지도 작성 도구(`run_mapping_session.sh --world planned/ax_warehouse.world`)는 이제 질감 월드로 실행하고, 그 월드 해시를 기록한다.
+- B2 지도 작성 도구(`run_mapping_session.sh --world planned/ax_warehouse.world`)는 질감 월드로 실행하고, 그 월드 해시를 기록한다.

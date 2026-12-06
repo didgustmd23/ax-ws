@@ -50,6 +50,7 @@ def main():
     from gz.msgs10.pose_v_pb2 import Pose_V
     from gz.transport13 import Node as GazeboNode
     import rclpy
+    from rclpy.clock import Clock, ClockType
     from rclpy.node import Node
     from sensor_msgs.msg import BatteryState
     from std_msgs.msg import Bool
@@ -80,7 +81,8 @@ def main():
 
             if not self.transport.subscribe(Pose_V, self.topic, receive):
                 raise RuntimeError(f'Cannot subscribe to {self.topic}')
-            self.create_timer(0.2, self.publish_state)
+            # Publish the cached state during sim pauses without integrating wall time.
+            self.create_timer(0.2, self.publish_state, clock=Clock(clock_type=ClockType.STEADY_TIME))
 
         def publish_state(self):
             now = self.get_clock().now()

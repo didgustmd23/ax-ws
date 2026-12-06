@@ -1,0 +1,70 @@
+{
+  "event": "detection_result",
+  "wall_boottime_s": 165.21512588,
+  "ros_now_ns": 3900000000,
+  "stamp_ns": 3828000000,
+  "stamp_s": 3.828,
+  "frame_id": "robot_2/front_rgbd_optical_frame",
+  "source": "robot_2/sensors/front_rgbd/processed",
+  "robot_id": "robot_2",
+  "n_detections": 1,
+  "detection_index": 0,
+  "class_id": "box",
+  "score": 0.768328845500946,
+  "link_status": "LINKED",
+  "reasons": [],
+  "array_compute_s": 0.03442334400000391,
+  "plane_fit": {
+    "status": "VALID",
+    "reasons": [],
+    "validity_scope": "plane_fit",
+    "observation_id": "obs-67684a557d8feab622fd",
+    "stamp_ns": 3828000000,
+    "stamp_origin": "header",
+    "frame_id": "robot_2/front_rgbd_optical_frame",
+    "observed_frame_id": "robot_2/front_rgbd_optical_frame",
+    "roi_origin": "c1_detection",
+    "normal_convention": "camera_facing",
+    "center": [
+      -0.0010236101392582721,
+      0.3080105570808031,
+      1.1299538687487327
+    ],
+    "normal": [
+      -9.699511544137705e-08,
+      -0.0015431144233867683,
+      -0.9999988093982247
+    ],
+    "tangent": [
+      3.604285179190466e-05,
+      0.9999988087486812,
+      -0.001543114425880432
+    ],
+    "width_m": 0.2000118095987794,
+    "depth_m": 0.20604015190116243,
+    "axis_ambiguous": true,
+    "quality": {
+      "roi_pixel_count": 12036,
+      "valid_point_count": 12036,
+      "valid_fraction": 1.0,
+      "edge_clipped": false,
+      "roi_used": [
+        269,
+        329,
+        371,
+        447
+      ],
+      "inlier_fraction": 0.8148886673313394,
+      "second_plane_fraction": 0.09887005649717515,
+      "component_fraction": 1.0,
+      "plane_rms_m": 0.0004930240019252263,
+      "plane_p95_m": 0.00019107206124485958,
+      "surface_point_count": 9808,
+      "incidence_deg": 15.20303395529305
+    }
+  },
+  "transform": {
+    "status": "DISABLED"
+  },
+  "wait_wall_s": 0.03447703500000898
+}

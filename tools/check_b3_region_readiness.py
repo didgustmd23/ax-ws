@@ -77,7 +77,9 @@ def audit():
     checks.append(dict(name='reference_transform_matches_map_metadata', passed=all(
         math.isclose(value, initial[key], abs_tol=1e-6) for value, key in zip(
             transform, ('x_m', 'y_m', 'yaw_rad')))))
-    for world in applicable['applicable_worlds']:
+    # source_commit 항목은 과거 회차용이다. 현재 배포된 파일은 지도 적용 대기 중이어도 대조한다.
+    current_worlds = [world for world in applicable['applicable_worlds'] if not world.get('source_commit')]
+    for world in current_worlds + (applicable.get('pending_worlds') or []):
         path = ROOT / 'src/ax_description/worlds' / world['launch_name']
         checks.append(dict(name='world_hash:' + world['launch_name'], passed=(
             path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == world['sha256'])))

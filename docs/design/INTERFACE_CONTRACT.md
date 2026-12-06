@@ -53,7 +53,7 @@
 | `header.stamp` | 관측·판정 시각(sim time). 소비자는 표본 나이로 최신성을 검사 |
 | `schema_version` | 메시지 계약 버전 |
 | `source_id` | 발행 노드 식별자 |
-| `source_session_id` | 생산자 프로세스가 시작할 때마다 새로 발급. 세션이 바뀌면 소비자는 revision 비교를 새로 시작 |
+| `source_session_id` | 생산자 프로세스가 시작할 때마다 새로 발급. 생산자가 sim 시간(`use_sim_time`)을 쓰는 중 ROS 시각이 직전 발행 stamp보다 역행하면(sim 시간 리셋 등) 실행 중에도 새로 발급하고 revision은 이어 간다. 시스템 시계 역행에는 발급하지 않는다(현재 D2 개발 출력만 구현, 허용 오차 0.1 s는 개발용 잠정값). 세션이 바뀌면 소비자는 revision 비교를 새로 시작 |
 | `revision` | 같은 세션에서 상태 변경마다 1 증가. 0은 발행 전 |
 | `valid` / `validity_reason` | 생산자의 유효성 판단. `false`는 정상·성공으로 해석하지 않음 |
 
@@ -211,7 +211,17 @@ B4 배터리는 기존 `SafetyState` 경로를 재사용한다. 표준
 | `/ax/robot_<n>/sensors/tool_tof` | Topic · `sensor_msgs/Range` | B1(전처리·무효값 검사) → C | SENSOR · raw와 같은 주기 | B1 |
 | `/ax/robot_<n>/manipulation/hold_state` | Topic · `ToolHoldState` | C4 → D2 | STATE · 10 Hz · 0.5 s | C4 |
 | `/ax/robot_<n>/manipulation/candidates` | Topic · `CandidateSetList` | C3 → D4 | STATE · 관측 갱신 시 + 1 Hz · 3.0 s | C3 |
+| `/ax/robot_<n>/perception/surfaces` | Topic · `SurfaceObservation`(항목 `SurfaceGeometry`) | C2 → C3·C4 | EVENT · 검출 결과마다(VALID·거절 모두. 배열 단위 거부는 C2 로컬 기록만) | C2 |
 | `/ax/robot_<n>/load/state` | Topic · `LoadState` | A3(운송 로봇) → D2·**상대 로봇 A4** | STATE · 10 Hz · 0.5 s | A3 |
+
+C2 표면 관측(`perception/surfaces`, #123, schema 1)은 검출 1개의 관측된 윗면 사실만 담는다.
+
+- `meta.valid=true`는 평면 적합(`validity_scope=plane_fit`) 유효일 뿐이며 등록 물체 동일성·바깥 법선·흡착 적합·집기 성공이 아니다. 거절 관측도 `reasons`와 함께 발행한다.
+- object_id·질량·`scene_revision`·흡착 적합·관측–물체 대응 판정은 메시지에 넣지 않는다. C3·C4가 C2 어댑터 입력(`AdapterInputs`)으로 붙인다.
+- 권위 시각은 정수 `stamp_ns`이고 `meta.header.stamp`와 정확히 같아야 한다. `meta.header.frame_id`는 처음 관측한 카메라 optical frame이며 `observed` 기하도 이 frame이다. `transformed`는 C2가 관측 stamp의 TF로 변환한 경우(`TRANSFORM_OK`)에만 1개 있다.
+- EVENT라 STATE 재발행·무수신 만료(D-05)는 적용하지 않는다. `revision`은 같은 세션의 발행 순번이고 표본 나이는 소비자가 `stamp_ns`로 잰다(C3 `observation_ttl_s`).
+- 소비자는 메시지를 직접 해석하지 않고 C2 소유 변환 `ax_perception/scripts/c2_surface_message.py`의 `observation_from_message()`·`adapt_message()`를 쓴다.
+- 발행 설정 `publish_surfaces`(기본 true)·`surfaces_topic`(기본 `perception/surfaces`)은 C2 노드의 "모든 설정 필수, 기본값 없음" 원칙의 예외다(사용자 결정, #123).
 
 인계 중 상호 배제(DEC-19)는 각 로봇의 A4가 강제한다.
 
@@ -476,7 +486,7 @@ A가 자기 세션 ID(`a_session_id`)를 넣어 `assignment_check/request`를 �
 
 **경로·조회**
 - 주행 명령 경로: Nav2 → `/ax/robot_<n>/nav/cmd_vel` → A4 게이트 → `/ax/robot_<n>/diff_drive_controller/cmd_vel`(모두 `TwistStamped`, 4.3절). Nav2 입력 무수신·오래된 stamp 기준은 0.2 s이며 넘으면 0 속도.
-- 관제 화면: 범용 조회 API는 두지 않는다. 상태는 4절의 STATE·EVENT Topic을 구독하고, 예산은 읽기 전용 `QueryBudget`, 실패 이력은 `/ax/fleet/failures/history`로 본다. 웹 화면이 필요하면 `rosbridge_server`로 중계하되 **읽기 전용 Topic만** 노출하고 Service와 쓰기 Topic(모드 설정·정지·고장 해제 등)은 노출하지 않는다. 정지 요청 버튼은 SROS2 권한을 가진 관제 노드가 `RequestSafeStop`을 호출한다.
+- 관제 화면: 범용 조회 API는 두지 않는다. 상태는 4절의 STATE·EVENT Topic을 구독하고, 예산은 관제 노드가 읽기 전용 `QueryBudget`을 호출해 결과를 표시하고, 실패 이력은 `/ax/fleet/failures/history`로 본다. 웹 화면은 `rosbridge_server`(읽기 전용 설정, `rosapi` 미실행) 또는 Topic 구독 전용 표시 중계 노드(D2 `ax_operations_console`, HTTP GET·HEAD만, 기본 `127.0.0.1`)로 중계한다. 어느 쪽도 Service·Action·쓰기 Topic(모드 설정·정지·고장 해제 등)·파라미터 변경 경로를 노출하지 않는다. 표시 중계의 응답은 화면 표시 전용이며 다른 노드·Agent의 상태 원천으로 쓰지 않는다. 화면은 표시용으로 4절 표 밖의 `/ax/robot_<n>/amcl_pose`(B2 내부, 위치 표시)와 `/ax/robot_<n>/battery_state`(B4 입력)를 읽을 수 있으며 이 값을 판정·허가에 쓰지 않는다. `QueryBudget` 호출, 정지 요청(`RequestSafeStop`), 사후 조치 등록처럼 Service를 쓰는 기능은 웹 중계가 아니라 SROS2 권한을 가진 별도 관제 노드가 맡는다(사후 등록 API는 미정).
 - 보조 Service: 통로 해제 `ReleaseCorridor`(D3), 예산 조회 `QueryBudget`(D4), 고장 해제 `ClearFault`(A4, 시험 하네스·사후 조치 경로만 호출), 수동 전체 정지 `RequestSafeStop`(D4). 통로 조회는 `/ax/fleet/corridor/state` 구독으로 한다.
 
 **크기·센서**

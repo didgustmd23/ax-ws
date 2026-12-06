@@ -1,0 +1,33 @@
+{
+  "passed": true,
+  "fixture": true,
+  "observed": [
+    "simulated_clock_and_odom",
+    "b2_ok_and_both_filtered_scans",
+    "controller_server_available",
+    "planner_server_available",
+    "bt_navigator_available",
+    "nav_startup_response",
+    "fixture_drive_allowed",
+    "terminal_result",
+    "fresh_stopped"
+  ],
+  "waiting_target": [
+    -1.2,
+    1.5,
+    0.0
+  ],
+  "uuid": "e851e95effcf4b848705f90625690189",
+  "row": {
+    "execution_id": "w3-p1",
+    "robot": "robot_2",
+    "request": "{\"assignment_generation\": 1, \"assignment_id\": \"isolated-test-fixture\", \"frame\": \"map\", \"x\": -1.2, \"y\": 1.5, \"yaw\": 0.0}",
+    "goal_uuid": "e851e95effcf4b848705f90625690189",
+    "state": "ARRIVED",
+    "detail": "NAV2_STATUS_4"
+  },
+  "distance_m": 1.8481643966216477,
+  "goal_done_ns": 60511000000,
+  "stop_ns": 61982000000,
+  "stop_revision": 2376
+}

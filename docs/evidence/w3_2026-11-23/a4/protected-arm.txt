@@ -1,0 +1,1 @@
+[WARN] [1795440335.543232231] [ax.robot_2.a4_protected_arm_server]: ProtectedArmTrajectory requires validated joint limits and A3 lease. Default disabled.

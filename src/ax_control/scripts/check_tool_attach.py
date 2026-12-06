@@ -160,6 +160,11 @@ def remove_model(name):
 
 # A3·A4 모의 상대와 시험 클라이언트를 겸하는 노드
 class ToolAttachTester(Node):
+    # True(기본)면 모의 A4 actuation_state·모의 A3 lease 서버와 팔 제어기 직접 Action 클라이언트를 만든다.
+    # 실제 A3·A4와 함께 쓰는 하위 클래스(check_payload_a4.py)는 False로 둔다. 이때 셋 다 만들지 않으며
+    # self.actuation_publisher·self.lease_server·self.arm_client는 None이다(제어기 직접 구동 경로 없음).
+    MOCK_COUNTERPARTS = True
+
     # 모의 서비스·토픽과 시험 클라이언트를 연결한다
     def __init__(self, robot_id):
         super().__init__(
@@ -189,13 +194,18 @@ class ToolAttachTester(Node):
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
         )
 
-        self.actuation_publisher = self.create_publisher(
-            ActuationState,
-            f"{self.namespace}/safety/actuation_state",
-            qos,
-        )
+        self.actuation_publisher = None
+        self.lease_server = None
+        self.arm_client = None
 
-        self.create_timer(0.05, self.publish_actuation)
+        if self.MOCK_COUNTERPARTS:
+            self.actuation_publisher = self.create_publisher(
+                ActuationState,
+                f"{self.namespace}/safety/actuation_state",
+                qos,
+            )
+
+            self.create_timer(0.05, self.publish_actuation)
 
         self.create_subscription(
             AttachState,
@@ -204,18 +214,20 @@ class ToolAttachTester(Node):
             qos,
         )
 
-        self.lease_server = self.start_lease_server()
+        if self.MOCK_COUNTERPARTS:
+            self.lease_server = self.start_lease_server()
 
         self.tool_client = self.create_client(
             ToolCommand,
             f"{self.namespace}/manipulation/tool_command",
         )
 
-        self.arm_client = ActionClient(
-            self,
-            FollowJointTrajectory,
-            f"{self.namespace}/arm_controller/follow_joint_trajectory",
-        )
+        if self.MOCK_COUNTERPARTS:
+            self.arm_client = ActionClient(
+                self,
+                FollowJointTrajectory,
+                f"{self.namespace}/arm_controller/follow_joint_trajectory",
+            )
 
         self.tf_buffer = tf2_ros.Buffer()
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)

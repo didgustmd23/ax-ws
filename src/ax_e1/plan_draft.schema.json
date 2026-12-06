@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "E1 central planning draft",
+  "type": "object",
+  "required": ["decision", "snapshot_id", "explanation"],
+  "additionalProperties": false,
+  "properties": {
+    "decision": {"enum": ["PLAN", "NO_ACTION"]},
+    "snapshot_id": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},
+    "explanation": {"type": "string", "minLength": 1, "maxLength": 2000, "pattern": "\\S"},
+    "team_id": {"$ref": "#/$defs/id"},
+    "task_ids": {"type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
+    "steps": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"$ref": "#/$defs/step"}}
+  },
+  "if": {"properties": {"decision": {"const": "PLAN"}}},
+  "then": {"required": ["team_id", "task_ids", "steps"]},
+  "else": {"not": {"anyOf": [{"required": ["team_id"]}, {"required": ["task_ids"]}, {"required": ["steps"]}]}},
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"},
+    "optionalId": {"anyOf": [{"const": ""}, {"$ref": "#/$defs/id"}]},
+    "condition": {
+      "type": "object",
+      "required": ["precondition_id", "condition_owner", "robot_id", "predicate"],
+      "additionalProperties": false,
+      "properties": {
+        "precondition_id": {"$ref": "#/$defs/id"},
+        "condition_owner": {"enum": ["A", "B", "C", "D"]},
+        "robot_id": {"$ref": "#/$defs/optionalId"},
+        "predicate": {"$ref": "#/$defs/id"}
+      }
+    },
+    "step": {
+      "type": "object",
+      "required": ["task_id", "step_key", "depends_on", "operation", "robot_role", "robot_id", "object_id", "location_id", "preconditions", "on_failure", "terminal"],
+      "additionalProperties": false,
+      "properties": {
+        "task_id": {"$ref": "#/$defs/id"},
+        "step_key": {"$ref": "#/$defs/id"},
+        "depends_on": {"type": "array", "maxItems": 64, "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
+        "operation": {"enum": ["NAVIGATE_TO", "REQUEST_CORRIDOR", "WAIT", "LOCK_HANDOFF", "UNLOCK_HANDOFF", "PICK_AND_STOW", "UNLOAD_AND_PLACE", "CONFIRM_LOAD", "RETRACT_ARM"]},
+        "robot_role": {"enum": ["MANIPULATOR", "TRANSPORTER"]},
+        "robot_id": {"$ref": "#/$defs/optionalId"},
+        "object_id": {"$ref": "#/$defs/id"},
+        "location_id": {"$ref": "#/$defs/optionalId"},
+        "preconditions": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/condition"}},
+        "on_failure": {"$ref": "#/$defs/id"},
+        "terminal": {"type": "boolean"}
+      }
+    }
+  }
+}

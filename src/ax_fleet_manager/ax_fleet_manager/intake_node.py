@@ -7,6 +7,9 @@
 - 작업은 QUEUED로 등록만 한다. 배정·실행 시작·Action·속도·팔·공구·안전 해제를 호출하지 않는다
   (포트 없음). 작업 목록은 기존 group_dev_publisher가 같은 원장을 읽기 전용으로 읽어 낸다.
 - 지점·입고 규칙은 개발 설정 파일(config/dev_intake.json)이며 실환경 값이 아니다.
+- 재고 source_session_id는 시작마다 새로 만들고, 발행 직전 ROS 시각이 직전까지 낸 가장 큰 stamp보다
+  CLOCK_REGRESSION_TOLERANCE_NS 넘게 작으면(use_sim_time에서 sim 시간 리셋 등) 새로 발급한다(revision은 원장 값
+  그대로, 시스템 시계 역행은 대상 아님).
 """
 import json
 import math
@@ -23,7 +26,10 @@ from ax_interfaces.msg import (
 )
 from ax_interfaces.srv import RegisterTask
 from geometry_msgs.msg import PoseStamped
+from rcl_interfaces.msg import ParameterDescriptor
+from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException
+from rclpy.logging import get_logger
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 
@@ -31,12 +37,15 @@ from . import group_model as gm
 from . import receipt as rc
 from .intake import ReceiptIntake
 from .inventory import inventory_snapshot_fields, parse_catalog
-from .node_config import ConfigError, validate_output_topic
+from .node_config import ConfigError, node_mode, shutdown_in_progress, validate_output_topic
 from .runtime import GroupRuntime
 from .task_store import StoreError, TaskStore
 
 SCHEMA_VERSION = 1
 SOURCE_ID = 'd2_dev_intake'
+# ROS 시각 역행 판정 허용 오차(ns). 개발용 잠정값(미정 수치): 관제 미래 stamp 허용 오차 0.1 s와 맞췄다.
+# 같은 값 반복(/clock 정지)은 역행이 아니고, 이보다 작은 sim 역행은 세션을 바꾸지 않는다(sim 시간에만 적용)
+CLOCK_REGRESSION_TOLERANCE_NS = 100_000_000
 STATE_QOS = QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
                        durability=DurabilityPolicy.TRANSIENT_LOCAL,
                        history=HistoryPolicy.KEEP_LAST, depth=1)
@@ -121,6 +130,8 @@ class ReceiptIntakeDevNode(Node):
     def __init__(self):
         super().__init__('d2_dev_intake')
         mode = self.declare_parameter('mode', gm.MODE_DEVELOPMENT_MOCK).value
+        live_kinds = self.declare_parameter(
+            'live_kinds', [], ParameterDescriptor(dynamic_typing=True)).value
         store_path = self.declare_parameter('store_path', '').value
         default_file = str(Path(get_package_share_directory('ax_fleet_manager'))
                            / 'config' / 'dev_intake.json')
@@ -128,7 +139,7 @@ class ReceiptIntakeDevNode(Node):
         period = self.declare_parameter('publish_period_s', 1.0).value
         names = {k: self.declare_parameter(k, v).value for k, v in DEFAULT_NAMES.items()}
 
-        gm.check_mode(mode)
+        live_kinds = node_mode(mode, live_kinds)
         for name in names.values():
             validate_output_topic(name)
         if not store_path:
@@ -140,9 +151,13 @@ class ReceiptIntakeDevNode(Node):
         self.store = TaskStore(store_path)
         self.runtime = GroupRuntime(self.store, {}, self._intake_clock,
                                     map_revision=self.catalog.map_revision,
-                                    locations=self.catalog.revisions(), mode=mode)
+                                    locations=self.catalog.revisions(), mode=mode,
+                                    live_kinds=live_kinds)
         self.intake = ReceiptIntake(self.runtime, config, self.catalog)
         self.session_id = uuid.uuid4().hex
+        # 이 세션에서 낸 가장 큰 재고 stamp(ns)와 ROS 시각 역행으로 세션을 새로 발급한 횟수
+        self.last_stamp_ns = None
+        self.session_renewals = 0
 
         # remap을 적용한 이름을 endpoint 생성 전에 검사한다
         resolved = {k: (self.resolve_service_name(v) if k == 'register_service'
@@ -158,8 +173,12 @@ class ReceiptIntakeDevNode(Node):
         self.create_service(RegisterTask, names['register_service'], self._on_register)
 
         self.last_revision = None
+        # 시계가 유효하지 않아(ROS 시각 0, use_sim_time에서 /clock 수신 전) 건너뛴 재고 발행 횟수
+        self.skipped_invalid_clock = 0
+        # 재고 1 Hz 재발행은 STEADY 시계로 잰다(use_sim_time이어도, 시계 역행에 흔들리지 않게). stamp는 ROS 시간
         self._publish_inventory()
-        self.create_timer(period, self._publish_inventory)
+        self.create_timer(period, self._publish_inventory,
+                          clock=Clock(clock_type=ClockType.STEADY_TIME))
 
         self.get_logger().info(
             f'D2 개발 입고 노드 시작: {resolved} session={self.session_id} '
@@ -200,8 +219,17 @@ class ReceiptIntakeDevNode(Node):
 
         return response
 
-    # 재고 snapshot 발행. revision은 원장 재고 revision(영속), 1 Hz로 같은 revision 재발행
+    # 재고 snapshot 발행. revision은 원장 재고 revision(영속), 1 Hz로 같은 revision 재발행.
+    # ROS 시각이 0(sim /clock 수신 전)이면 stamp 0 메시지를 내지 않고 건너뛴다(관측·등록 뒤 발행도 같음)
     def _publish_inventory(self):
+        now = self.get_clock().now()
+        if now.nanoseconds == 0:
+            self.skipped_invalid_clock += 1
+            self.get_logger().debug('ROS 시각 0(/clock 수신 전): 재고 발행 건너뜀', once=True)
+            return
+
+        self._renew_session_on_regression(now.nanoseconds)
+
         valid, reason = True, ''
         try:
             fields = inventory_snapshot_fields(self.store, self.catalog)
@@ -214,7 +242,7 @@ class ReceiptIntakeDevNode(Node):
         if self.runtime.fault:
             valid, reason = False, 'D2_STORE_FAULT'
 
-        stamp = self.get_clock().now().to_msg()
+        stamp = now.to_msg()
         msg = InventorySnapshot()
         msg.meta = StateMeta()
         msg.meta.header.stamp = stamp
@@ -229,6 +257,28 @@ class ReceiptIntakeDevNode(Node):
         msg.items = [InventoryEntry(**item) for item in fields['items']]
         self.last_revision = fields['revision']
         self.inventory.publish(msg)
+        self.last_stamp_ns = max(self.last_stamp_ns or 0, now.nanoseconds)
+
+    # sim 시간(/clock)이 쓰이는 중이고, 발행 직전 ROS 시각이 직전 최대 stamp보다 허용 오차 넘게 작으면
+    # source_session_id를 새로 발급한다. 소비자는 같은 세션에서 stamp가 줄어든 새 revision을 버리므로(계약 2.3),
+    # sim 리셋 뒤 새 세션으로 비교를 다시 시작하게 한다. 시스템 시계(WSL 등에서 수 초 역행)는 대상이 아니다:
+    # 역행은 기존 소비자 규칙(같은 revision stamp 감소 허용)으로 처리한다. 판정은 발행마다 시계의 현재 상태로 한다
+    def _renew_session_on_regression(self, now_ns):
+        if self.last_stamp_ns is None or not self.get_clock().ros_time_is_active:
+            return
+
+        if now_ns >= self.last_stamp_ns - CLOCK_REGRESSION_TOLERANCE_NS:
+            return
+
+        previous, previous_stamp_ns = self.session_id, self.last_stamp_ns
+        self.session_id = uuid.uuid4().hex
+        self.session_renewals += 1
+        self.last_stamp_ns = None
+
+        self.get_logger().info(
+            f'ROS 시각 역행({previous_stamp_ns * 1e-9:.3f} s → {now_ns * 1e-9:.3f} s): '
+            f'재고 source_session_id 재발급 {previous} → {self.session_id} '
+            f'(재발급 {self.session_renewals}회, revision은 원장 값 유지)')
 
     # 지점 필드 → RegisteredLocation
     def _location(self, item, stamp):
@@ -263,6 +313,13 @@ def main(args=None):
         code = 2
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
+    except RuntimeError as error:
+        # 종료 신호 처리 중 spin에서 올라온 RuntimeError만 정상 종료로 본다. 그 밖에는 그대로 올린다
+        if not shutdown_in_progress(rclpy.ok):
+            raise
+
+        get_logger('d2_dev_intake').info(
+            f'종료 신호 처리 중 spin RuntimeError를 정상 종료로 처리: {error}')
     finally:
         if node is not None:
             node.close()

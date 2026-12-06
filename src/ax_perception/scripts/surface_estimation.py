@@ -14,8 +14,12 @@ VALID의 의미(validity_scope='plane_fit')
 규약
   좌표: 입력 frame은 카메라 optical(X 오른쪽, Y 아래, Z 전방). 단위 m, rad.
   법선: camera_facing 관측 규약. 카메라 쪽을 향하도록 부호를 정한다. 물체 바깥 방향이 검증됐다는 뜻이 아니다.
-  면 내 축: tangent는 관측 점 분포의 주축(긴 쪽). 180° 부호는 optical +X 성분 ≥ 0(같으면 +Y 성분 ≥ 0)으로 고정한다.
+  면 내 축: 평면 inlier 점을 면에 투영해 맞춘 최소 면적 외접 사각형(볼록 껍질 회전 캘리퍼스)의 긴 변 방향이 tangent다.
+    점 분포의 주축(PCA)은 정사각에 가까운 면에서 변과 임의 각도로 어긋나 크기를 최대 √2배 크게 재므로 쓰지 않는다.
+    180° 부호는 optical +X 성분 ≥ 0(같으면 +Y 성분 ≥ 0)으로 고정한다. 두 변 길이가 정확히 같으면 |optical X| 성분이 큰 변을 쓴다.
     가로·세로 관측 크기가 비슷하면 90° 모호성을 axis_ambiguous로 표시한다(해결하지 않는다).
+  관측 크기·중심: 사각형 두 축 방향마다 [extent_percentile, 100 − extent_percentile] 백분위 범위의 길이와 중점이다.
+    extent_percentile = 0이면 최소 면적 사각형의 변 길이·중심과 같다. width_m ≥ depth_m이다.
   품질: 유효 점 수·비율, 평면 잔차 RMS/p95, 평면 분리 비율 등은 관측 기하 설명값이다. 성공 확률·보정된 불확실성이 아니며
     공분산은 만들지 않는다.
   시각·frame: 깊이·내부 파라미터·ROI는 같은 카메라·같은 처리 단계(source)·같은 frame·같은 stamp여야 한다.
@@ -191,7 +195,7 @@ class EstimationSettings:
     min_component_fraction: float   # 주 평면 inlier 중 가장 큰 연결 덩어리 비율 하한. 미만이면 분리 근거 부족
     min_extent_m: float             # 관측 짧은 변 하한(m). 미만이면 퇴화(선 모양)
     min_extent_ratio: float         # 짧은 변/긴 변 하한. 미만이면 퇴화
-    extent_percentile: float        # 관측 크기 계산 백분위(예: 1이면 1~99 백분위 범위)
+    extent_percentile: float        # 관측 크기 계산 백분위(최소 면적 사각형 두 축 방향마다. 예: 1이면 1~99 백분위 범위)
     axis_ambiguity_ratio: float     # 긴 변/짧은 변 ≤ 1 + 이 값이면 90° 축 모호
     max_incidence_deg: float        # 시선과 법선 사이 각 상한(도). 초과면 비스듬한 관측으로 거부
 
@@ -429,6 +433,64 @@ def fit_plane(points):
     return centroid, vectors[2], vectors[0], vectors[1], singular
 
 
+# 면 안 2D 점(N×2, float64)의 최소 면적 외접 사각형 한 변 방향(2D 단위 벡터).
+# 볼록 껍질의 각 변 방향마다 외접 사각형 넓이를 재는 회전 캘리퍼스다. 넓이가 같으면 껍질 순서상 먼저 나온 변을 쓴다.
+# 볼록 껍질이 퇴화(점 3개 미만·일직선)하면 None
+def min_area_direction(xy):
+    if len(xy) < 3:
+        return None
+
+    # 껍질 위치만 cv2로 찾고(float32), 넓이 계산은 원래 float64 좌표로 한다.
+    hull = xy[cv2.convexHull(xy.astype(np.float32), returnPoints=False).ravel()]
+
+    if len(hull) < 3:
+        return None
+
+    edges = np.roll(hull, -1, axis=0) - hull
+    lengths = np.linalg.norm(edges, axis=1)
+    edges, lengths = edges[lengths > 1e-12], lengths[lengths > 1e-12]
+
+    if len(edges) == 0:
+        return None
+
+    units = edges / lengths[:, None]
+    normals = np.column_stack((-units[:, 1], units[:, 0]))
+    along = hull @ units.T
+    across = hull @ normals.T
+    areas = np.ptp(along, axis=0) * np.ptp(across, axis=0)
+
+    if not np.all(np.isfinite(areas)) or areas.max() <= 0:
+        return None
+
+    return units[int(np.argmin(areas))]
+
+
+# 면 안 두 축(3D 단위 벡터, 서로 수직)을 최소 면적 사각형 변 방향으로 정한다.
+# 투영 기준은 평면 적합 주축(basis)이며, 사각형이 퇴화하면 basis 그대로 쓴다
+def rectangle_axes(offsets, normal, basis):
+    first = basis - (basis @ normal) * normal
+    first = first / np.linalg.norm(first)
+    second = np.cross(normal, first)
+    direction = min_area_direction(np.column_stack((offsets @ first, offsets @ second)))
+
+    if direction is not None:
+        first = direction[0] * first + direction[1] * second
+        first = first / np.linalg.norm(first)
+        second = np.cross(normal, first)
+
+    return first, second
+
+
+# 두 축 중 긴 변을 tangent로 고른다(백분위 범위 길이 기준). 길이가 정확히 같으면 |optical X| 성분이 큰 축
+def longer_axis(offsets, axes, low, high):
+    lengths = [float(np.diff(np.percentile(offsets @ axis, [low, high]))[0]) for axis in axes]
+
+    if lengths[0] != lengths[1]:
+        return axes[0] if lengths[0] > lengths[1] else axes[1]
+
+    return axes[0] if abs(axes[0][0]) >= abs(axes[1][0]) else axes[1]
+
+
 # tangent 180° 부호 규칙: optical +X 성분 ≥ 0, 같으면 +Y 성분 ≥ 0
 def fixed_sign(vector):
     if abs(vector[0]) > 1e-12:
@@ -523,13 +585,15 @@ def estimate_surface(robot_id, depth, intrinsics, roi, settings):
     incidence = math.degrees(math.acos(min(1.0, abs(float(normal @ (-centroid / np.linalg.norm(centroid)))))))
     quality['incidence_deg'] = incidence
 
-    # 면 내 축과 관측 크기(백분위 범위). 보인 범위이며 물체 전체 크기가 아니다.
-    tangent = fixed_sign(major - (major @ normal) * normal)
+    # 면 내 축: 최소 면적 외접 사각형의 긴 변(PCA 주축은 정사각에 가까운 면에서 변과 어긋난다).
+    # 관측 크기·중심: 두 축 방향 백분위 범위. 보인 범위이며 물체 전체 크기가 아니다.
+    offsets = surface_points - centroid
+    low, high = settings.extent_percentile, 100 - settings.extent_percentile
+    tangent = fixed_sign(longer_axis(offsets, rectangle_axes(offsets, normal, major), low, high))
     tangent = tangent / np.linalg.norm(tangent)
     across = np.cross(normal, tangent)
-    low, high = settings.extent_percentile, 100 - settings.extent_percentile
-    along = (surface_points - centroid) @ tangent
-    side = (surface_points - centroid) @ across
+    along = offsets @ tangent
+    side = offsets @ across
     along_range = np.percentile(along, [low, high])
     side_range = np.percentile(side, [low, high])
     width, depth_extent = float(np.diff(along_range)[0]), float(np.diff(side_range)[0])

@@ -14,7 +14,7 @@
   - 입력 상한(검출 수·가설 수·class_id 길이)은 frame·stamp·미래·만료·중복·역행 검사를 모두 통과한 뒤 본다.
     넘으면 배열 전체를 거부한다(결과 0개). 정확 stamp 묶음이 있을 때만 그 배열을 처리 완료로 보고 묶음을 해제하며,
     없으면 연결기 상태를 바꾸지 않는다(무효·비순서 입력이 정상 묶음·순서 기록을 오염시키지 않게).
-  - class_id·score는 검출 출처로만 남긴다. Detection2D.id는 보존하지 않고 있었는지만 남긴다. D object_id로 채우지 않는다.
+  - class_id·score·Detection2D.id는 검출 출처로만 남긴다(id 길이는 max_text_len 상한). D object_id로 채우지 않는다.
   - 결과 관측의 VALID는 C2 plane_fit 유효일 뿐 목표 물체 일치가 아니다. TargetAssociation은 만들지 않는다.
 """
 
@@ -37,7 +37,7 @@ class LinkSettings:
     future_tolerance_s: float    # 검출 stamp가 현재 시각보다 이만큼(s) 넘게 앞서면 미래로 거부
     max_detections: int          # 배열 하나의 검출 수 상한
     max_hypotheses: int          # 검출 하나의 가설(results) 수 상한
-    max_text_len: int            # class_id 길이 상한(문자 수)
+    max_text_len: int            # class_id·Detection2D.id 길이 상한(문자 수)
 
 
 @dataclass(frozen=True)
@@ -50,7 +50,8 @@ class Detection:
     size_v: float
     class_id: str
     score: float
-    has_detection_id: bool       # Detection2D.id가 비어 있지 않았는지(값은 보존하지 않음)
+    has_detection_id: bool       # Detection2D.id가 비어 있지 않았는지
+    detection_id: str = ''       # Detection2D.id 값(C1 출처 기록. D object_id 아님)
 
 
 @dataclass(frozen=True)
@@ -86,6 +87,8 @@ class LinkResult:
     class_id: str
     score: float
     observation: object = None
+    detection_id: str = ''   # Detection2D.id 값(없으면 빈 문자열)
+    bbox: tuple = None       # (center_u, center_v, size_u, size_v) px, 검출 원값
 
 
 # 초 설정값 → 정수 ns(설정 변환. 시각 식별자 아님)
@@ -112,6 +115,10 @@ def size_problem(message, settings):
         if len(item.results) > settings.max_hypotheses:
             return 'HYPOTHESIS_COUNT_EXCEEDED'
 
+        # Detection2D.id도 결과로 보존하므로 class_id와 같은 상한을 둔다.
+        if not isinstance(item.id, str) or len(item.id) > settings.max_text_len:
+            return 'TEXT_LIMIT'
+
         for result in item.results:
             class_id = result.hypothesis.class_id
 
@@ -131,7 +138,7 @@ def from_message(message, stamp_ns):
             index, float(item.bbox.center.position.x), float(item.bbox.center.position.y),
             float(item.bbox.size_x), float(item.bbox.size_y),
             best.hypothesis.class_id if best else '', float(best.hypothesis.score) if best else float('nan'),
-            bool(item.id),
+            bool(item.id), str(item.id),
         ))
 
     return DetectionArray(stamp_ns, message.header.frame_id, tuple(detections))
@@ -326,7 +333,9 @@ class DetectionDepthLinker:
         results = []
 
         for detection in array.detections:
-            base = dict(detection_index=detection.index, class_id=detection.class_id, score=detection.score)
+            base = dict(detection_index=detection.index, class_id=detection.class_id, score=detection.score,
+                        detection_id=detection.detection_id,
+                        bbox=(detection.center_u, detection.center_v, detection.size_u, detection.size_v))
             roi = bbox_roi(detection, array.frame_id, stamp)
 
             if roi is None:

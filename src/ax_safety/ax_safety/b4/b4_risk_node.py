@@ -10,6 +10,7 @@ import time
 import uuid
 
 import rclpy
+from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
@@ -22,6 +23,16 @@ from ax_safety.b4.battery_rules import assess_battery
 # ROS Time 메시지를 초 단위 실수로 바꿔 센서 timestamp 신선도를 계산한다.
 def stamp_seconds(stamp):
     return stamp.sec + stamp.nanosec / 1e9
+
+
+def boottime_seconds():
+    """계약의 수신 경과시간 기준인 CLOCK_BOOTTIME을 반환한다.
+
+    센서 stamp는 ROS sim time으로 검사하지만, 수신 공백은 호스트의
+    절전·시간 조정·시뮬레이션 일시정지에 영향을 받지 않는 boot time으로
+    측정한다. 기준값을 완화하지 않고 계약의 두 시간 기준을 분리한다.
+    """
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
 
 
 def minimum_sector(scan, target, half_width):
@@ -117,13 +128,17 @@ class B4RiskNode(Node):
         if self.rear_topic:
             self.create_subscription(Range, self.rear_topic, self.on_rear,
                                      sensor_qos)
-        self.create_timer(0.1, self.publish_state)
+        self.create_timer(
+            0.1,
+            self.publish_state,
+            clock=Clock(clock_type=ClockType.STEADY_TIME),
+        )
         self.get_logger().info('B4 initialized: sensor subscriptions only on explicitly configured topics')
 
 
     def fresh(self, received, ttl):
         # monotonic 시계는 시스템 시간이 바뀌어도 timeout 판단이 흔들리지 않게 한다.
-        return received is not None and 0.0 <= time.monotonic() - received <= ttl
+        return received is not None and 0.0 <= boottime_seconds() - received <= ttl
 
 
     def recent_stamp(self, stamp, limit):
@@ -139,7 +154,7 @@ class B4RiskNode(Node):
             return
         self.front = minimum_sector(msg, 0.0, self.sector_width)
         self.rear = minimum_sector(msg, math.pi, self.sector_width)
-        self.front_time = self.rear_time = time.monotonic()
+        self.front_time = self.rear_time = boottime_seconds()
 
 
     def on_front_scan(self, msg):
@@ -147,7 +162,7 @@ class B4RiskNode(Node):
         if not self.recent_stamp(msg.header.stamp, self.sensor_ttl):
             return
         self.front = minimum_sector(msg, 0.0, self.sector_width)
-        self.front_time = time.monotonic()
+        self.front_time = boottime_seconds()
 
 
     def on_rear_scan(self, msg):
@@ -155,7 +170,7 @@ class B4RiskNode(Node):
         if not self.recent_stamp(msg.header.stamp, self.sensor_ttl):
             return
         self.rear = minimum_sector(msg, 0.0, self.sector_width)
-        self.rear_time = time.monotonic()
+        self.rear_time = boottime_seconds()
 
 
     def on_front(self, msg):
@@ -163,7 +178,7 @@ class B4RiskNode(Node):
         if not self.recent_stamp(msg.header.stamp, self.sensor_ttl):
             return
         self.front = float(msg.range) if math.isfinite(msg.range) and msg.min_range <= msg.range <= msg.max_range else None
-        self.front_time = time.monotonic()
+        self.front_time = boottime_seconds()
 
 
     def on_rear(self, msg):
@@ -171,17 +186,17 @@ class B4RiskNode(Node):
         if not self.recent_stamp(msg.header.stamp, self.sensor_ttl):
             return
         self.rear = float(msg.range) if math.isfinite(msg.range) and msg.min_range <= msg.range <= msg.max_range else None
-        self.rear_time = time.monotonic()
+        self.rear_time = boottime_seconds()
 
 
     def on_loc(self, msg):
         # 위치 상태와 수신 시각을 저장하며, 실제 유효성 판정은 publish_state에서 수행한다.
-        self.localization, self.loc_time = msg, time.monotonic()
+        self.localization, self.loc_time = msg, boottime_seconds()
 
 
     def on_corridor(self, msg):
         # B3 통로 관측을 저장한다. 관측의 robot_id·revision·timestamp는 나중에 다시 확인한다.
-        self.corridor, self.corridor_time = msg, time.monotonic()
+        self.corridor, self.corridor_time = msg, boottime_seconds()
 
 
     def on_battery(self, msg):
@@ -194,7 +209,7 @@ class B4RiskNode(Node):
 
         # 상대 토픽은 launch namespace 안에서 해석된다.
         # 예를 들어 /ax/robot_1 노드는 robot_2 배터리를 받지 않는다.
-        self.battery, self.battery_time = msg, time.monotonic()
+        self.battery, self.battery_time = msg, boottime_seconds()
 
 
     def meta_ok(self, msg, ttl):

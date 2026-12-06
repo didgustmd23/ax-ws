@@ -1,0 +1,199 @@
+# A4/B4 G1·P2 개발용 기준.
+# 상태: A4/B4 담당 제안 초안, 팀 승인 전, 운영·실물 안전 기준 아님.
+#
+# 이 파일은 공통 계약의 의미를 재정의하지 않는다.
+# 계약에서 확정된 값은 source에 출처를 적고, 아직 실측·합의되지 않은 값은
+# 임의의 합격 수치로 채우지 않고 null/not_judged/recorded로 남긴다.
+# 물리 모델·센서·월드·렌더러·자원 조건이 바뀌면 개발용 기준을 다시 검증한다.
+#
+# 근거:
+# - docs/design/INTERFACE_CONTRACT.md D-05, D-06, D-09, D-12, D-19
+# - docs/design/DETAILED_DESIGN.md §13.2(P2/G1)
+# - docs/management/TEAM_SCHEDULE.md K0 및 A4/B4/P2 기록
+# - src/ax_control/config/stop_odom_criteria_dev.yaml의 개발용 기준 형식
+# - src/ax_localization/config/localization_criteria_dev.yaml의 상태값 형식
+#
+# 관련 Issues: #96, #97, #111, #112, #113
+
+status_values:
+  - PASS
+  - FAIL
+  - not_judged
+  - not_applicable
+  - recorded
+
+# 시험 실행 자체의 상태다. 판정값과 섞지 않는다.
+run_status_values:
+  - completed
+  - incomplete
+
+metadata:
+  owner: A4/B4
+  approval: "pending_team_review"
+  development_only: true
+  contract_change_included: false
+  fail_closed_policy: true
+
+# D-09에 이미 정의된 시뮬레이션 시간 감시 범위.
+# 이것은 새 P2 합격 기준이 아니라 공통 계약의 모니터링 범위다.
+clock:
+  source: "INTERFACE_CONTRACT D-09"
+  rtf_min: 0.5
+  rtf_max: 1.5
+  measurement_window_s: 5.0
+  clock_pause_wall_s: 3.0
+  below_or_above_contract_range:
+    judgment: not_judged
+    safety_action: TIME_INVALID
+    reason: "계약 범위 밖에서는 성능 합격 여부를 판정하지 않고 시간 안전 동작을 유지한다"
+
+# B4 센서 신선도.
+# 0.25 s는 현재 B4 안전 기본값이며, 낮은 RTF를 이유로 완화하지 않는다.
+b4_sensor_freshness:
+  source:
+    - "INTERFACE_CONTRACT D-05"
+    - "Issue #97"
+    - "src/ax_safety/ax_safety/b4/b4_risk_node.py current safety default"
+  sensor_stamp_age_max_s: 0.25
+  sensor_receive_gap_max_s: 0.25
+  receive_clock: CLOCK_BOOTTIME
+  require_both_checks: true
+  low_rtf:
+    performance_judgment: not_judged
+    safety_action_on_expiry: SENSOR_STALE
+    note: "성능 판정을 보류할 뿐, 안전 차단 조건은 완화하지 않는다"
+  observed_runs:
+    # 2026-12-06 WSL/Gazebo 관측. 합격 기준이 아니며 현재 환경의 부하·RTF를 기록한다.
+    - robot_count: 1
+      sensors: true
+      front_scan_rate_hz_observed: 2.247
+      front_scan_gap_min_s_observed: 0.328
+      front_scan_gap_max_s_observed: 0.596
+      safety_state_observed: SENSOR_STALE
+      safety_action_observed: fail_closed
+      judgment: recorded
+    - robot_count: 2
+      sensors: false
+      safety_state_observed: SENSOR_STALE
+      note: "센서 비활성 조건의 입력 만료 관측이며 #97 저 RTF 센서 재현값으로 사용하지 않는다"
+      judgment: recorded
+
+# A4 실제 정지.
+# D-06 값을 이 파일에서 재정의하지 않고, 기준의 출처만 고정한다.
+a4_stop:
+  source:
+    - "INTERFACE_CONTRACT D-06"
+    - "Issue #111"
+  linear_speed_max_m_s: 0.01
+  angular_speed_max_rad_s: 0.02
+  arm_joint_speed_max_rad_s: 0.01
+  hold_sim_s: 0.5
+  stop_confirm_timeout_wall_s: 1.0
+  timing_policy:
+    physical_hold_clock: ROS_SIM_TIME
+    safety_timeout_clock: STEADY_CLOCK
+    note: "A4 C++의 std::chrono::steady_clock timeout과 B4의 CLOCK_BOOTTIME 수신 시계를 구분한다"
+
+# Issue #112 차체 이동은 현재 STOPPED 판정의 합격 조건으로 승격하지 않는다.
+# Gazebo ground-truth와 odom 차이를 먼저 기록하고, 팀 승인 전에는 판정하지 않는다.
+body_motion:
+  source:
+    - "Issue #112"
+    - "docs/evidence/wheel_slip/README.md"
+    - "DETAILED_DESIGN.md §13.2 P2 measurement items"
+  status: recorded
+  acceptance: not_judged
+  ground_truth_source: gazebo_base_link_world_pose
+  odom_source: odom
+  imu_or_lidar_source: null
+  max_displacement_m: null
+  max_odom_truth_difference_m: null
+  required_payloads_kg: [0, 2]
+  required_slip1_values: [0.0, 0.05]
+  note: "수치 기준은 실제 분포·센서 오차·소비자 허용오차를 확인한 뒤 협의한다"
+
+# DETAILED_DESIGN §13.2의 비교 절차.
+# P2 합격 수치는 #96/#113 실측·팀 승인 전이므로 null이다.
+fleet_p2:
+  source:
+    - "DETAILED_DESIGN.md §13.2"
+    - "Issue #96"
+    - "Issue #113"
+  robot_counts: [1, 2, 4]
+  all_robots_wait_before_drive: true
+  individual_drive_after_wait: true
+  simultaneous_four_robot_run_required: true
+  repetitions: null
+  rtf_acceptance_min: null
+  rtf_acceptance_max: null
+  cpu_limit_percent: null
+  gpu_limit_percent: null
+  memory_limit_mb: null
+  sensor_latency_p95_ms: null
+  state_expiry_count_max: null
+  stop_request_to_d06_stop_p95_s: null
+  missing_measurement_judgment: not_judged
+  incomplete_run_status: incomplete
+  observed_runs:
+    # 2026-12-06 WSL/Gazebo 단일 샘플. 프로세스 RSS/CPU는 시스템 전체 자원 기준이 아니다.
+    - robot_count: 1
+      sensors: true
+      rtf_samples_observed: [0.000229, 0.001209]
+      gazebo_process_cpu_percent_sample: 124.0
+      gazebo_process_rss_kib_sample: 1379916
+      gpu_percent: null
+      status: incomplete
+      judgment: not_judged
+    - robot_count: 2
+      sensors: true
+      rtf_samples_observed: [0.000238]
+      gazebo_process_cpu_percent_sample: 39.1
+      gazebo_process_rss_kib_sample: 1140948
+      gpu_percent: null
+      status: incomplete
+      judgment: not_judged
+    - robot_count: 4
+      sensors: true
+      rtf_samples_observed: []
+      gazebo_process_cpu_percent_sample: 26.9
+      gazebo_process_rss_kib_sample: 734620
+      gpu_percent: null
+      status: incomplete
+      judgment: not_judged
+      note: "4대 controller spawner는 활성화되었으나 RTF 수집 표본을 확보하지 못함"
+
+# 계약 변경이 필요한 후보를 별도 기록한다. 이 파일만으로 계약을 변경하지 않는다.
+contract_change_proposals:
+  - id: CC-01
+    issue: "#97"
+    proposal: "저 RTF에서 성능 판정 보류와 SENSOR_STALE 안전 동작을 계약에 명시"
+    status: pending_team_review
+  - id: CC-02
+    issue: "#112"
+    proposal: "STOPPED에 차체 ground-truth/센서 증거를 포함할지 결정"
+    status: pending_team_review
+  - id: CC-03
+    issue: "#96/#113"
+    proposal: "P2 자원·RTF·지연 합격값을 §13.2에 승인된 프로파일로 추가"
+    status: pending_measurement_and_team_review
+
+# 2026-12-06 clean-session 재측정. 관찰값 기록이며 P2 합격 기준을 변경하지 않는다.
+clean_session_recheck:
+  - robot_count: 1
+    sensors: false
+    rtf_samples_observed: [0.541, 0.612, 0.734, 0.781]
+    measurement_note: "워밍업 후 instantaneous /stats 샘플; 계약 범위 감시용 기준선"
+    status: completed
+    judgment: recorded
+  - robot_count: 2
+    sensors: false
+    rtf_samples_observed: [0.433, 0.524, 0.530, 0.606]
+    measurement_note: "워밍업 후 instantaneous /stats 샘플; 계약 범위 감시용 기준선"
+    status: completed
+    judgment: recorded
+  - robot_count: 4
+    sensors: false
+    rtf_samples_observed: []
+    measurement_note: "30초 내 /stats 표본 미확보; controller/battery 프로세스는 시작했으나 측정 불완전"
+    status: incomplete
+    judgment: not_judged

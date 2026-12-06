@@ -131,31 +131,52 @@ void ProtectedArmServer::on_actuation(ax_interfaces::msg::ActuationState::Shared
 void ProtectedArmServer::on_joint_state(sensor_msgs::msg::JointState::SharedPtr m) {
   joints_=*m; joints_received_=Clock::now(); got_joints_=true;
 }
-bool ProtectedArmServer::safety_ready() const {
+bool ProtectedArmServer::safety_ready(std::string *why) const {
   // 안전·구동 상태는 메시지 내용뿐 아니라 robot id, schema, revision, session,
   // 수신 경과 시간과 ROS timestamp를 모두 통과해야 최신 권한으로 인정한다.
   // arm_allowed가 false이면 실제 정지 여부와 무관하게 팔 명령을 거부한다.
   // 반대로 STOPPED 판정은 ActuationState를 만든 A4 게이트의 별도 상태다.
-
-
-  if (!enabled_ || !got_safety_ || !got_actuation_ || seconds(safety_received_) > 0.5 ||
-      seconds(actuation_received_) > 0.3 || !actuation_.meta.valid ||
-       actuation_.meta.schema_version != 2 || actuation_.meta.source_id.empty() ||
-       !actuation_.meta.revision ||
-      actuation_.meta.source_session_id.empty() || actuation_.robot_id!=robot_ ||
-      !actuation_.arm_allowed ||
-       !safety_.meta.valid || safety_.meta.schema_version!=1 || safety_.meta.source_id.empty() ||
-       !safety_.meta.revision ||
-      safety_.meta.source_session_id.empty() || safety_.robot_id!=robot_ ||
-      safety_.level >= ax_interfaces::msg::SafetyState::STOP_REQUIRED) return false;
+  // 아래 조건과 시간 한계는 기존 fail-closed 정책을 그대로 유지한다.
+  // 이번 변경은 arm_allowed=true인데도 중단된 경우에도 어떤 조건이 거짓인지
+  // 확인할 수 있도록 진단 이유만 세분화한다. 임계값을 늘리거나 검사를 생략하지 않는다.
+  const auto fail = [why](const char *reason) {
+    if (why != nullptr) *why = reason;
+    return false;
+  };
+  if (!enabled_) return fail("ARM_DISABLED");
+  if (!got_safety_) return fail("SAFETY_NOT_RECEIVED");
+  if (!got_actuation_) return fail("ACTUATION_NOT_RECEIVED");
+  if (seconds(safety_received_) > 0.5) return fail("SAFETY_RECEIPT_STALE");
+  if (seconds(actuation_received_) > 0.3) return fail("ACTUATION_RECEIPT_STALE");
+  if (!actuation_.meta.valid) return fail("ACTUATION_METADATA_INVALID");
+  if (actuation_.meta.schema_version != 2) return fail("ACTUATION_SCHEMA_INVALID");
+  if (actuation_.meta.source_id.empty()) return fail("ACTUATION_SOURCE_INVALID");
+  if (!actuation_.meta.revision) return fail("ACTUATION_REVISION_INVALID");
+  if (actuation_.meta.source_session_id.empty()) return fail("ACTUATION_SESSION_INVALID");
+  if (actuation_.robot_id != robot_) return fail("ACTUATION_ROBOT_MISMATCH");
+  if (!actuation_.arm_allowed) return fail("ARM_NOT_ALLOWED");
+  if (!safety_.meta.valid) return fail("SAFETY_METADATA_INVALID");
+  if (safety_.meta.schema_version != 1) return fail("SAFETY_SCHEMA_INVALID");
+  if (safety_.meta.source_id.empty()) return fail("SAFETY_SOURCE_INVALID");
+  if (!safety_.meta.revision) return fail("SAFETY_REVISION_INVALID");
+  if (safety_.meta.source_session_id.empty()) return fail("SAFETY_SESSION_INVALID");
+  if (safety_.robot_id != robot_) return fail("SAFETY_ROBOT_MISMATCH");
+  if (safety_.level >= ax_interfaces::msg::SafetyState::STOP_REQUIRED)
+    return fail("SAFETY_LEVEL_STOP_REQUIRED");
   const auto stamp = safety_.meta.header.stamp;
   const auto act_stamp = actuation_.meta.header.stamp;
-  if ((stamp.sec==0 && stamp.nanosec==0) ||
-      (act_stamp.sec==0 && act_stamp.nanosec==0)) return false;
+  if (stamp.sec == 0 && stamp.nanosec == 0) return fail("SAFETY_STAMP_MISSING");
+  if (act_stamp.sec == 0 && act_stamp.nanosec == 0) return fail("ACTUATION_STAMP_MISSING");
   double age = (now()-rclcpp::Time(stamp,RCL_ROS_TIME)).seconds();
   double act_age = (now()-rclcpp::Time(act_stamp,RCL_ROS_TIME)).seconds();
-  return std::isfinite(age) && age>=0 && age<=0.5 &&
-         std::isfinite(act_age) && act_age>=0 && act_age<=0.3;
+  if (!std::isfinite(age)) return fail("SAFETY_STAMP_NONFINITE");
+  if (age < 0) return fail("SAFETY_STAMP_FUTURE");
+  if (age > 0.5) return fail("SAFETY_STAMP_STALE");
+  if (!std::isfinite(act_age)) return fail("ACTUATION_STAMP_NONFINITE");
+  if (act_age < 0) return fail("ACTUATION_STAMP_FUTURE");
+  if (act_age > 0.3) return fail("ACTUATION_STAMP_STALE");
+  if (why != nullptr) why->clear();
+  return true;
 }
 bool ProtectedArmServer::actual_stop_confirmed() const {
   if (!got_joints_ || seconds(joints_received_) > 0.3 ||
@@ -265,7 +286,7 @@ rclcpp_action::GoalResponse ProtectedArmServer::on_goal(
 
 
   std::string why;
-  if (pending_goal_ || active_ || !safety_ready() || !verify_trajectory(*g,why)) {
+  if (pending_goal_ || active_ || !safety_ready(&why) || !verify_trajectory(*g,why)) {
     RCLCPP_WARN(get_logger(),"ProtectedArm rejected: %s",why.empty()?"SAFETY_OR_BUSY":why.c_str());
     return rclcpp_action::GoalResponse::REJECT;
   }
@@ -317,6 +338,7 @@ void ProtectedArmServer::start_controller() {
   Controller::Goal goal;
   goal.trajectory=current_->trajectory;
   target_positions_=goal.trajectory.points.back().positions;
+  controller_goal_terminal_ = false;
   controller_future_=controller_->async_send_goal(goal);
   phase_=Phase::WAIT_CONTROLLER;
 }
@@ -325,7 +347,24 @@ void ProtectedArmServer::finish(bool success,const std::string& reason,bool canc
 
 
   if (!active_) {phase_=Phase::IDLE; lease_pending_=false;return;}
-  if (controller_goal_ && !success) controller_->async_cancel_goal(controller_goal_);
+  // result가 이미 도착한 terminal Goal에는 cancel을 보내지 않는다.
+  // timer와 action result callback의 처리 순서가 경합할 수 있으므로, 아직 플래그가
+  // false여도 result future가 준비된 경우 먼저 terminal로 기록한다.
+  if (!controller_goal_terminal_ && result_future_.valid() &&
+      result_future_.wait_for(0ms) == std::future_status::ready) {
+    (void)result_future_.get();
+    controller_goal_terminal_ = true;
+  }
+  if (controller_goal_ && !success && !controller_goal_terminal_) {
+    try {
+      controller_->async_cancel_goal(controller_goal_);
+    } catch (const std::exception &e) {
+      // 이미 종료된 Goal에 대한 cancel은 서버가 UnknownGoalHandleError를
+      // 반환할 수 있다. 이때 보호 팔 서버 전체가 종료되지 않도록 실패를 기록하고
+      // 상위 A4 action은 원래의 fail-closed 결과로 마무리한다.
+      RCLCPP_WARN(get_logger(), "A4 controller cancel skipped after terminal race: %s", e.what());
+    }
+  }
   auto result=std::make_shared<Action::Result>();
   result->status.outcome=success?ax_interfaces::msg::ResultStatus::SUCCEEDED:
       (canceled?ax_interfaces::msg::ResultStatus::CANCELED:ax_interfaces::msg::ResultStatus::FAILED);
@@ -335,8 +374,11 @@ void ProtectedArmServer::finish(bool success,const std::string& reason,bool canc
   else if (canceled) active_->canceled(result);
   else active_->abort(result);
   active_.reset(); current_.reset(); controller_goal_.reset();
+  controller_goal_terminal_ = false;
   phase_=Phase::IDLE; lease_pending_=false; cancel_requested_=false;
-  stable_stop_since_.reset(); target_positions_.clear();
+  stable_stop_since_sim_.reset();
+  stop_confirm_sim_start_=0.0;
+  target_positions_.clear();
 }
 void ProtectedArmServer::tick() {
   // 20 ms timer에서 취소·안전 상태·lease·A2 future를 짧게 확인한다.
@@ -345,7 +387,11 @@ void ProtectedArmServer::tick() {
 
   if (!active_) return;
   if (cancel_requested_) {finish(false,"CANCELED",true);return;}
-  if (!safety_ready()) {finish(false,"SAFETY_STOP");return;}
+  std::string safety_reason;
+  if (!safety_ready(&safety_reason)) {
+    RCLCPP_WARN(get_logger(), "A4 protected arm fail-closed stop: %s", safety_reason.c_str());
+    finish(false,"SAFETY_STOP:" + safety_reason);return;
+  }
   if (phase_==Phase::WAIT_ACCEPT) {
     if (!lease_pending_) return;
     // ACCEPT 응답이 늦으면 권한을 기다린 채 실행하지 않고 timeout으로 종료한다.
@@ -384,12 +430,19 @@ void ProtectedArmServer::tick() {
     if (Clock::now()>=permission_deadline_) {finish(false,"LEASE_EXPIRED");return;}
     if (result_future_.valid() && result_future_.wait_for(0ms)==std::future_status::ready) {
       const auto wrapped=result_future_.get();
+      controller_goal_terminal_ = true;
       bool succeeded=wrapped.code==rclcpp_action::ResultCode::SUCCEEDED &&
                      wrapped.result && wrapped.result->error_code==control_msgs::action::FollowJointTrajectory::Result::SUCCESSFUL;
       if (!succeeded) { finish(false,"ARM_CONTROLLER_FAILED");return; }
       phase_=Phase::WAIT_STOP_CONFIRM;
-      stable_stop_since_.reset();
+      stable_stop_since_sim_.reset();
       stop_confirm_start_=Clock::now();
+      stop_confirm_sim_start_=now().seconds();
+      // D-06의 물리 정지 유지시간은 시뮬레이션 진행시간으로만 시작한다.
+      // ROS 시간이 유효하지 않으면 정지 성공을 추정하지 않고 fail-closed로 끝낸다.
+      if (!std::isfinite(stop_confirm_sim_start_) || stop_confirm_sim_start_ <= 0.0) {
+        finish(false,"TIME_INVALID");
+      }
       return;
     }
     if (lease_pending_) {
@@ -409,17 +462,28 @@ void ProtectedArmServer::tick() {
     }
   }
   if (phase_==Phase::WAIT_STOP_CONFIRM) {
-    if (!safety_ready()) { finish(false,"SAFETY_STOP");return; }
+    std::string safety_reason;
+    if (!safety_ready(&safety_reason)) {
+      RCLCPP_WARN(get_logger(), "A4 protected arm stop-confirmation gate failed: %s", safety_reason.c_str());
+      finish(false,"SAFETY_STOP:" + safety_reason);return;
+    }
+    const double sim_now = now().seconds();
+    // 정지 확인의 물리 시간은 ROS sim time으로 진행되어야 한다. 시계가
+    // 역행하거나 유효하지 않으면 정지 성공을 만들어 내지 않고 차단한다.
+    if (!std::isfinite(sim_now) || sim_now <= 0.0 || sim_now < stop_confirm_sim_start_) {
+      finish(false,"TIME_INVALID");return;
+    }
+    // 제한시간은 통신·복구 대기의 계약 기준인 steady clock을 유지한다.
     if (seconds(stop_confirm_start_) > stop_confirm_timeout_) {
       finish(false,"ACTUATION_STOP_UNCONFIRMED");return;
     }
     if (actual_stop_confirmed()) {
-      if (!stable_stop_since_) stable_stop_since_=Clock::now();
-      if (seconds(*stable_stop_since_) >= stop_hold_s_) {
+      if (!stable_stop_since_sim_) stable_stop_since_sim_=sim_now;
+      if (sim_now - *stable_stop_since_sim_ >= stop_hold_s_) {
         finish(true,"");
       }
     } else {
-      stable_stop_since_.reset();
+      stable_stop_since_sim_.reset();
     }
   }
 }

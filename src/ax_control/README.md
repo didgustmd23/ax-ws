@@ -167,6 +167,7 @@ python3 src/ax_control/scripts/check_wheel_calibration.py --robot-id robot_2 [--
 python3 src/ax_control/scripts/check_wheel_calibration.py --robot-id robot_1 --arm-pose=-1,0,0,0,0 --settle 4.0
 python3 src/ax_control/scripts/check_tool_attach.py --robot-id robot_1 [--box-mass 2.0]
 python3 src/ax_control/scripts/check_payload_tracking.py --robot-id robot_1 [--masses 0 0.5 1 2] [--repeats 3]
+python3 src/ax_control/scripts/check_payload_a4.py --robot-id robot_1 --arm-limits-file <개발용 팔 한계 파일>   # A4 경유, 아래 절
 ```
 
 `check_stop_feedback.py`·`check_wheel_calibration.py`의 개발용 판정 기준은 [`config/stop_odom_criteria_dev.yaml`](config/stop_odom_criteria_dev.yaml)이다(개발용, 2026-11-14 담당(2번) 승인, 소비자 합의 전, 운영·실물 기준 아님). `--criteria <기준 파일>`을 주면 결과에 `criteria_items`·`judgment`가 더해진다(판정 값 PASS·FAIL·not_judged·not_applicable·recorded). 과거 결과 재판정과 여러 회차 묶음 판정은 ROS 없이 `python3 src/ax_control/scripts/a2_criteria.py --rejudge <result.json> --criteria <기준 파일>`, `... --batch <result.json>... --criteria <기준 파일> --output <묶음.json>`로 한다.
@@ -218,6 +219,27 @@ python3 src/ax_control/scripts/check_payload_tracking.py --robot-id robot_1 [--m
 - 독립 관측: `joint_states` 위치·속도와 함께 Gazebo 링크 자세로 다시 계산한 관절각(`gazebo_observer.py`), TCP 기준 상자 상대 위치(미끄러짐), 상자 실제 높이(들어 올림·낙하), 차체 기울기를 기록한다.
 - 구조 판정만 PASS/FAIL이다: Action 성공, 두 관측 일치(1e-3 rad), 부착 신호와 실제 위치 일치, effort가 URDF 한계의 95% 미만, 차체 기울기 0.25 rad 이하. 추종 오차·정지 시간·effort 비율은 기준 없이 기록만 한다.
 - 결과는 `log/a2_payload/<KST 시각>/`의 단계별 JSON과 `summary.json`이다. 물리 설정이 잠정값이므로 기록값을 AX 하중 성능으로 쓰지 않는다. 부착은 고정 관절이라 상자가 떨어지지 않은 것은 흡착력 검증이 아니다.
+
+### A4 게이트 경유 하중 유지 시험 (`check_payload_a4.py`)
+
+**개발 우회 — 아래 결과를 운영·안전 승인이나 G1 통과 근거로 쓰지 않는다.**
+
+| 우회 | 내용 |
+|---|---|
+| A4 플래그 3개 | `enable_simulation_drive`·`enable_simulation_arm`·`arm_operation_verified`를 true로 띄운다. 현재 `safety_gate`의 `arm_allowed`는 `enable_simulation_drive`도 요구한다 |
+| A4 팔 한계 | 검증된 A4 한계가 아니다. 시험자가 저장소 밖(/tmp)에 만든 개발용 `robot_params` 파일이며 결과에 경로·SHA-256을 남긴다 |
+| A3 | 단독 `lease_check`(`policy:=dev_allow`). 허용 응답은 `DEV_POLICY_ALLOW`로 운영 A3 판정이 아니다 |
+| 권한 | 팔·공구 모두 `AUTH_C_MANIPULATION`과 실행마다 새로 만든 가짜 `goal_id`(C4 Goal 없음), `lease_generation` 1 |
+| B4 | `b4_risk_node`를 띄우지 않고 도구가 SafetyState 대역(schema 1, `source_id` `a2_payload_test_safety_double`)을 발행한다. 실제 B1~B3 관측이 아니다 |
+| 부착·물리 | 고정 관절 부착(흡착력 검증 아님), 잠정 effort |
+
+- 구성: `simulation.launch.py`(기본 `safety:=false`, B4 없음) + `a4_safety_gate`·`a4_protected_arm_server`를 `/ax/robot_1` namespace에서 `safety_limits.yaml`·`stop_evidence_ax1.yaml`·개발용 팔 한계 파일과 위 플래그로 직접 실행 + `lease_check` + 이 도구. 이 도구는 `ToolAttachTester.MOCK_COUNTERPARTS = False`로 모의 A3·A4와 제어기 직접 Action을 만들지 않고, 팔은 보호 팔 Action(`arm/execute_trajectory`)으로만 움직인다.
+- 사전 조건(하나라도 실패하면 우회하지 않고 `status: aborted`, `aborted: precondition`): 보호 팔 서버·공구 서비스·lease 서비스 응답, 실제 A4의 `arm_allowed=true`·유효 meta(모의 A4 아님), `safety/state` 발행자가 이 도구 하나(B4와 섞이지 않음).
+- 시나리오(하중 0·0.5·1·2 kg마다 `--repeats` 회): H 자세 유지(reach_left·reach_right·reach_max, 보호 팔 Action 성공 직후 `--hold` 초), C 이동 중 Action 취소, P 이동 중 SafetyState 대역 STOP_REQUIRED → `SAFETY_STOP` 종료(흡착은 해제되지 않아야 함) → CLEAR 복구. C·P는 neutral→reach_max 이동 1.5 s 뒤에 걸고 Gazebo 정지 시각부터 `--hold` 초 기록한다.
+- 판정 기준: [`config/payload_hold_criteria_dev.yaml`](config/payload_hold_criteria_dev.yaml)(개발용, 2026-12-06 담당(2번) 승인, 소비자 합의 전). A2-H1 유지 중 관절 처짐 ≤ 0.04 rad(두 관측 경로 각각, H는 목표 대비·C/P는 정지 시각 대비), A2-H2 부착 유지(`attach_state`와 Gazebo 상자 TCP 기준 이동 ≤ 10 mm 모두), A2-H3 하중·시나리오마다 3회·실패 0. effort 비율(H4), 상자·TCP 세계 좌표 이동(H5), A4 STOPPED 중 차체 실제 이동(H6, odom은 바퀴 회전만 봄), STOPPED 진입·비율과 보호 팔 결과 사유(H7)는 recorded다. 구조 판정(Action 결과가 시나리오 기대와 같음, 두 관측 일치 1e-3 rad)이 실패해도 그 실행은 실패다.
+- C·P는 걸기 직전 Action이 이미 끝났거나 Gazebo 관절 속도가 0.01 rad/s 이하(팔이 움직이지 않음)면 기대 결과로 보지 않는다(다른 이유의 조기 중단을 시나리오 정지로 세지 않기 위해). `--safety-stamp-margin <s>`(0~0.3, 기본 0)는 SafetyState 대역 stamp를 그만큼 과거로 둔다. 소비자 /clock이 조금 늦어 미래 stamp로 거절되는 것을 피하려는 대역 설정이며 `bypasses`에 남는다. 결과에는 대역 발행 간격, 대역 stamp의 Gazebo 대비 지연, 도구가 받은 `actuation_state` 벽시계 간격(`safety_double_publish`)도 남는다.
+- 결과: 기본 `log/a2_payload_a4/<KST 시각>/`(`--output`으로 변경)의 `stage_<kg>kg.json`(실행별 측정·판정, 중간 저장)과 `summary.json`(`bypasses`, 가짜 권한, 기준·한계 파일 해시, `robot_description` 해시, 사전 조건, A2-H3, 최종 `judgment`). 인자가 기준 파일 조건과 다르면 `condition_mismatch`를 남기고 최종 판정을 FAIL로 둔다. 단위 시험은 `tools/tests/test_a2_payload_a4.py`(ROS 없이 판정 함수만).
+- 실행 기록(2026-12-06, HEAD `12e1574` + 이 도구, `planned/ax_warehouse.world`, robot_1 단독, headless, 결과는 저장소 밖 `/tmp/ax_w7/a2_payload/`): 기준 조건 전체(0·0.5·1·2 kg) 실행 3회가 모두 **FAIL(aborted)**이다. A2 측 처짐·부착 실패는 없었다. 원인은 A4 보호 팔 서버였다. (1) 도구가 받은 A4 `arm_allowed`가 참이고 입력이 신선한데도 이동 중 `SAFETY_STOP`으로 중단했다(실행 약 50건 중 1~4건, 서버가 세부 사유를 남기지 않음). (2) 제어기 결과를 받은 뒤 실패로 끝낼 때 `async_cancel_goal`이 `UnknownGoalHandleError`로 프로세스를 종료했다(`protected_arm_server.cpp` `finish()`). 2 kg 단독 실행(조건 불일치로 최종 FAIL)은 H 9·C 3·P 3 실행이 모두 A2-H1·H2를 통과했다(처짐 ≤ 0.6 mrad, 상자 TCP 기준 이동 ≤ 0.001 mm). 이 기록은 잠정 물리·개발 우회 조건의 값이며 A2 하중 성능이나 G1 통과 근거가 아니다.
 
 ### S005 반영 모델 구동 재검증 (2026-11-09)
 

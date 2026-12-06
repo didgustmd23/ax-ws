@@ -20,6 +20,7 @@ import export_d2_eta_samples as export  # noqa: E402
 from ax_fleet_manager import group_model as gm  # noqa: E402
 from ax_fleet_manager.dev_fixtures import make_assignment, make_spec  # noqa: E402
 from ax_fleet_manager.group_events import AssignRoles, StartTask, Tick  # noqa: E402
+from ax_fleet_manager.group_machine import EngineLimits  # noqa: E402
 from ax_fleet_manager.ports import MockLocalTaskPort, MockNavigationPort  # noqa: E402
 from ax_fleet_manager.runtime import GroupRuntime  # noqa: E402
 from ax_fleet_manager.task_store import (  # noqa: E402
@@ -225,7 +226,7 @@ def test_timeout_uncertain_sample(tmp_path):
     flow, start = flow_with_start(Flow)
     flow.start()
     flow.send_all()
-    flow.wait(61.0)
+    flow.wait(EngineLimits().navigation_result_timeout_s + 1.0)
     flow.apply(Tick())
 
     store = TaskStore(str(tmp_path / 'd2.sqlite'))

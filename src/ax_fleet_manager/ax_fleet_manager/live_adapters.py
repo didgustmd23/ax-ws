@@ -1,12 +1,13 @@
-"""D2 W5 live 연결 어댑터 초안(기본 비활성). 실제 운영 연결이 아니다.
+"""D2 live 연결 어댑터(기본 비활성). 실제 운영 연결이 아니다.
 
-- D1NavigationPort: D1 NavigationClient(같은 프로세스 Python 객체, submit·cancel)를 감싼다. 주행 goal
-  UUID는 D1이 만들고(계약 ID 표 "Action 클라이언트"), D2와 D1의 결합 키는 execution_id(D-03)다.
-  D2는 D1이 돌려준 UUID를 참고 기록만 한다. D1 공개 조회 API(execution_id → 상태)가 없어 결과는
-  호출자가 D1 원장 행을 넘길 때만 변환한다(없으면 D2 쪽 결과 대기 시간초과로 미확정).
+- D1NavigationPort: D1 NavigationClient(같은 프로세스 Python 객체, submit·cancel·get_execution)를 감싼다.
+  주행 goal UUID는 D1이 만들고(계약 ID 표 "Action 클라이언트"), D2와 D1의 결합 키는 execution_id(D-03)다.
+  D2는 D1이 돌려준 UUID를 참고 기록만 한다. submit 예외 뒤 get_execution으로 D1 원장 행이 없으면 예약 전
+  거절(확정 미전송), 있거나 조회할 수 없으면 미확정으로 본다. 결과는 live_bridge가 get_execution을 polling해
+  d1_result_event로 바꾼다.
 - 등록 지점 → 정차 자세는 개발 카탈로그(stop_poses)에서 고른다. 지점 원장 소유·pose 원천은 미정이다.
 - actuation_observation: A4 ActuationState 필드 → D2 관측. 판단에는 state(STOPPED)만 쓰고 허가 필드는
-  permits에 따로 둔다.
+  permits에 따로 둔다. actuation_fields·actuation_rejection으로 메시지 형식을 먼저 거른다.
 - hold_observation: C4 ToolHoldState 필드 → D2 관측(kind='HOLD'). 형식·모의 근거 거절만 하고
   valid·만료·물체·앵커 판정은 group_machine이 한다. 구독·노드는 만들지 않는다.
 - 기본 enabled=False다. live 출처(LIVE)는 혼합 개발 모드(DEVELOPMENT_MIXED)에서 live_kinds로 연
@@ -30,6 +31,19 @@ D1_TERMINAL_OUTCOMES = {
 # 주행 단계의 역할(표준 계획에서 찾는다)
 def _role_of(step_key):
     return gm.step_by_key_in(gm.standard_transfer_plan(), step_key).robot_role
+
+
+# submit 예외 뒤 D1 원장에 이 실행 행이 없는지(= 예약 전 거절, 확정 미전송). D1은 예약(행 기록)을 전송보다
+# 먼저 커밋하므로 행이 없으면 보내지 않았다. 조회 API가 없거나 조회가 실패하면 False(미확정 쪽)
+def submit_not_reserved(client, execution_id):
+    get_execution = getattr(client, 'get_execution', None)
+    if get_execution is None:
+        return False
+
+    try:
+        return get_execution(execution_id) is None
+    except Exception:  # noqa: BLE001 - 조회 실패는 미확정으로 둔다
+        return False
 
 
 class D1NavigationPort:
@@ -88,7 +102,10 @@ class D1NavigationPort:
                                 assignment_generation=execution['assignment_generation'],
                                 x=pose['x'], y=pose['y'], yaw=pose['yaw'])
         except Exception as error:  # noqa: BLE001 - D1 예외 종류를 계약으로 정하지 않았다
-            raise PortError(f'D1_SUBMIT_FAILED:{type(error).__name__}', uncertain=True) from error
+            name = type(error).__name__
+            if submit_not_reserved(client, execution['execution_id']):
+                raise PortError(f'D1_SUBMIT_REJECTED:{name}', uncertain=False) from error
+            raise PortError(f'D1_SUBMIT_FAILED:{name}', uncertain=True) from error
 
         made = row.get('goal_uuid') if isinstance(row, dict) else None
         if type(made) is not str or not made:
@@ -119,6 +136,63 @@ def d1_result_event(row, robot_id, provenance=gm.PROVENANCE_LIVE):
     return StepResult(goal_uuid=row.get('goal_uuid', ''), robot_id=robot_id, outcome=outcome,
                       provenance=provenance, error_code=row.get('detail', ''),
                       execution_id=row['execution_id'])
+
+
+# A4 ActuationState.state 값(계약 Schema 2). UNKNOWN(0)~FAULT(5)
+ACTUATION_STATES = tuple(range(6))
+# D1 어댑터와 같은 A4 출처·schema 기준(navigation_client._actuation)
+A4_SOURCE_ID = 'a4_safety_gate'
+A4_SCHEMA_VERSION = 2
+
+
+# ActuationState 메시지(duck-typing) → 필드 사전. rclpy 없이 시험할 수 있게 속성만 읽는다
+def actuation_fields(msg):
+    meta = msg.meta
+    stamp = meta.header.stamp
+
+    return {
+        'robot_id': msg.robot_id,
+        'state': int(msg.state),
+        'drive_allowed': bool(msg.drive_allowed),
+        'arm_allowed': bool(msg.arm_allowed),
+        'meta': {
+            'schema_version': int(meta.schema_version),
+            'source_id': meta.source_id,
+            'source_session_id': meta.source_session_id,
+            'revision': int(meta.revision),
+            'valid': bool(meta.valid),
+            'stamp_s': stamp.sec + stamp.nanosec * 1e-9,
+        },
+    }
+
+
+# 정지 상태 필드의 형식 거절 사유(통과하면 None). expected_robot은 구독한 Topic의 로봇.
+# valid=false·만료·앵커 이전 수신은 여기서 보지 않는다(group_machine._fresh가 거른다)
+def actuation_rejection(fields, expected_robot):
+    meta = fields['meta']
+
+    if fields['robot_id'] != expected_robot:
+        return 'ACTUATION_ROBOT_MISMATCH'
+
+    if meta['schema_version'] != A4_SCHEMA_VERSION:
+        return 'ACTUATION_SCHEMA_UNSUPPORTED'
+
+    if meta['source_id'] != A4_SOURCE_ID:
+        return 'ACTUATION_SOURCE_UNEXPECTED'
+
+    if not _filled(meta['source_session_id']):
+        return 'ACTUATION_SESSION_EMPTY'
+
+    if type(meta['revision']) is not int or meta['revision'] <= 0:
+        return 'ACTUATION_REVISION_UNSET'
+
+    if fields['state'] not in ACTUATION_STATES:
+        return 'ACTUATION_STATE_UNKNOWN_VALUE'
+
+    if not meta['stamp_s'] > 0.0:
+        return 'ACTUATION_STAMP_UNSET'
+
+    return None
 
 
 # A4 ActuationState 필드 사전 → D2 관측. stamp는 초, 수신 시각은 호출자의 CLOCK_BOOTTIME

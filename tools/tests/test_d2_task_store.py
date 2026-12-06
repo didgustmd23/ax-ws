@@ -333,8 +333,10 @@ def test_event_log_bounded(tmp_path):
                                    'NAVIGATION': MockNavigationPort()},
                            Clock(), map_revision=1, locations=LOCATIONS)
     runtime.admit(make_spec())
+    # 원장에 기록되는 사건으로 채운다(Tick은 아무것도 바꾸지 않으면 원장 쓰기를 생략한다).
+    # 배정 전 StartTask는 매번 START_REJECTED 판정으로 기록된다
     for _ in range(20):
-        runtime.handle('task_dev_1', Tick())
+        runtime.handle('task_dev_1', StartTask())
     assert len(store.events('task_dev_1')) == 5
 
 

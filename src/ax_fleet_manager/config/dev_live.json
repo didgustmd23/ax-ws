@@ -1,0 +1,72 @@
+{
+  "fixture_id": "dev_live_four_robots",
+  "note": "미검증 가정값(시험 전용): 정차 자세는 B3 개발 영역(ax_environment/config/ax_warehouse_regions.json, approved=false)의 작업대 경계 안에서 고른 map 좌표다. 등록 지점 원장·B3 승인·실측으로 확인하지 않았다. 지도 revision 2 적용 근거 월드(6c78d56c)와 현재 월드(ed592550, 적용 보류)가 다르다. 운영·정차 정확도 근거로 쓰지 않는다.",
+  "catalog": {
+    "catalog_id": "d2_dev_live_catalog",
+    "map_revision": 2,
+    "locations": {
+      "station_src": {
+        "location_revision": 1, "purpose": "STATION", "zone_id": "station_src",
+        "capacity": 1, "allowed_object_classes": ["*"], "max_load_kg": 5.0, "active": true,
+        "pose": {"x": -2.2, "y": -3.8, "yaw": 0.0},
+        "stop_poses": {"MANIPULATOR": {"x": -2.2, "y": -3.0, "yaw": 0.0},
+                       "TRANSPORTER": {"x": -2.2, "y": -4.6, "yaw": 0.0}},
+        "wait_location_id": ""
+      },
+      "station_src_b": {
+        "location_revision": 1, "purpose": "STATION", "zone_id": "station_src",
+        "capacity": 1, "allowed_object_classes": ["*"], "max_load_kg": 5.0, "active": true,
+        "pose": {"x": -0.2, "y": -3.8, "yaw": 0.0},
+        "stop_poses": {"MANIPULATOR": {"x": -0.2, "y": -3.0, "yaw": 0.0},
+                       "TRANSPORTER": {"x": -0.2, "y": -4.6, "yaw": 0.0}},
+        "wait_location_id": ""
+      },
+      "station_dst": {
+        "location_revision": 1, "purpose": "STATION", "zone_id": "station_dst",
+        "capacity": 1, "allowed_object_classes": ["*"], "max_load_kg": 5.0, "active": true,
+        "pose": {"x": 14.8, "y": 0.0, "yaw": 0.0},
+        "stop_poses": {"MANIPULATOR": {"x": 14.8, "y": 1.0, "yaw": 0.0},
+                       "TRANSPORTER": {"x": 14.8, "y": -1.0, "yaw": 0.0}},
+        "wait_location_id": ""
+      },
+      "station_dst_b": {
+        "location_revision": 1, "purpose": "STATION", "zone_id": "station_dst",
+        "capacity": 1, "allowed_object_classes": ["*"], "max_load_kg": 5.0, "active": true,
+        "pose": {"x": 16.8, "y": 0.0, "yaw": 0.0},
+        "stop_poses": {"MANIPULATOR": {"x": 16.8, "y": 1.0, "yaw": 0.0},
+                       "TRANSPORTER": {"x": 16.8, "y": -1.0, "yaw": 0.0}},
+        "wait_location_id": ""
+      }
+    }
+  },
+  "tasks": [
+    {
+      "team_id": "team_dev", "task_id": "task_live_a", "object_id": "box_live_a",
+      "inventory_revision": 1,
+      "source_location_id": "station_src", "source_location_revision": 1,
+      "destination_location_id": "station_dst", "destination_location_revision": 1,
+      "map_revision": 2, "root_execution_id": "root_task_live_a", "task_revision": 1,
+      "schedule_revision": 0, "priority": 5,
+      "source_transfer_id": "task_live_a_xfer_src",
+      "destination_transfer_id": "task_live_a_xfer_dst",
+      "input_source_id": "d2_dev_live_fixture"
+    },
+    {
+      "team_id": "team_dev", "task_id": "task_live_b", "object_id": "box_live_b",
+      "inventory_revision": 1,
+      "source_location_id": "station_src_b", "source_location_revision": 1,
+      "destination_location_id": "station_dst_b", "destination_location_revision": 1,
+      "map_revision": 2, "root_execution_id": "root_task_live_b", "task_revision": 1,
+      "schedule_revision": 0, "priority": 5,
+      "source_transfer_id": "task_live_b_xfer_src",
+      "destination_transfer_id": "task_live_b_xfer_dst",
+      "input_source_id": "d2_dev_live_fixture"
+    }
+  ],
+  "assignments": {
+    "task_live_a": {"assignment_id": "asg_live_a_1", "assignment_generation": 1,
+                    "manipulator_robot_id": "robot_1", "transporter_robot_id": "robot_2"},
+    "task_live_b": {"assignment_id": "asg_live_b_1", "assignment_generation": 1,
+                    "manipulator_robot_id": "robot_3", "transporter_robot_id": "robot_4"}
+  }
+}

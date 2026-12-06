@@ -128,15 +128,24 @@ class InstalledNode(unittest.TestCase):
                       for part, kind in (('image', support.Image), ('depth_image', support.Image),
                                          ('camera_info', support.CameraInfo))}
         publishers['detections'] = node.create_publisher(support.Detection2DArray, support.TOPIC, SENSOR)
+        # 노드가 발행하는 표면 관측(EVENT)을 실제 DDS로 받는다
+        self.surfaces = []
+        from ax_interfaces.msg import SurfaceObservation
+
+        node.create_subscription(SurfaceObservation, 'perception/surfaces', self.surfaces.append,
+                                 support.node_module.EVENT)
+        surfaces_topic = NAMESPACE + '/perception/surfaces'
         end = time.monotonic() + 30
 
         while time.monotonic() < end and not (rows(self.record) and all(
-                publisher.get_subscription_count() >= 1 for publisher in publishers.values())):
+                publisher.get_subscription_count() >= 1 for publisher in publishers.values())
+                and node.count_publishers(surfaces_topic) >= 1):
             rclpy.spin_once(node, timeout_sec=0.05)
 
         unmatched = [topic for topic, publisher in publishers.items() if publisher.get_subscription_count() < 1]
         self.assertTrue(rows(self.record), '30 s 안에 노드 start 기록 없음')
         self.assertEqual(unmatched, [], '30 s 안에 노드 구독과 매칭되지 않은 시험 발행자')
+        self.assertGreaterEqual(node.count_publishers(surfaces_topic), 1, '30 s 안에 표면 관측 발행자 없음')
 
         self.wait_node_receives(node, publishers)
         # 탐침 기록(시계 시작 전 거부)은 시험 판정에서 뺀다
@@ -234,8 +243,8 @@ class InstalledNode(unittest.TestCase):
 
         end = time.monotonic() + 15
 
-        while time.monotonic() < end and len([row for row in rows(self.record)[self.ready_row:]
-                                              if row['event'] != 'state']) < 4:
+        while time.monotonic() < end and (len([row for row in rows(self.record)[self.ready_row:]
+                                               if row['event'] != 'state']) < 4 or len(self.surfaces) < 2):
             send(t2)
 
         self.assertEqual(self.stop(process), 0)
@@ -250,6 +259,16 @@ class InstalledNode(unittest.TestCase):
                       [row['reasons'] for row in events if row['event'] == 'detection_array_rejected'])
         self.assertEqual(events[-1]['event'], 'shutdown')
         self.assertEqual(events[-1]['linker']['buffered'], 0)
+
+        # 같은 두 결과가 실제 DDS로 SurfaceObservation 2건 발행됐다(빈·다른 카메라 배열은 발행 없음).
+        self.assertEqual(len(self.surfaces), 2)
+        self.assertEqual([message.stamp_ns for message in self.surfaces], [t0, t0])
+        self.assertEqual([message.meta.revision for message in self.surfaces], [1, 2])
+        self.assertEqual({message.meta.source_session_id for message in self.surfaces}, {start[0]['session_id']})
+        self.assertEqual([message.observation_id for message in self.surfaces],
+                         [row['plane_fit']['observation_id'] for row in results])
+        self.assertEqual({message.meta.header.frame_id for message in self.surfaces}, {support.FRAME})
+        self.assertEqual(start[0]['surfaces_topic'], NAMESPACE + '/perception/surfaces')
 
         # 종료 뒤 같은 소유 표식 프로세스가 남지 않는다.
         leftovers = subprocess.run(['pgrep', '-f', f'__ns:={NAMESPACE}'], capture_output=True, text=True).stdout

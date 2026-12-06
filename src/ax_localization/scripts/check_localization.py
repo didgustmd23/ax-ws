@@ -52,6 +52,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import localization_health as lh  # noqa: E402
 from map_tools import interpolate_pose, se2, se2_params, wrap_angle, yaw_from_quaternion  # noqa: E402
 
 # 평가 표본 간격(시뮬레이션 s)과 실제 자세 보간 허용 간격
@@ -622,17 +623,14 @@ def trust_summary(rows):
             "reinit_requests": requests, "initialpose_sent": sent}
 
 
-# 공분산에서 위치(max(xx, yy))·yaw 표준편차. 불완전하거나 음수면 None
-def covariance_std(values):
-    if len(values) != 36:
-        return None, None
+# 공분산에서 위치(max(xx, yy))·yaw 표준편차. 불완전하거나 유효하지 않으면 (None, None).
+# 반올림 수준 음수 처리는 실행 중 판정(localization_health.covariance_std, #101)과 같은 규칙이다:
+# 대각이 [−경계, 0)이면 0으로 보고, 경계는 pose(그 공분산을 낸 amcl_pose x, y)를 주면 위치에 비례한다.
+# 2026-12-06 이전 판은 모든 음수를 무효로 봤다(실행 중 판정과 달랐다).
+def covariance_std(values, pose=None):
+    std = lh.covariance_std(values, pose)
 
-    xx, yy, yaw = values[0], values[7], values[35]
-
-    if min(xx, yy, yaw) < 0:
-        return None, None
-
-    return math.sqrt(max(xx, yy)), math.sqrt(yaw)
+    return (None, None) if std is None else std
 
 
 # 오차 표본(pose_errors series)마다 그 시각 이전 가장 가까운 amcl_pose 공분산을 묶는다(max_age_s 안).
@@ -649,7 +647,8 @@ def error_with_covariance(series_rows, amcl_rows, max_age_s=1.0):
             unmatched += 1
             continue
 
-        position_std, yaw_std = covariance_std(amcl[index]["covariance"]["values"])
+        position_std, yaw_std = covariance_std(amcl[index]["covariance"]["values"],
+                                               (amcl[index].get("x"), amcl[index].get("y")))
         ages.append(row[0] - stamps[index])
         joined.append({"sim": row[0], "position_error_m": row[7], "yaw_error_rad": abs(row[8]),
                        "position_std_m": position_std, "yaw_std_rad": yaw_std, "covariance_age_s": row[0] - stamps[index]})

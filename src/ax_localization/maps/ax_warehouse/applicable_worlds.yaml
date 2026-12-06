@@ -25,12 +25,13 @@ applicable_worlds:
     basis: 2026-11-15 지도를 작성하고 평가한 월드. 도착 창고 남쪽에 4번 선반이 있던 형상.
 pending_worlds:
   - launch_name: planned/ax_warehouse.world
-    sha256: ef86285a0bf96f18b09d9f894e61fd98af53aa6df407f9d1ab090a9def2c053c
+    sha256: ed592550f590b1a41d9a9fe63b24e00d33d8bef8a74dcdce016611857b1cf4f4
     reason: >-
       도착 창고 남쪽 (19, -5.8) m의 4번 선반과 충돌 형상을 제거했다.
+      C1 학습용 갈색 상자로 교체했다.
       revision 2 지도에 남은 선반 점유와 새 월드의 LiDAR 관측·위치 추정을 재검증해야 한다.
   - launch_name: planned/ax_warehouse_plain.world
-    sha256: 9ac2351fd4b28bd7e839462b7c4cffe20565c7264bbc87797d45dafeb0d26375
+    sha256: 3feeba921faa5e5e2494e052d96f5982991c5d31f82b5fc9bc335c2a6dde63e9
     reason: >-
-      같은 4번 선반을 제거했다. 변경된 형상에서 revision 2 지도와의 정합 및
+      같은 4번 선반을 제거하고 C1 학습용 갈색 상자로 교체했다. 변경된 형상에서 revision 2 지도와의 정합 및
       질감 월드와 단색 월드의 LiDAR 관측 동등성을 확인해야 한다.

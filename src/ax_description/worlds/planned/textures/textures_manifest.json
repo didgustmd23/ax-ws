@@ -1351,20 +1351,6 @@
    "signs": []
   },
   {
-   "model": "sample_fit_medium_01",
-   "kind": "sample",
-   "size_m": [
-    0.3,
-    0.25,
-    0.24
-   ],
-   "texture": "sample_grain.jpg",
-   "pixels_wh": [
-    256,
-    256
-   ]
-  },
-  {
    "model": "sample_reject_wide_01",
    "kind": "sample",
    "size_m": [

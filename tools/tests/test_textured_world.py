@@ -46,7 +46,7 @@ class TexturedWorld(unittest.TestCase):
         errors, pbr_list = TOOL.compare_structure(base, textured)
 
         self.assertEqual(errors, [])
-        self.assertEqual(len(pbr_list), 92)
+        self.assertEqual(len(pbr_list), 91)
         self.assertNotIn('<pbr>', base)
 
     # 단색 월드에 없는 줄은 pbr 블록뿐이고, 단색 월드 줄은 하나도 빠지지 않는다
@@ -62,7 +62,7 @@ class TexturedWorld(unittest.TestCase):
         kept = [line for line in textured_lines if not line.strip().startswith(allowed)]
 
         self.assertEqual(kept, base_lines)
-        self.assertEqual(len(textured_lines) - len(base_lines), 92 * 8)
+        self.assertEqual(len(textured_lines) - len(base_lines), 91 * 8)
 
     def test_destination_racks_around_charging_station(self):
         for path in (TOOL.BASE_WORLD, TOOL.TEXTURED_WORLD):

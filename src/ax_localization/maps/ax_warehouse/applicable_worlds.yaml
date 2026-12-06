@@ -21,13 +21,12 @@ authored_world:
 applicable_worlds:
   - launch_name: planned/ax_warehouse.world
     sha256: 6c78d56ceacea586469b224813a2c990fd5ff81328d5db089eb8a075895c33f3
+    source_commit: c365b037ce2dc9d6b52cbcf6792f8f694f4f3610
     basis: 지도를 작성하고 평가한 월드
 pending_worlds:
-  # 선택 가능하지만 이 지도 적용 근거가 아직 부족한 월드(적용하지 않음)
+  - launch_name: planned/ax_warehouse.world
+    sha256: c4d5a5b2e42dc63e68c4f015f41a7e7583ccc2559c4393294e48508a2ed5fbb6
+    reason: C1 학습용 갈색 상자로 교체한 월드의 지도 정합과 LiDAR 관측은 재검증이 필요하다.
   - launch_name: planned/ax_warehouse_plain.world
-    sha256: 6cd3d46358ab8dd0d8a22773f75613793df813d85e6484b1275cd83aeeb8ba5c
-    reason: >-
-      revision 2 지도와의 LiDAR 관측 동등성을 직접 측정하지 않았다. 간접 근거만 있다:
-      make_textured_world.py --check 구조 차이 0(2026-11-15), 시설 101모델 collision·visual XML이 2026-11-12 LiDAR 동일
-      실측 쌍(35a8c0ef…·9b5bb281…)과 바이트 같음(log/b2_map_baseline_prep/20261115_093443/results/signature_*.json).
-      실측(같은 자세 앞·뒤 LiDAR 거리 대조) 뒤 applicable_worlds로 옮긴다.
+    sha256: 96fa7564fecaec8a8c690fba7a0ba52f3e15169d41ed2761daf20f2e50f4d4a7
+    reason: C1 학습용 갈색 상자로 교체한 월드의 지도 정합과 LiDAR 관측은 재검증이 필요하다.

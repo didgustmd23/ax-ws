@@ -26,8 +26,8 @@
   - `map_info.yaml`의 `pose_graph.files`·`files` 해시는 채택 당시 이 폴더에 둔 파일 기준이며, 위 보존 위치의 파일과 같다.
   - 이어 작성·재로딩이 필요하면 보존 파일을 해시로 확인한 뒤 이 폴더에 둔다.
 - **적용 월드**([`applicable_worlds.yaml`](applicable_worlds.yaml)):
-  - 적용: 기준(질감) 월드 `planned/ax_warehouse.world` `6c78d56c…`(작성·평가 월드)
-  - **미적용:** 단색 보존 월드 `planned/ax_warehouse_plain.world` `6cd3d463…`
+  - 작성·평가 당시 적용: 기준(질감) 월드 `planned/ax_warehouse.world` `6c78d56c…`(작성·평가 월드)
+  - **미적용:** 현재 질감 월드 `c4d5a5b2…`와 단색 월드 `96fa7564…`
     - revision 2와의 LiDAR 관측 동등성을 직접 측정하지 않았다.
     - 간접 근거만 있다: `tools/make_textured_world.py --check` 구조 차이 0, 시설 collision·visual XML이 11-12 LiDAR 동일 실측 쌍과 같다.
     - 실측 뒤에 적용 목록으로 옮긴다.

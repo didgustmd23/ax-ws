@@ -334,7 +334,8 @@ def target_models(world_path):
             kind = 'shelf_deck'
         elif name.startswith('cargo_box_'):
             kind = 'cargo_box'
-        elif name.startswith('sample_'):
+        # Keep the C1 box's original training material.
+        elif name.startswith('sample_') and name != 'sample_fit_medium_01':
             kind = 'sample'
         else:
             continue

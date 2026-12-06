@@ -2,7 +2,7 @@
 #
 # map_info.yaml은 check_map_accuracy.py --adopt가 만든 생성 파일이라 그대로 둔다.
 # revision 3는 2026-12-06 기준(질감) 월드 planned/ax_warehouse.world(ed592550…)에서 만든 지도다.
-# 이 월드는 도착 창고 남쪽 4번 선반을 제거하고 C1 학습용 갈색 상자 2개(sample_fit_medium_01·sample_reject_wide_01)를 둔다.
+# 이 월드는 도착 창고 남쪽 4번 선반을 제거하고 갈색 상자(sample_fit_medium_01)와 빨간 상자(sample_reject_wide_01)를 둔다.
 # 두 상자는 두 LiDAR 평면(robot_2 앞 0.409 m·뒤 0.289 m) 아래라 지도에 점유가 없다(바닥 범위 셀 모두 free).
 #
 # 적용 근거가 확보된 월드만 applicable_worlds에 둔다. 근거가 부족한 월드는 pending_worlds에 사유와 함께 둔다.
@@ -24,11 +24,11 @@ applicable_worlds:
     source_commit: 12e1574df3a73055dd937d4d0a900552a19b7219
     basis: 2026-12-06 revision 3 지도를 작성하고 평가한 질감 월드(4번 선반 제거 형상).
   - launch_name: planned/ax_warehouse.world
-    sha256: ed592550f590b1a41d9a9fe63b24e00d33d8bef8a74dcdce016611857b1cf4f4
-    basis: 2026-12-06 revision 3 지도를 작성하고 평가한 질감 월드(4번 선반 제거 형상).
+    sha256: c887753c253ad636e6ee1d8d1713958e518b969e58b7fe1696a0faca3a6525fe
+    basis: 2026-12-06 revision 3 지도를 작성한 질감 월드와 XML 주석만 다르다.
 pending_worlds:
   - launch_name: planned/ax_warehouse_plain.world
-    sha256: 3feeba921faa5e5e2494e052d96f5982991c5d31f82b5fc9bc335c2a6dde63e9
+    sha256: 16ee0b22606972da1d28152b8c821ac4782437b72ff3c46cd3af82ba6c260b93
     reason: >-
       질감 월드(ed592550…)와 형상은 같게 만든 단색 월드다.
       revision 3 지도는 질감 월드에서 작성했다.

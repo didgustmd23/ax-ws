@@ -631,7 +631,7 @@ def test_cancel_after_dispatch_requires_fresh_stop(case):
     flow.apply(CancelRequested())
     flow.finish('src_nav_manipulator', outcome=gm.OUTCOME_CANCELED)
     if case == 'uncertain_left':
-        flow.wait(gm_limits().result_timeout_s + 1.0)
+        flow.wait(gm_limits().navigation_result_timeout_s + 1.0)
         flow.apply(Tick())
     else:
         flow.finish('src_nav_transporter', outcome=gm.OUTCOME_CANCELED)
@@ -708,13 +708,32 @@ def test_cancel_with_uncertain_step_stays_running():
     assert flow.state.task_state == gm.TASK_RUNNING
 
 
+# 주행 결과 대기는 별도 상한(navigation_result_timeout_s): 공통 상한(60 s)이 지나도 주행은 진행 중이다
+def test_navigation_result_timeout_is_separate():
+    limits = gm_limits()
+    assert limits.navigation_result_timeout_s > limits.result_timeout_s
+
+    flow = Flow()
+    flow.start()
+    flow.send_all()
+    flow.wait(limits.result_timeout_s + 1.0)
+    flow.apply(Tick())
+    assert flow.state.steps['src_nav_manipulator'].status in INFLIGHT_STATUSES
+    assert 'RESULT_TIMEOUT' not in flow.state.inhibit
+
+    flow.wait(limits.navigation_result_timeout_s - limits.result_timeout_s)
+    flow.apply(Tick())
+    assert flow.state.steps['src_nav_manipulator'].status == 'UNCERTAIN'
+    assert 'RESULT_TIMEOUT' in flow.state.inhibit
+
+
 # 결과 시간초과는 미확정이며 재전송하지 않는다. 늦은 성공도 진행 근거가 아니다
 def test_result_timeout_is_uncertain_without_resend():
     flow = Flow()
     flow.start()
     flow.send_all()
     count = len(flow.intents)
-    flow.wait(gm_limits().result_timeout_s + 1.0)
+    flow.wait(gm_limits().navigation_result_timeout_s + 1.0)
     d = flow.apply(Tick())
     assert flow.state.steps['src_nav_manipulator'].status == 'UNCERTAIN'
     assert 'RESULT_TIMEOUT' in flow.state.inhibit
@@ -966,6 +985,9 @@ def test_registry_task_limit():
 
 
 # 시험 설정 상한(엔진 기본값)
+INFLIGHT_STATUSES = ('RESERVED', 'SENT', 'ACCEPTED')
+
+
 def gm_limits():
     from ax_fleet_manager.group_machine import EngineLimits
     return EngineLimits()

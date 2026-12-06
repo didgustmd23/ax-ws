@@ -18,7 +18,7 @@ from .group_model import (
 # W3에서 연결하지 않은 상대 기능. 운영 실행 전 각 소유자의 구현·계약 확정이 필요하다
 UNSUPPORTED_EXTERNAL_PORTS = {
     'A3_LIVE_EXECUTE_LOCAL_TASK': '실 A3 ExecuteLocalTask 서버 연결(실제 조작 dispatcher 미완료)',
-    'D1_NAVIGATION_EXECUTION_API': 'D1 실행 ID·goal UUID·취소를 제공하는 주행 실행 API 미정',
+    'D1_NAVIGATION_EXECUTION_API': 'D1 주행 실행 API 운영 연결(개발 혼합 모드 D1NavigationPort만 있음)',
     'C4_MANIPULATION': 'C4 실제 조작 서버·대상 대응 판정기 미완료',
     'D3_CORRIDOR_PERMIT': 'D3 통로 허가 연결(W3 계획은 REQUEST_CORRIDOR 미지원)',
     'D4_HOLD_LIFECYCLE': 'D4 보류 생명주기(9.6) 전체. 보류 해제 미지원',
@@ -26,7 +26,7 @@ UNSUPPORTED_EXTERNAL_PORTS = {
     'REGISTERED_LOCATION_METADATA': '등록 지점·물품 원장 pose·revision 조회',
     'PLACEMENT_EVIDENCE_PRODUCER': '목적지 배치 확인 생산자 미정',
     'ARM_RETRACT_EVIDENCE_PRODUCER': '팔 후퇴 위치 확인 생산자 미정',
-    'A4_ACTUATION_LIVE_ADAPTER': 'ActuationState schema 전환 확정 전. 실 A4 수락 정책 미정',
+    'A4_ACTUATION_LIVE_ADAPTER': '실 A4 수락 정책 미정(개발 혼합 모드 형식 검사·변환만 있음)',
 }
 
 _INSTANCE = itertools.count(1)

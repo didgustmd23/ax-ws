@@ -25,6 +25,9 @@ W4에서 입고 관측 → 입고 사건 대조 → 작업 자동 등록(QUEUED)
 | `snapshot.py` | 상태 → `GroupTaskStatus` 필드, 목록 유지 규칙 |
 | `node_config.py`·`group_node.py` | 개발 출력 노드(`group_dev_publisher`) |
 | `dev_fixtures.py`·`config/dev_fixture_transfer.json` | 개발 fixture(실환경 값 아님) |
+| `dev_counterpart.py` | 개발 모의 상대(A3·C4 흉내, provenance=MOCK). 시험과 live 노드가 함께 쓴다 |
+| `live_bridge.py` | D1 원장 polling·재시작 재대조·A4 정지 관측 전달·진단 노트(ROS 없음) |
+| `live_node.py`·`config/dev_live.json`·`launch/d2_live_dev.launch.py` | 개발 live 연결 노드(`d2_dev_live`, 주행·정지만 live)와 시험 전용 설정(미검증 가정값) |
 
 ## 입력 schema(부족·추가 키 거부)
 
@@ -234,7 +237,7 @@ ros2 run ax_fleet_manager group_dev_publisher --ros-args -p store_path:=/tmp/<�
 ## 상대 확인 필요
 
 1. 등록 지점 원장 소유: D2(계약상 `InventorySnapshot` 발행자) vs D4(일정표 "FleetSnapshot·지도/지점 revision"). W5는 D2 개발 설정 파일로 대신한다.
-2. D1 복원 조회 API(execution_id → goal_uuid·상태) 공개 여부와 D1 패키지 import 방식(현재 `scripts/` 스크립트, 패키지 모듈 아님). D1 `ExecutionLedger`는 robot_1~robot_4만 허용한다.
+2. D1 조회·재대조 API: `get_execution`·`reconcile`이 생겼고 설치 모듈은 `ax_navigation.navigation_client`다. 남은 확인: reconcile 결과(비종료·실패)를 호출자에게 돌려주는 방법, 대기 중 GetResult 포기 API, PREPARED 행의 미전송 확정 여부. D1 `ExecutionLedger`는 robot_1~robot_4만 허용한다.
 3. PLACEMENT·ARM_RETRACTED 관측 생산자(계약에 Topic 없음). 없으면 live로 COMPLETED에 도달하지 못한다.
 4. W4·W5 내부 사유 코드의 계약 D-13 반영 시점(운영 이름 연결 때 제안).
 
@@ -243,9 +246,9 @@ ros2 run ax_fleet_manager group_dev_publisher --ros-args -p store_path:=/tmp/<�
 | 연결 | 상태 | 막힘 |
 |---|---|---|
 | (a) 순수 엔진 + 모의 포트 전 흐름 | 완료(시험) | 없음 |
-| (b1) D1 주행 | 어댑터 초안·실제 D1 원장 시험 | 위 2번(조회 API·import), 지점 pose 원천(1번), runtime live 연결 없음(출처 규칙은 혼합 개발 모드로 결정) |
+| (b1) D1 주행 | `d2_dev_live`로 연결(가짜 Nav2 ROS 시험) | 지점 pose 원천(1번, 지금은 미검증 가정값), D1 준비 확인에 비공개 값(`_input_reason`·`server_is_ready`)을 읽음(공개 API 요청), 격리 Gazebo 미실행 |
 | (b2) A3 로컬 작업 | 미연결 | A3 서버는 `CONFIRM_LOAD`만 수락하고 나머지는 거절(mock_executor). 기본 `RuntimeAuthority`는 dispatcher 등록이 없으면 거절 |
-| (b3) 관측 | `ActuationState`·`ToolHoldState` 변환 함수(구독 없음) | C4 `hold_state`는 조작 단계에서만 발행(주기 재발행 없음), revision이 1씩 증가하지 않음, 모의 판정을 출처로 구분하지 않음(아래 운영 발행 전환 조건). 배치·팔 후퇴 생산자 없음(3번), A3 LoadState는 모의값 |
+| (b3) 관측 | `ActuationState`는 `d2_dev_live`가 구독(가짜 A4 ROS 시험), `ToolHoldState`는 변환 함수뿐 | C4 `hold_state`는 조작 단계에서만 발행(주기 재발행 없음), revision이 1씩 증가하지 않음, 모의 판정을 출처로 구분하지 않음(아래 운영 발행 전환 조건). 배치·팔 후퇴 생산자 없음(3번), A3 LoadState는 모의값 |
 | (c) 격리 Gazebo 종단 | 미실행 | (b1)~(b3). 혼합(live 주행 + 모의)도 실제 집기·배치가 아니므로 종단 완료가 아님 |
 
 ## 운영 발행 전환 조건(`/ax/fleet/tasks`)
@@ -255,7 +258,7 @@ ros2 run ax_fleet_manager group_dev_publisher --ros-args -p store_path:=/tmp/<�
 **현재 상태**
 
 - `check_mode`가 `OPERATIONAL`을 `OPERATIONAL_MODE_UNSUPPORTED`로 거부한다(개발 모드 `DEVELOPMENT_MOCK`·`DEVELOPMENT_MIXED`만 받음). 개발 노드(`group_dev_publisher`·`d2_dev_intake`)는 운영 모드, `/ax/dev/` 밖 이름, `/ax/fleet`·`/ax/robot_` 포함 이름(remap 결과 포함)을 시작 거부한다(종료 코드 2). 출력은 `/ax/dev/` 아래뿐이다.
-- live 입력을 받는 runtime 노드가 없다. live 어댑터(`D1NavigationPort`·`d1_result_event`·`actuation_observation`·`hold_observation`)는 함수·객체만 있고 연결하지 않는다.
+- live 입력을 받는 노드는 개발 전용 `d2_dev_live`(아래 [개발 live 연결 노드](#개발-live-연결-노드d2_dev_live))뿐이다. 혼합 모드·`[ACTUATION, NAVIGATION]`만 받고 Topic을 발행하지 않는다. 운영 이름 연결은 없다.
 
 **D2 쪽 결정**
 
@@ -274,12 +277,28 @@ ros2 run ax_fleet_manager group_dev_publisher --ros-args -p store_path:=/tmp/<�
 - D2: `hold_observation` 변환 함수만 추가했다(구독·runtime 연결 없음). LIVE 보유 관측은 혼합 모드에서 `HOLD`를 열었을 때만 근거가 된다.
 - C4 쪽 필요 사항(계약 STATE 10 Hz·0.5 s 기준): 현재 C4는 PICK·PLACE 처리 중에만 발행하고 주기 재발행이 없다. revision은 `time.monotonic_ns()` 값이라 같은 세션에서 1씩 증가하지 않는다. 모의 판정은 `evidence='MOCK_ATTACH_STATE'`·`valid=true`로만 드러나 출처 구분이 필요하다.
 
+## 개발 live 연결 노드(`d2_dev_live`)
+
+```bash
+source /opt/ros/jazzy/setup.bash && source <격리 install>/setup.bash   # ax_navigation·ax_fleet_manager
+ros2 launch ax_fleet_manager d2_live_dev.launch.py store_path:=/tmp/<폴더>/d2.sqlite d1_store_dir:=/tmp/<폴더>/d1
+```
+
+- 한 프로세스·`SingleThreadedExecutor`에서 로봇별 D1 `NavigationClient`(robot_1~4, 원장 `d1_store_dir/<robot>.sqlite`)와 D2 runtime(혼합 모드, `live_kinds=[ACTUATION, NAVIGATION]`만 허용)을 돌린다. D2 원장 writer는 이 노드 하나이고, launch의 `group_dev_publisher`는 같은 원장을 읽기 전용으로 `/ax/dev/d2_live/fleet_tasks`에 낸다. 이 노드는 Topic을 발행하지 않는다(cmd_vel·팔·공구 명령 없음, 주행은 D1 Action 클라이언트뿐).
+- 시작: 설정 파일(`config/dev_live.json`) 작업을 한 번만 수용(`admit_fixture_once`, 재시작 시 재수용 없음) → 원장 복원 작업 재대조 시작 → 로봇별 D1 입력(위치·scan·A4)과 Nav2 서버가 준비되면 `StartTask`(기한 `start_timeout_s` 60 s 넘으면 오류 로그).
+- 주기(STEADY): polling·재대조 0.1 s, `Tick` 1 s, 진단 로그 10 s(생략 판정 횟수·사유, A4 거절 사유, 노트 실패, 재대조 대기열, `RECONCILE_TIMEOUT` 로봇, D1 hold 사유). 모의 상대(A3·C4 흉내)는 polling마다 요청 1건만 응답하고 마지막 근거를 다시 낸다(원장 쓰기가 몰려 D1 scan 감시 0.5 s가 밀린 측정 때문).
+- **`config/dev_live.json`의 정차 자세는 미검증 가정값이다.** B3 개발 영역(승인 전)의 작업대 경계 안에서 고른 map 좌표이고, 지도 revision 2의 근거 월드와 현재 월드가 다르다. 두 작업은 서로 다른 정차 자세(`station_*_b`)를 쓰지만 실제 충돌 여부는 확인하지 않았다.
+- 거부(종료 코드 2): 혼합 모드 아님, `live_kinds`가 정확히 `[ACTUATION, NAVIGATION]`이 아님, 로봇 중복·robot_1~4 밖, 원장 경로가 D1 폴더와 겹침, 지도 revision 불일치.
+
 ## 원장과 실행 ID
 
 - D2 전용 SQLite 파일(`tasks`·`dispatches`·`events`·`meta`, schema 2에서 `receipt_events`·`receipt_observations`·`register_requests`, schema 3에서 `inventory`·`locations`·`reservations`와 `receipt_events.object_class`, schema 4에서 `eta_samples` 추가)이다. schema 1·2·3 원장은 쓰기 가능하게 열 때 한 트랜잭션으로 이주하고(1·2는 종료 전 작업의 물체를 근거가 없어 `UNKNOWN` 항목으로 백필, 종료 작업은 생략. ETA 표본은 백필하지 않음), 실패하면 원장을 바꾸지 않고 거부한다. 개발 노드의 읽기 전용 열기는 이주하지 않는다. 원장은 D4 원장 DB를 열거나 바꾸지 않는다. 상태와 의도는 한 트랜잭션에 기록하고, `expected_revision` 불일치·같은 실행 ID의 다른 인자는 거부한다.
 - 전송 순서는 의도 기록 → `reserve_dispatch`(goal UUID 기록) → 포트 전송이다. 이미 예약된 실행은 다시 예약하지 않으며 재전송하지 않는다. 같은 판정의 앞 의도가 실패하면 남은 의도도 보내지 않는다.
 - 재시작하면 관측을 버리고, 진행 중이거나 예약된 단계는 `UNCERTAIN`, 작업은 `RESTORED_UNRECONCILED`로 원장에 남긴다. 과거 세션·lease는 복원하지 않는다. 실제 상대 재대조 절차가 없어 차단은 풀리지 않는다.
 - 원장 손상(무결성·schema·JSON·단계 불일치)은 열기를 거부하고, 쓰기 실패는 runtime을 고장 상태로 두어 이후 전송을 막는다. 사건 기록은 작업별 500건(기본)·4 KiB로 제한한다.
+- 관측·Tick 전용 판정 축약: 관측 사건(`ObservationReceived`)과 `Tick`의 판정이 효과 없음이고 `content_view`(`persistent_view`에서 `last_sim_time_s`만 뺀 값)와 `evidence_used`가 그대로면 원장에 쓰지 않고 메모리에만 반영한다(작업 revision 유지). A4 정지 상태(20 Hz)를 그대로 쓰면 로봇 2대에 작업당 초당 40회 쓰기로 사건 이력이 약 12 s만 남기 때문이다. 관측 버퍼는 원래 복원 때 버리는 값이다. 원장의 `last_sim_time_s`는 마지막 기록 판정 시각이라 메모리 값보다 늦을 수 있다. 생략한 판정의 사유는 원장에 남지 않고 runtime 메모리에 (작업, 사유)별 횟수로 세며 처음 한 번 `notes`에 남긴다. 게시 revision(`group_dev_publisher`)은 출력 내용 비교로 올리므로 영향이 없다.
+- 결과 대기 시간초과(`EngineLimits`, 개발 가정값): 공통 60 s, 주행(`NAVIGATE_TO`)은 180 s(`navigation_result_timeout_s`, 창고 간 20 m 이상·직선 상한 0.67 m/s). 넘으면 미확정(`RESULT_TIMEOUT`)이며 재전송하지 않는다.
+- 진단 노트: `TaskStore.record_note`가 사건 `Note`(`{'code', 'detail'}`)를 남긴다. 작업 상태·revision은 바꾸지 않는다(live 결합의 재대조·정지 진단 기록용).
 - 실행 ID는 D-03 규칙을 표준 json으로 구현했다. `ax_d4.common_contract.make_execution_id`는 `rfc8785` 외부 모듈이 필요한데, rosdep 키가 없고 ROS 시스템 python에도 없어서 직접 의존하지 않았다. 대신 고정 벡터 시험으로 두 함수의 결과가 같은지 대조한다.
 
 ## 미지원 상대 기능(운영 실행 차단)
@@ -313,10 +332,10 @@ ros2 run ax_fleet_manager group_dev_publisher --ros-args -p store_path:=/tmp/<�
   tools/tests/test_d2_execution_ids.py tools/tests/test_d2_task_store.py tools/tests/test_d2_ports.py \
   tools/tests/test_d2_workflow_scenarios.py tools/tests/test_d2_group_node.py tools/tests/test_d2_receipt.py \
   tools/tests/test_d2_inventory.py tools/tests/test_d2_mixed_mode.py \
-  tools/tests/test_d2_eta_samples.py tools/tests/test_d2_reassignment.py
+  tools/tests/test_d2_eta_samples.py tools/tests/test_d2_reassignment.py tools/tests/test_d2_live_bridge.py
 # 격리 install을 source한 셸, 빈 domain 80~89 자동 예약
 python3 -m pytest -q -p no:cacheprovider tools/tests/test_d2_group_node_ros.py \
-  tools/tests/test_d2_intake_node_ros.py
+  tools/tests/test_d2_intake_node_ros.py tools/tests/test_d2_live_node_ros.py   # 마지막은 ax_navigation도 격리 설치 필요
 ```
 
-시험은 개발 fixture와 모의 관측만 쓴다. Gazebo·실제 A3/C4/D1 연결·물리 시험은 포함하지 않는다.
+시험은 개발 fixture와 모의 관측만 쓴다. `test_d2_live_node_ros.py`는 실제 D1 클라이언트를 가짜 Nav2·A4·위치·scan(`tools/tests/d2_live_fakes.py`)과 연결한다. Gazebo·실제 Nav2/A3/C4 연결·물리 시험은 포함하지 않는다.

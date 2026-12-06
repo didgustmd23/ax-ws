@@ -654,6 +654,116 @@ class Transform(NodeCase):
         self.assertEqual((len(node.pending_tf), node.high_water['pending_tf']), (2, 2))
 
 
+class Publishing(NodeCase):
+    # 발행 메시지를 가로챈다(DDS 아님. 설치본 DDS 발행은 별도 격리 실행으로 확인)
+    def capture(self, node):
+        sent = []
+        node.surface_publisher.publish = sent.append
+
+        return sent
+
+    def test_default_publishes_each_result_after_record(self):
+        node = self.make()
+        self.assertTrue(node.cfg.publish_surfaces)
+        self.assertEqual(node.surface_publisher.topic_name, '/perception/surfaces')
+        self.assertEqual(self.rows('start')[0]['surfaces_topic'], '/perception/surfaces')
+        sent = self.capture(node)
+        self.parts(ns(10.0))
+        node.on_detections(detections(ns(10.0), self.boxes() + [((5.0, 5.0, 5.0, 9.0), 'box', 0.5)]))
+
+        rows = self.rows('detection_result')
+        self.assertEqual(len(sent), len(rows), 3)
+        self.assertEqual([message.meta.revision for message in sent], [1, 2, 3])
+        self.assertEqual({message.meta.source_session_id for message in sent}, {node.session_id})
+        self.assertEqual(sent[0].meta.source_id, node.get_fully_qualified_name())
+
+        for message, row in zip(sent, rows):
+            self.assertEqual(message.stamp_ns, row['stamp_ns'])
+            self.assertEqual(message.meta.header.frame_id, FRAME)
+            self.assertEqual(message.detection_index, row['detection_index'])
+            self.assertEqual(message.transform_status, message.TRANSFORM_DISABLED)
+
+        self.assertEqual([message.status for message in sent[:2]], ['VALID', 'VALID'])
+        self.assertEqual(sent[0].observation_id, rows[0]['plane_fit']['observation_id'])
+        # 0 크기 bbox는 관측 없이 거절 사유와 함께 발행한다.
+        self.assertEqual((sent[2].observation_id, list(sent[2].reasons), sent[2].meta.valid),
+                         ('', ['BBOX_INVALID'], False))
+        self.assertEqual(node.state()['counts']['surfaces_published'], 3)
+
+    def test_epoch_stamp_is_exact_in_message(self):
+        node = self.make(time_source='system')
+        sent = self.capture(node)
+        self.now = EPOCH + 1
+        self.parts(EPOCH + 1)
+        node.on_detections(detections(EPOCH + 1, self.boxes()[:1]))
+        self.assertEqual(sent[0].stamp_ns, EPOCH + 1)
+        self.assertEqual((sent[0].meta.header.stamp.sec, sent[0].meta.header.stamp.nanosec), divmod(EPOCH + 1, NS))
+
+    def test_disabled_keeps_record_only(self):
+        node = self.make(publish_surfaces=False)
+        self.assertIsNone(node.surface_publisher)
+        self.parts(ns(10.0))
+        node.on_detections(detections(ns(10.0), self.boxes()))
+        self.assertEqual(len(self.rows('detection_result')), 2)
+        self.assertNotIn('surfaces_published', node.state()['counts'])
+        self.assertIsNone(self.rows('start')[0]['surfaces_topic'])
+
+    def test_publish_settings_are_checked(self):
+        values = dict(BASE_PARAMETERS, record_path='/tmp/x.jsonl')
+        values.update({'estimation.' + key: value for key, value in TEST_SETTINGS.__dict__.items()})
+        # 값이 없으면 기본값(#123 결정 D)
+        cfg = node_module.parse_config(values, True)
+        self.assertEqual((cfg.publish_surfaces, cfg.surfaces_topic), (True, 'perception/surfaces'))
+
+        for change, expected in ((dict(publish_surfaces='yes'), 'publish_surfaces'),
+                                 (dict(surfaces_topic=' '), 'surfaces_topic'),
+                                 (dict(surfaces_topic=3), 'surfaces_topic')):
+            with self.subTest(change=change):
+                with self.assertRaises(ValueError) as caught:
+                    node_module.parse_config(dict(values, **change), True)
+
+                self.assertIn(expected, str(caught.exception))
+
+        # 발행을 끄면 토픽이 비어도 된다.
+        node_module.parse_config(dict(values, publish_surfaces=False, surfaces_topic=''), True)
+
+    def test_transform_results_are_published(self):
+        node = self.make(**TF_PARAMETERS)
+        sent = self.capture(node)
+        self.parts(ns(10.0))
+        node.on_detections(detections(ns(10.0), self.boxes()[:1]))
+        self.assertEqual(sent, [])   # TF 대기 중에는 발행하지 않는다(확정 뒤 1회)
+        self.wall += 0.21
+        node.poll()
+        self.assertEqual((sent[0].transform_status, sent[0].transform_reason, sent[0].status),
+                         (sent[0].TRANSFORM_FAILED, 'TF_UNAVAILABLE_AT_STAMP', 'VALID'))
+
+        node.tf_buffer.set_transform_static(Transform.transform(None, 0), 'test')
+        self.now = ns(10.1)
+        self.parts(ns(10.1))
+        node.on_detections(detections(ns(10.1), self.boxes()[:1]))
+        moved = self.rows('detection_result')[-1]['transform']
+        self.assertEqual(sent[1].transform_status, sent[1].TRANSFORM_OK)
+        self.assertEqual((sent[1].transform_stamp_ns, sent[1].transformed[0].frame_id),
+                         (ns(10.1), 'robot_1/base_link'))
+        self.assertEqual([sent[1].transformed[0].center.x, sent[1].transformed[0].center.y,
+                          sent[1].transformed[0].center.z], moved['observation']['center'])
+
+    def test_publish_failure_is_recorded_and_processing_continues(self):
+        node = self.make()
+
+        def broken(message):
+            raise RuntimeError('publisher gone')
+
+        node.surface_publisher.publish = broken
+        self.parts(ns(10.0))
+        node.on_detections(detections(ns(10.0), self.boxes()))
+        self.assertEqual(len(self.rows('detection_result')), 2)
+        self.assertEqual(node.state()['counts']['PUBLISH_FAILED'], 2)
+        self.assertEqual(node.revision, 0)
+        self.assertEqual(self.rows('diagnostic')[0]['error'], 'RuntimeError')
+
+
 class Record(NodeCase):
     def test_record_limit_stops_without_rewriting(self):
         probe = self.make()

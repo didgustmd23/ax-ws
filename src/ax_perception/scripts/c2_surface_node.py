@@ -4,7 +4,9 @@
 범위
   - 입력: <namespace>/sensors/<camera>/processed/{image,depth_image,camera_info}(B1 출력)와 detection_topic
     (vision_msgs/Detection2DArray). 모두 SENSOR QoS. detection_topic은 기본값이 없으며 C1 기본 출력(front_rgb)을 쓰지 않는다.
-  - 출력: record_path의 JSON Lines 로컬 기록뿐이다. 공개 Surface 메시지·토픽을 만들지 않는다.
+  - 출력: record_path의 JSON Lines 로컬 기록과, publish_surfaces(기본 true)면 검출 결과마다
+    ax_interfaces/SurfaceObservation(EVENT QoS, 기본 토픽 perception/surfaces). 같은 결과를 JSONL 행 기록 뒤 1회 발행한다.
+    배열 단위 거부(검출별 결과 없음)는 기록만 한다. 이 두 파라미터만 기본값이 있다(#123 결정 D).
   - 계산: c2_detection_link.DetectionDepthLinker·surface_estimation을 쓴다.
     VALID는 plane_fit 유효일 뿐 목표 물체 일치가 아니다. object_id·MATCH·confidence·질량·흡착 적합성을 만들지 않는다.
 
@@ -31,6 +33,7 @@ import math
 import os
 import re
 import time
+import uuid
 
 import numpy as np
 import rclpy
@@ -38,12 +41,14 @@ from rclpy.clock import Clock, ClockType
 from rclpy.duration import Duration
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.qos import qos_profile_sensor_data as SENSOR
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image
 from vision_msgs.msg import Detection2DArray
 
 import c2_detection_link as link
+import c2_surface_message as surface_message
 import surface_estimation as se
 
 PARTS = ('image', 'depth_image', 'camera_info')
@@ -56,6 +61,12 @@ MARKER_RESERVE = 1024
 CODE = re.compile(r'^[A-Za-z][A-Za-z0-9_]{0,79}$')
 # 조립 결과 중 묶음이 실제로 쓰였거나 쓰일 수 있었던 것(늦은 부품 지문 비교 대상)
 USED_OUTCOMES = ('ASSEMBLED', 'RELEASED', 'EVICTED_BEFORE_DETECTION')
+# 계약 EVENT 프로필(reliable · volatile · keep_last 50)
+EVENT = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE,
+                   history=HistoryPolicy.KEEP_LAST, depth=50)
+# 발행 설정 기본값(계약 예외: 다른 설정과 달리 기본값을 둔다)
+DEFAULT_PUBLISH = True
+DEFAULT_SURFACES_TOPIC = 'perception/surfaces'
 
 # 문자열 설정(빈 값이면 미정). target_frame은 선택
 TEXT_KEYS = ('robot_id', 'camera', 'camera_frame', 'detection_topic', 'time_source', 'record_path',
@@ -111,6 +122,8 @@ class NodeConfig:
     tf_wait_s: float
     tf_cache_s: float
     estimation: object
+    publish_surfaces: bool = DEFAULT_PUBLISH
+    surfaces_topic: str = DEFAULT_SURFACES_TOPIC
 
 
 class RecordStop(Exception):
@@ -243,12 +256,24 @@ def parse_config(values, use_sim_time):
         except ValueError as error:
             problems.append(f'estimation({error})')
 
+    # 발행 설정: 값이 없으면 기본값(#123 결정 D), 있으면 형식을 검사한다.
+    publish = values.get('publish_surfaces', DEFAULT_PUBLISH)
+    topic = values.get('surfaces_topic', DEFAULT_SURFACES_TOPIC)
+
+    if not isinstance(publish, bool):
+        problems.append('publish_surfaces')
+
+    if not isinstance(topic, str) or (publish is True and not topic.strip()):
+        problems.append('surfaces_topic')
+        topic = ''
+
     if problems:
         raise ValueError('CONFIG_INVALID: ' + ', '.join(problems))
 
     source = f'{texts["robot_id"]}/sensors/{texts["camera"]}/processed'
 
-    return NodeConfig(source=source, estimation=estimation, **texts, **ints, **floats)
+    return NodeConfig(source=source, estimation=estimation, publish_surfaces=publish, surfaces_topic=topic.strip(),
+                      **texts, **ints, **floats)
 
 
 # 영상 메시지 경계 검사(보존·복사 전). 문제 코드 또는 None
@@ -463,6 +488,16 @@ class C2SurfaceNode(Node):
         values = {name: self.get_parameter(name).value for name in self.parameter_names}
         self.cfg = parse_config(values, self.get_parameter('use_sim_time').value)
         cfg = self.cfg
+        self.surface_type = None
+
+        if cfg.publish_surfaces:
+            # 기록 파일을 만들기 전에 타입을 확인한다(없으면 설정 오류로 시작 거부, 빈 기록 파일을 남기지 않음).
+            try:
+                from ax_interfaces.msg import SurfaceObservation
+            except ImportError as error:
+                raise ValueError(f'CONFIG_INVALID: publish_surfaces(ax_interfaces 없음: {error})') from error
+
+            self.surface_type = SurfaceObservation
 
         # 이전 기록·다른 파일을 덮어쓰지 않는다(이미 있으면 시작 거부). 쓰기 오류를 바로 알도록 버퍼 없이 쓴다.
         self.record_file = open(cfg.record_path, 'xb', buffering=0)
@@ -498,6 +533,14 @@ class C2SurfaceNode(Node):
                                      lambda message, part=part: self.on_part(part, message), SENSOR)
 
         self.create_subscription(Detection2DArray, cfg.detection_topic, self.on_detections, SENSOR)
+        # 표면 관측 발행(세션은 프로세스 시작마다 새로, revision은 발행마다 1 증가)
+        self.session_id = 'c2s-' + str(uuid.uuid4())
+        self.revision = 0
+        self.surface_publisher = None
+
+        if self.surface_type is not None:
+            self.surface_publisher = self.create_publisher(self.surface_type, cfg.surfaces_topic, EVENT)
+
         steady = Clock(clock_type=ClockType.STEADY_TIME)
         self.create_timer(cfg.poll_period_s, self.poll, clock=steady)
         self.create_timer(cfg.state_period_s, self.write_state, clock=steady)
@@ -505,6 +548,8 @@ class C2SurfaceNode(Node):
                    estimation=vars(cfg.estimation),
                    topics={part: self.resolve_topic_name(f'sensors/{cfg.camera}/processed/{part}') for part in PARTS},
                    detection_topic=self.resolve_topic_name(cfg.detection_topic),
+                   surfaces_topic=(self.resolve_topic_name(cfg.surfaces_topic) if cfg.publish_surfaces else None),
+                   session_id=self.session_id,
                    use_sim_time=self.get_parameter('use_sim_time').value, pid=os.getpid(),
                    modules={'node': os.path.realpath(__file__), 'surface_estimation': os.path.realpath(se.__file__),
                             'c2_detection_link': os.path.realpath(link.__file__)})
@@ -525,6 +570,11 @@ class C2SurfaceNode(Node):
         for name in se.EstimationSettings.__dataclass_fields__:
             self.declare_parameter('estimation.' + name, 0 if name in ESTIMATION_INT else math.nan)
             self.parameter_names.append('estimation.' + name)
+
+        # 발행 설정만 기본값이 있다(#123 결정 D).
+        self.declare_parameter('publish_surfaces', DEFAULT_PUBLISH)
+        self.declare_parameter('surfaces_topic', DEFAULT_SURFACES_TOPIC)
+        self.parameter_names += ['publish_surfaces', 'surfaces_topic']
 
     # ROS 시각(정수 ns). 시험에서 바꿔 끼울 수 있게 메서드로 둔다
     def now_ns(self):
@@ -815,7 +865,7 @@ class C2SurfaceNode(Node):
     # 검출 결과 기록 사전(원본 배열 전체는 남기지 않는다)
     def result_row(self, array, result, received_wall, compute_s):
         observation = result.observation
-        row = {'stamp_ns': array.stamp_ns, 'stamp_s': array.stamp_s, 'frame_id': array.frame_id,
+        row = {'_result': result, 'stamp_ns': array.stamp_ns, 'stamp_s': array.stamp_s, 'frame_id': array.frame_id,
                'source': self.cfg.source, 'robot_id': self.cfg.robot_id, 'n_detections': len(array.detections),
                'detection_index': result.detection_index, 'class_id': result.class_id, 'score': result.score,
                'link_status': result.status, 'reasons': list(result.reasons),
@@ -838,10 +888,41 @@ class C2SurfaceNode(Node):
                 'axis_ambiguous': observation.axis_ambiguous,
                 'quality': {key: observation.quality.get(key) for key in QUALITY_KEYS if key in observation.quality}}
 
-    # 결과 한 줄 기록
-    def emit_result(self, row):
+    # 결과 한 줄 기록 뒤 같은 결과를 표면 관측으로 발행한다. moved: TF 변환 관측(OK·REJECTED일 때)
+    def emit_result(self, row, moved=None):
+        result = row.pop('_result')
         row['wait_wall_s'] = self.wall_s() - row.pop('received_wall_s')
         self.write('detection_result', **row)
+        self.publish_surface(row, result, moved)
+
+    # 표면 관측 1건 발행(발행 꺼짐이면 아무것도 안 함). 발행 실패는 노드를 멈추지 않고 사유를 남긴다.
+    def publish_surface(self, row, result, moved):
+        if self.surface_publisher is None:
+            return
+
+        cfg = self.cfg
+        transform = row['transform']
+        status = transform['status']
+        ok = status == 'OK'
+
+        try:
+            fields = surface_message.surface_fields(
+                result, robot_id=cfg.robot_id, camera=cfg.camera, source=cfg.source, camera_frame=cfg.camera_frame,
+                stamp_ns=row['stamp_ns'], n_detections=row['n_detections'], transform_status=status,
+                transform_reason=('+'.join(moved.reasons) if status == 'REJECTED' and moved is not None
+                                  else transform.get('reason', '')),
+                transformed=moved if ok else None,
+                transform_stamp_ns=transform.get('transform_stamp_ns', 0) if ok else 0)
+            message = surface_message.to_message(fields, self.get_fully_qualified_name(), self.session_id,
+                                                 self.revision + 1)
+            self.surface_publisher.publish(message)
+        except Exception as error:  # noqa: BLE001 — 발행 문제를 사유로 남기고 기록·처리는 계속한다
+            self.note('PUBLISH_FAILED', stamp_ns=row['stamp_ns'], error=type(error).__name__,
+                      detail=str(error)[:cfg.max_text_len])
+            return
+
+        self.revision += 1
+        self.counts['surfaces_published'] += 1
 
     # 배열 단위 거부 기록(배열마다 1행. 다른 카메라 frame 문자열은 남기지 않는다)
     def reject_array(self, stamp_ns, frame_id, count, reasons):
@@ -924,7 +1005,7 @@ class C2SurfaceNode(Node):
         row['transform'] = {'status': status, 'target_frame': self.cfg.target_frame,
                             'transform_stamp_ns': transform_ns,
                             'observation': self.observation_fields(moved), 'lineage': list(moved.transforms)}
-        self.emit_result(row)
+        self.emit_result(row, moved)
 
     # 주기 처리: 조립 만료·검출 대기 만료·TF 대기
     def poll(self):

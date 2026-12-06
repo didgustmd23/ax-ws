@@ -361,9 +361,9 @@ class MessageAdapter(unittest.TestCase):
         array = link.from_message(SimpleNamespace(header=header, detections=[item]), 3_250_000_000)
         self.assertEqual(array.stamp_ns, 3_250_000_000)
         self.assertEqual(array.detections[0].size_v, 6.0)
-        # Detection2D.id 값은 보존하지 않고 있었는지만 남긴다.
+        # Detection2D.id 값은 C1 출처 기록으로 보존한다(#123 결정 B). object_id로 쓰지 않는다.
         self.assertIs(array.detections[0].has_detection_id, True)
-        self.assertNotIn('track-7', repr(array))
+        self.assertEqual(array.detections[0].detection_id, 'track-7')
 
 
 if __name__ == '__main__':

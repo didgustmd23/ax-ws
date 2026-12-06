@@ -60,6 +60,12 @@ class ExecutionStore:
                 (self.robot_id, execution_id)).fetchone()
             return json.loads(row[0]) if row and row[0] is not None else None
 
+    def contains(self, execution_id):
+        """같은 실행 ID를 모의 작업과 실제 작업이 나눠 사용하지 못하게 확인합니다."""
+        with self.lock:
+            return self.db.execute('SELECT 1 FROM executions WHERE robot=? AND id=?',
+                                   (self.robot_id, execution_id)).fetchone() is not None
+
     def close(self):
         # 역할: 보유한 원장과 내부 자원을 안전하게 닫습니다.
         self.db.close()

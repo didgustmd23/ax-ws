@@ -95,6 +95,11 @@ class ArmRetractionObserver:
                 return self._reset('JOINT_FEEDBACK_STALE')
             return self.evidence
 
+    def restart_window(self):
+        """새 후퇴 명령 이전의 완료 관측을 새 명령의 성공 근거로 재사용하지 않습니다."""
+        with self.lock:
+            return self._reset('NO_JOINT_FEEDBACK')
+
     def _reset(self, reason):
         """잘못된 표본은 이전의 완료 판정과 연속 정지 구간을 모두 무효화한다."""
         self.since = self.last_stamp = self.received = None

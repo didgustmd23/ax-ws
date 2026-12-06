@@ -56,7 +56,8 @@ meta.validity_reason에 사용한다. CORRIDOR_LEDGER_FAILED와 REGIONS_NOT_APPR
   A3↔D4 결과는 이 시험 상대와의 검사다. 실제 D4 원장 연결 완료로 해석하지 않는다.
 - C3에는 실제 IK·충돌 검증기와 C2/C4 호출 연결이 아직 없다. 단독 노드는 빈 후보를 발행하며
   launch 추가로 이 경계가 바뀌지 않는다. 실제 집기 성공은 검증하지 않았다.
-- ROS 시험은 담당자와 합의한 domain 범위를 AX_KIM_TEST_DOMAINS에 넣었을 때만 실행한다.
+- ROS 시험은 사용자 결정으로 기록한 기본 domain 10~19에서 예약·충돌 검사 후 실행한다.
+  범위와 기존 24개 시험 구성은 `KIM_ROS_TEST_DOMAINS.md`를 참고한다.
   0·팀 Gazebo 범위·다른 시험에 배정된 범위를 대신 사용하지 않는다.
 
 ## 변경 전달

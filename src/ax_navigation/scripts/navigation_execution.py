@@ -56,6 +56,8 @@ class ExecutionLedger:
             state TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '')''')
         self.db.execute('''CREATE TABLE IF NOT EXISTS holds (
             robot TEXT PRIMARY KEY, execution_id TEXT NOT NULL, reason TEXT NOT NULL)''')
+        self.db.execute('''CREATE TABLE IF NOT EXISTS reconciliations (
+            execution_id TEXT PRIMARY KEY, outcome TEXT NOT NULL, detail TEXT NOT NULL)''')
         self.db.execute('''CREATE TABLE IF NOT EXISTS nav_retries (
             execution_id TEXT PRIMARY KEY, previous_id TEXT NOT NULL UNIQUE,
             hold_reason TEXT NOT NULL, hold_id TEXT NOT NULL, grant_id TEXT NOT NULL,
@@ -71,6 +73,16 @@ class ExecutionLedger:
 
     def get(self, execution_id):
         row = self.db.execute('SELECT * FROM executions WHERE execution_id=?',
+                              (execution_id,)).fetchone()
+        return dict(row) if row else None
+
+    def record_reconciliation(self, execution_id, outcome, detail=''):
+        self.db.execute('''INSERT INTO reconciliations VALUES (?, ?, ?)
+            ON CONFLICT(execution_id) DO UPDATE SET outcome=excluded.outcome, detail=excluded.detail''',
+                        (execution_id, outcome, detail[:512]))
+
+    def last_reconciliation(self, execution_id):
+        row = self.db.execute('SELECT * FROM reconciliations WHERE execution_id=?',
                               (execution_id,)).fetchone()
         return dict(row) if row else None
 

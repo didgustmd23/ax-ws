@@ -7,7 +7,7 @@ import tempfile
 import time
 import unittest
 
-# 공용 잠금·그래프 검사 후 합의한 domain에서만 ROS 시험을 실행합니다.
+# 기록된 담당 domain에서 잠금·그래프 검사를 통과한 뒤에만 ROS 시험을 실행합니다.
 import sys as _domain_sys
 from pathlib import Path as _DomainPath
 _domain_sys.path.insert(0, str(_DomainPath(__file__).resolve().parent))
@@ -75,11 +75,15 @@ class B3B4HandoffTests(unittest.TestCase):
         health.state = health.OK
         health.position_std_m = 0.01
         health.yaw_std_rad = 0.01
+        # 시험용 B2 입력도 실제 B4의 계약을 충족해야 한다. 기본값 0/빈 출처는 무효다.
+        health.meta.schema_version = 1
+        health.meta.source_id = 'b2_test_localization'
         health.meta.valid = True
         health.meta.revision = 1
         health.meta.source_session_id = 'b2-test-session'
         health.meta.header.stamp = stamp
         health.meta.header.frame_id = 'map'
+        self.assertTrue(self.risk.meta_ok(health, self.risk.loc_ttl))
         self.health.publish(health)
         for publisher in (self.front, self.rear):
             distance = Range()

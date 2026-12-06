@@ -1,5 +1,5 @@
 """
-로컬 작업 실행기: 모의 적재 확인 Action과 상태 기반 CheckCommandLease 서비스.
+로컬 작업 실행기: 모의 적재 확인, 조건부 실제 팔 후퇴와 상태 기반 lease 확인.
 
 설계 11.1절에 따라 lease 확인을 Action 대기·실행 기록 쓰기와 다른 콜백 그룹으로 분리한다.
 - lease(기본 lease_mode=reentrant): 같은 노드의 Reentrant 그룹. 요청 직렬 처리(계약 5.2절)는
@@ -15,15 +15,18 @@ MultiThreadedExecutor(파라미터 threads, 기본 4)가 세 그룹을 돌린다
 - ExecutionStore.lock·LeaseLedger.lock: 각자의 SQLite 트랜잭션만. 안에서 ROS 호출·await 없음.
 - 상태 메시지 잠금(MockExecutor._status_lock): 메시지 계산·교체만, 발행은 잠금 밖.
 
-원장은 분리된 두 파일이다(${ROS_HOME:-~/.ros}/ax_task_executor/<robot_id>/ 아래):
-executions.sqlite3, lease_checks.sqlite3.
+모의 실행·lease·실제 후퇴 원장은 서로 분리한다. 실제 후퇴 원장은 기본 실행 원장 경로에
+.operational.sqlite3를 붙이며, 미완료 실행은 재시작 때 자동 재전송하지 않는다.
 기본 RuntimeAuthority는 배정·활성 Goal·lease를 검사한다. 실제 dispatcher의 등록이 없으면 거절한다.
 DevPolicyAuthority(dev_allow | dev_deny)는 명시적으로 선택하는 개발 시험 모드다.
 운영 권한 잠금은 RuntimeAuthority → LeaseLedger 순서로 잡으며, 검사와 수락 커밋을 철회와 직렬화한다.
 """
+import sqlite3
 import threading
 import time
+from uuid import uuid4
 
+from ax_interfaces.action import ExecuteLocalTask
 from ax_interfaces.msg import AssignmentCheckRequest, AssignmentCheckResponse
 from ax_interfaces.srv import CheckCommandLease
 from ax_task_executor.arm_retraction import ArmRetractionObserver
@@ -34,8 +37,12 @@ from ax_task_executor.lease_check import (
     LEASE_SERVICE_QOS, LeaseChecker, LeaseLedger)
 from ax_task_executor.lease_topics import LeaseTopics
 from ax_task_executor.mock_executor import execute_action_name, MockExecutor
+from ax_task_executor.operational_retract import OperationalRetract
 from ax_task_executor.runtime_authority import RuntimeAuthority
+from ax_task_executor.status_contract import make_unassigned_mock_idle
+from rcl_interfaces.msg import ParameterDescriptor
 import rclpy
+from rclpy.action import GoalResponse
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
@@ -57,7 +64,7 @@ def lease_service_name(robot_id):
 
 
 class LocalTaskExecutor(MockExecutor):
-    """한 노드 안의 Action 서버와 lease 서비스. 모의 실행 로직은 MockExecutor를 그대로 쓴다."""
+    """모의 작업은 기존 로직으로, 승인된 실제 후퇴는 별도 dispatcher로 처리합니다."""
 
     # 콜백 그룹·공유 상태·lease 원장을 준비하고 같은 이름의 다른 서버가 있으면 거절한다
     def __init__(self):
@@ -75,10 +82,14 @@ class LocalTaskExecutor(MockExecutor):
         self.declare_parameter('name_check_s', 1.0)
         self.declare_parameter('lease_mode', 'reentrant')
         # 후퇴 자세는 모델별 승인값을 명시해야 한다. 기본값으로 완료를 만들지 않는다.
-        self.declare_parameter('retraction_pose_approved', False)
-        self.declare_parameter('retraction_joint_names', rclpy.Parameter.Type.STRING_ARRAY)
-        self.declare_parameter('retraction_joint_positions', rclpy.Parameter.Type.DOUBLE_ARRAY)
-        self.declare_parameter('retraction_position_tolerance_rad', 0.02)
+        self.declare_parameter('retraction_pose_approved', False,
+                               descriptor=ParameterDescriptor(read_only=True))
+        self.declare_parameter('retraction_joint_names', rclpy.Parameter.Type.STRING_ARRAY,
+                               descriptor=ParameterDescriptor(read_only=True))
+        self.declare_parameter('retraction_joint_positions', rclpy.Parameter.Type.DOUBLE_ARRAY,
+                               descriptor=ParameterDescriptor(read_only=True))
+        self.declare_parameter('retraction_position_tolerance_rad', 0.02,
+                               descriptor=ParameterDescriptor(read_only=True))
         self.arm_retraction = ArmRetractionObserver(
             self.get_parameter_or('retraction_joint_names').value or (),
             self.get_parameter_or('retraction_joint_positions').value or (),
@@ -159,6 +170,73 @@ class LocalTaskExecutor(MockExecutor):
             f'스레드 {self.thread_count()}). '
             f'lease 원장: {path}. operational은 확인된 배정·활성 Goal·lease가 없으면 거절합니다. '
             'dev_allow/dev_deny는 개발 시험 전용입니다.')
+        # 모의 계산과 다른 원장·dispatcher를 사용한다. 기본값으로 실제 후퇴를 열지 않는다.
+        self.operational = OperationalRetract(self)
+        self.server.register_handle_accepted_callback(self.on_goal_accepted)
+
+    def accept_goal(self, request):
+        """실제 후퇴만 새 dispatcher로 보내고 기존 모의 작업과 실행 ID가 충돌하지 않게 합니다."""
+        operational = getattr(self, 'operational', None)
+        if request.task_kind == ExecuteLocalTask.Goal.RETRACT_ARM:
+            return operational.accept(request) if operational else GoalResponse.REJECT
+        if operational:
+            try:
+                if operational.store.lookup(request.execution.execution_id) is not None:
+                    return GoalResponse.REJECT
+            except sqlite3.Error as error:
+                operational.failed = True
+                if isinstance(self.authority, RuntimeAuthority):
+                    self.authority.invalidate_assignment()
+                self.get_logger().error(f'Operational ledger unavailable: {error!r}')
+                return GoalResponse.REJECT
+        return super().accept_goal(request)
+
+    def on_goal_accepted(self, handle):
+        """처리 스레드가 시작하기 전에 실제 작업의 원래 Goal UUID를 선점합니다."""
+        if handle.request.task_kind == ExecuteLocalTask.Goal.RETRACT_ARM:
+            self.operational.admitted(handle)
+        handle.execute()
+
+    async def execute_action(self, handle):
+        """실제 작업만 운영 실행기로 분기하며 모의 결과 계산을 실제 복구에 재사용하지 않습니다."""
+        if handle.request.task_kind == ExecuteLocalTask.Goal.RETRACT_ARM:
+            return await self.operational.execute(handle)
+        return await super().execute_action(handle)
+
+    def cancel_goal(self, handle):
+        """실제 후퇴의 취소는 명령 차단·A4 취소·실제 정지 확인으로 이어집니다."""
+        if handle.request.task_kind == ExecuteLocalTask.Goal.RETRACT_ARM:
+            return self.operational.cancel(handle)
+        return super().cancel_goal(handle)
+
+    def update_task_status(self, phase, execution=None, result=None):
+        """실제 작업 뒤 모의 작업을 시작해도 실제 출처·valid 표시를 물려받지 않습니다."""
+        with self._status_lock:
+            if self.task_status.meta.source_id == f'a3_local_task_executor_{self.robot_id}':
+                self.task_status = make_unassigned_mock_idle(self.robot_id, uuid4().hex)
+        return super().update_task_status(phase, execution, result)
+
+    def publish_task_status(self):
+        """실제 상태도 시계·원장 장애 시 유효한 정상 상태처럼 발행하지 않습니다."""
+        operational = getattr(self, 'operational', None)
+        if operational is not None:
+            with self._status_lock:
+                meta = self.task_status.meta
+                if meta.source_id == operational.source:
+                    clock_ok = self.get_clock().now().nanoseconds > 0
+                    meta.valid = clock_ok and not operational.failed
+                    meta.validity_reason = (
+                        '' if meta.valid else
+                        'A3_RECORD_FAILED' if operational.failed else 'CLOCK_INVALID')
+        try:
+            return super().publish_task_status()
+        except Exception as error:
+            if operational is None:
+                raise
+            operational.failed = True
+            if isinstance(self.authority, RuntimeAuthority):
+                self.authority.invalidate_assignment()
+            self.get_logger().error(f'Task status publish failed: {error!r}')
 
     def request_assignment_check(self, execution):
         """상위 배정 확인 요청을 기록한 뒤 계약 토픽으로 보냅니다."""
@@ -291,6 +369,8 @@ class LocalTaskExecutor(MockExecutor):
     # lease 원장을 닫고 모의 실행기 정리를 이어 한다
     def destroy_node(self):
         # 역할: 노드가 소유한 원장을 닫고 상위 노드를 정리합니다.
+        if hasattr(self, 'operational'):
+            self.operational.close()
         if hasattr(self, 'lease_topics'):
             self.lease_topics.close()
         if isinstance(getattr(self, 'authority', None), RuntimeAuthority):

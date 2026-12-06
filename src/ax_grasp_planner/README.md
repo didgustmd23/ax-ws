@@ -73,12 +73,43 @@ python3 tools/tests/test_w3_contracts_ros.py
 옛 후보의 재실행 근거로 쓰면 안 된다.
 정수 ns로 수신 시점의 미래·만료를 먼저 검사하고 원본 ns는 결과에 남기지만 기존 Surface/Plan 및 후보 게시
 경계는 여전히 float 초다. 이후 전체 버전 순서·출력 stamp까지 ns 정밀도를 보장하는 변경은 아니다.
-C2 노드는 아직 로컬 JSONL 기록만 출력하고 어댑터는 설치되지 않으므로 이 내부 함수가 실제 DDS 연결을
-자동 생성하지 않는다. 실제 C4 대응 판정과 호출·IK/충돌 연결은 여전히 별도다.
+최신 C2는 SurfaceObservation EVENT를 발행하며, C3는 아래 2026-12-06 수신 경로로 연결한다.
+C2 adapt_message는 현재 소스 전용이다. 실제 C4 대응 판정·작업 문맥·IK/충돌 연결은 별도다.
 검사·최신 A4 변경과의 연동 상태는 [main 776773c 점검](../../docs/guides/KIM_MAIN_776773C_REVIEW_2026-11-18.md)을 본다.
 
 시험의 도달·충돌 검증기는 모의 함수다. 실제 IK·MoveIt·Gazebo 집기 성공을 검증한 것이 아니다.
 손가락 집게 전략, XGBoost 학습·확률 보정, 실제 장애물 지도 연계는 이번 규칙 기반 흡착 범위 밖이다.
 Gazebo에서는 `/clock`과 `use_sim_time:=true`를 함께 사용한다. 실제 시계를 쓰려면 입력 노드와
-함께 `use_sim_time:=false`로 설정한다. launch는 C2 입력이나 IK·충돌 검증기를 생성하지 않는다.
+함께 `use_sim_time:=false`로 설정한다. launch는 C2 생산자나 실제 작업 문맥·IK·충돌 검증기를 생성하지 않는다.
 사유 코드 9종의 뜻과 D-13 추가 제안은 [계약 인계 문서](../../docs/guides/C3_D3_CONTRACT_HANDOFF.md)에 정리했다.
+
+## 2026-12-06 C2 표면 EVENT 수신
+
+`CandidatePublisher`는 `/ax/<robot_id>/perception/surfaces`의
+`ax_interfaces/msg/SurfaceObservation`을 EVENT(reliable, depth 50)로 구독한다.
+새 메시지 타입이므로 실행 전 ax_interfaces와 내 패키지를 재빌드해야 한다.
+
+경로는 `C2 Topic → C2MessageInput → C2 소유 adapt_message → prepare_c2_candidates → publish_plan`이다.
+로봇·schema·출처·세션·revision과 정수 ns/header 일치를 검사하고, 역순·중복 EVENT·퇴역 세션을 거절한다.
+출처·세션 이력은 크기를 제한한다. 후보 게시는 기존 버전·지문·TTL·8물체 상한 검사를 그대로 통과해야 한다.
+외부 어댑터/작업 문맥 예외와 게시 실패는 진단에 남기고 ROS spin으로 전파하지 않는다.
+
+노드 실행만으로 물체 대응이나 정상 근거를 만들지 않는다. 내부 dispatcher가 다음을 명시해야 한다.
+
+```python
+from ax_grasp_planner.c2_message_input import C2MessageContext
+# C2 공식 모듈을 import할 수 있는 작업 환경에서 호출한다.
+# node.configure_c2_input(context_provider, c2_surface_message.adapt_message)
+```
+
+context_provider(message)는 확인된 AdapterInputs와 Constraints를 가진 C2MessageContext를 돌려준다.
+기본 frame은 transformed다. 등록 물체 ID·질량·신뢰도·바깥 법선 근거·현재 관측의 TargetAssociation,
+실제 도달/충돌 검증기가 없으면 후보를 게시하지 않는다. 무관한 관측에는 None을 반환한다.
+C2 adapt_message/c2_surface_adapter는 현재 설치 미지원이므로 이 내부 등록은 해당 C2 소스 모듈이
+import 가능한 환경에서만 사용한다. 다른 담당의 설치 파일이나 어댑터를 복제하지 않았다.
+
+기본 상태는 C2_CONTEXT_UNAVAILABLE이며 last_c2_result에서 이유를 확인할 수 있다.
+이 진단 사유는 내부 API이며 공통 D-13 코드를 임의로 추가한 것이 아니다.
+미연결 메시지나 보류 입력은 기존 후보의 수명을 갱신하지 않는다.
+실제 대상 대응 판정기가 없으므로 현재 운영 환경에서 자동으로 정상 후보가 나오는 구성은 아직 아니다.
+시험에서는 합성 작업 근거와 모의 IK/충돌 함수로 원본 C2 변환·실제 DDS 전달을 검증한다.

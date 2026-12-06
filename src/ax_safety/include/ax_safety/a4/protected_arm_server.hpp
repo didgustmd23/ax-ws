@@ -82,11 +82,13 @@ private:
   double safety_stamp_{0.0};
   std::unordered_set<std::string> retired_safety_sessions_;
   std::unordered_set<std::string> retired_actuation_sessions_;
-  std::chrono::steady_clock::time_point safety_received_{}, actuation_received_{}, request_start_{},
-      continue_start_{}, last_renew_{}, permission_deadline_{}, joints_received_{},
-      stop_confirm_start_{};
+  // ROS sim time은 메시지 stamp와 정지 유지 판정에만 사용한다.
+  // 수신 만료·lease·취소 대기·정지 확인 제한은 CLOCK_BOOTTIME 초로 측정한다.
+  double safety_received_{0.0}, actuation_received_{0.0}, request_start_{0.0},
+      continue_start_{0.0}, last_renew_{0.0}, permission_deadline_{0.0}, joints_received_{0.0},
+      stop_confirm_start_{0.0};
   // 실제 정지 유지시간은 D-06에 따라 ROS sim time으로 계산한다.
-  // 수신 timeout·lease timeout은 steady clock을 계속 사용해 통신 장애를
+  // 수신 timeout·lease timeout은 CLOCK_BOOTTIME으로 측정해 통신 장애를
   // 무한정 기다리지 않도록 하고, 두 시간 기준을 한 변수에 섞지 않는다.
   double stop_confirm_sim_start_{0.0};
   std::optional<double> stable_stop_since_sim_;

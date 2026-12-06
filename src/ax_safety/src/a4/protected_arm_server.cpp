@@ -15,16 +15,21 @@
 #include <algorithm>
 #include <cctype>
 #include <unordered_set>
+#include <time.h>
 
 using namespace std::chrono_literals;
 using namespace std::placeholders;
 namespace {
-using Clock = std::chrono::steady_clock;
+double boot_now() {
+  struct timespec ts{};
+  clock_gettime(CLOCK_BOOTTIME, &ts);
+  return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
+}
 // ROS callback 안에서 블로킹하지 않고 lease·controller 응답의 경과 시간을 측정한다.
 
 
-double seconds(Clock::time_point t) {
-  return std::chrono::duration<double>(Clock::now() - t).count();
+double seconds(double t) {
+  return std::max(0.0, boot_now() - t);
 }
 // 매 lease 요청을 구분하기 위한 임시 request id를 만든다.
 
@@ -105,7 +110,7 @@ void ProtectedArmServer::on_safety(ax_interfaces::msg::SafetyState::SharedPtr m)
   safety_session_ = meta.source_session_id;
   safety_revision_ = meta.revision;
   safety_stamp_ = stamp;
-  safety_received_=Clock::now(); got_safety_=true;
+  safety_received_=boot_now(); got_safety_=true;
 }
 
 
@@ -126,10 +131,10 @@ void ProtectedArmServer::on_actuation(ax_interfaces::msg::ActuationState::Shared
   actuation_session_ = meta.source_session_id;
   actuation_revision_ = meta.revision;
   actuation_stamp_ = stamp;
-  actuation_received_=Clock::now(); got_actuation_=true;
+  actuation_received_=boot_now(); got_actuation_=true;
 }
 void ProtectedArmServer::on_joint_state(sensor_msgs::msg::JointState::SharedPtr m) {
-  joints_=*m; joints_received_=Clock::now(); got_joints_=true;
+  joints_=*m; joints_received_=boot_now(); got_joints_=true;
 }
 bool ProtectedArmServer::safety_ready(std::string *why) const {
   // 안전·구동 상태는 메시지 내용뿐 아니라 robot id, schema, revision, session,
@@ -323,7 +328,7 @@ void ProtectedArmServer::ask_lease(uint8_t phase) {
       ax_interfaces::action::ExecuteLocalTask::Goal::RETRACT_ARM : 0;
   req->phase=phase; req->command_source=Lease::Request::SOURCE_A4_ARM;
   req->command_id=command_id_; req->command_digest=command_digest_;
-  request_start_=Clock::now();
+  request_start_=boot_now();
   // 이후 tick이 service_timeout_과 lease valid_for_s를 비교할 수 있도록 요청 시각을 고정한다.
 
 
@@ -404,8 +409,8 @@ void ProtectedArmServer::tick() {
       if (!r->allowed || r->valid_for_s<=0 || age>=r->valid_for_s || r->accept_record_id.empty()) {
         finish(false,r->reason_code.empty()?"LEASE_EXPIRED":r->reason_code);return;
       }
-      permission_deadline_=request_start_+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(r->valid_for_s));
-      last_renew_=Clock::now(); start_controller();
+      permission_deadline_=request_start_ + r->valid_for_s;
+      last_renew_=boot_now(); start_controller();
     }
     return;
   }
@@ -413,7 +418,7 @@ void ProtectedArmServer::tick() {
     // A2 action이 permission_deadline을 넘으면 controller가 늦게 시작해도 실행하지 않는다.
 
 
-    if (Clock::now()>=permission_deadline_) {finish(false,"LEASE_EXPIRED");return;}
+    if (boot_now()>=permission_deadline_) {finish(false,"LEASE_EXPIRED");return;}
     if (controller_future_.valid() && controller_future_.wait_for(0ms)==std::future_status::ready) {
       controller_goal_=controller_future_.get();
       if (!controller_goal_) {finish(false,"CONTROLLER_GOAL_REJECTED");return;}
@@ -427,7 +432,7 @@ void ProtectedArmServer::tick() {
     // 실행 중에도 lease 만료를 재확인하고, 주기적으로 A3 CONTINUE를 받아 권한을 갱신한다.
 
 
-    if (Clock::now()>=permission_deadline_) {finish(false,"LEASE_EXPIRED");return;}
+    if (boot_now()>=permission_deadline_) {finish(false,"LEASE_EXPIRED");return;}
     if (result_future_.valid() && result_future_.wait_for(0ms)==std::future_status::ready) {
       const auto wrapped=result_future_.get();
       controller_goal_terminal_ = true;
@@ -436,7 +441,7 @@ void ProtectedArmServer::tick() {
       if (!succeeded) { finish(false,"ARM_CONTROLLER_FAILED");return; }
       phase_=Phase::WAIT_STOP_CONFIRM;
       stable_stop_since_sim_.reset();
-      stop_confirm_start_=Clock::now();
+      stop_confirm_start_=boot_now();
       stop_confirm_sim_start_=now().seconds();
       // D-06의 물리 정지 유지시간은 시뮬레이션 진행시간으로만 시작한다.
       // ROS 시간이 유효하지 않으면 정지 성공을 추정하지 않고 fail-closed로 끝낸다.
@@ -452,9 +457,8 @@ void ProtectedArmServer::tick() {
         if (!r->allowed || r->valid_for_s<=0 || seconds(request_start_)>=r->valid_for_s) {
           finish(false,r->reason_code.empty()?"LEASE_REVOKED":r->reason_code);return;
         }
-        permission_deadline_=request_start_+
-          std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(r->valid_for_s));
-        last_renew_=Clock::now();
+        permission_deadline_=request_start_ + r->valid_for_s;
+        last_renew_=boot_now();
       }
     } else if (seconds(last_renew_)>=renewal_period_) {
       ask_lease(Lease::Request::CONTINUE);

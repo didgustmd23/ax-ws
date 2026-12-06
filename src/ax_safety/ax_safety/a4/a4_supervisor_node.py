@@ -16,6 +16,7 @@ import rclpy
 from builtin_interfaces.msg import Time
 from rclpy.clock import Clock as RclpyClock, ClockType
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rosgraph_msgs.msg import Clock
 from ax_interfaces.msg import ActuationState, FailureEvent, SafetyState, TimeValidity
 from ax_interfaces.srv import ClearFault, RequestSafeStop
@@ -74,16 +75,22 @@ class A4SupervisorNode(Node):
         self._last_safe_stop_request = 0.0
 
         prefix = f"/ax/{self.robot_id}"
-        self.time_pub = self.create_publisher(TimeValidity, "/ax/fleet/time_validity", 10)
+        # STATE 계약을 명시해 재시작 시 최신 상태를 즉시 전달하고 depth를 1로 고정한다.
+        state_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.time_pub = self.create_publisher(TimeValidity, "/ax/fleet/time_validity", state_qos)
         self.failure_pub = self.create_publisher(
             FailureEvent, f"{prefix}/failures/report", 10
         )
         self.clock_sub = self.create_subscription(Clock, "/clock", self._on_clock, 10)
         self.safety_sub = self.create_subscription(
-            SafetyState, f"{prefix}/safety/state", self._on_safety, 10
+            SafetyState, f"{prefix}/safety/state", self._on_safety, state_qos
         )
         self.actuation_sub = self.create_subscription(
-            ActuationState, f"{prefix}/safety/actuation_state", self._on_actuation, 10
+            ActuationState, f"{prefix}/safety/actuation_state", self._on_actuation, state_qos
         )
         self.clear_srv = self.create_service(
             ClearFault, f"{prefix}/safety/clear_fault", self._on_clear_fault
@@ -97,7 +104,9 @@ class A4SupervisorNode(Node):
     def _wall_now(self) -> float:
         # 시뮬레이션 시계가 멈추거나 역행해도 timeout을 측정해야 하므로
         # 감독기의 경과 시간은 ROS sim time이 아닌 단조 증가 wall clock을 쓴다.
-        return time.monotonic()
+        # ROS sim time은 메시지의 물리 시각에만 사용한다.
+        # 수신 경과·lease·감시 timeout은 suspend 이후에도 누적되는 CLOCK_BOOTTIME으로 측정한다.
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
 
     def _stamp_seconds(self, stamp: Time) -> float:
         value = float(stamp.sec) + float(stamp.nanosec) * 1e-9

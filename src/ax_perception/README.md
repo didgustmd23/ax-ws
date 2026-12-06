@@ -52,6 +52,9 @@ ros2 launch ax_perception c1_detection.launch.py robot_id:=robot_2 camera:=front
   weights:="$PWD/vision_models/box_w4_textured/weights/last.pt"
 ```
 
+C1 RGB-D 런치의 기본 신뢰도 기준은 `0.60`이다. 비교 시험에서 이전 기준을 쓰려면
+런치에 `confidence:=0.25`를 넘긴다.
+
 C2의 `camera`·`camera_frame`을 같은 카메라로 맞추고 `detection_topic:=perception/detections`를
 설정한다. 검출은 B1 컬러 영상의 원본 stamp와 optical frame을 유지한다. 클래스 검출은 작업의
 대상 물체 ID 대응이나 자동 입고 승인과 별도로 다룬다.

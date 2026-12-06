@@ -1,10 +1,10 @@
 # B2 지도 메타데이터. 지도가 바뀌면 map_revision이 오르며 등록 지점·재고 좌표는 revision을 대조해 재검증한다.
-created: '2026-11-15T09:44:37+09:00'
+created: '2026-12-06T16:09:03+09:00'
 map:
   frame: map
   origin:
-  - -15.251
-  - -8.061
+  - -15.255
+  - -8.056
   - 0.0
   origin_note: map.yaml origin = 이미지 왼쪽 아래 셀 모서리의 map 좌표(x, y, yaw)
   resolution_m: 0.05
@@ -19,32 +19,32 @@ map:
     free: 0.196
     mode: trinary
   cells:
-    free: 234057
-    occupied: 5656
-    unknown: 46379
+    free: 234375
+    occupied: 6632
+    unknown: 45085
   area_m2:
-    free: 585.1425000000002
-    occupied: 14.140000000000002
-    unknown: 115.94750000000002
-  observed_ratio: 0.8378878123121234
+    free: 585.9375000000001
+    occupied: 16.580000000000002
+    unknown: 112.71250000000002
+  observed_ratio: 0.842410832878934
   observed_bounds_map_m:
-  - -15.251
-  - -8.061
-  - 28.899000000000008
-  - 8.139
+  - -15.255
+  - -8.056
+  - 28.895000000000003
+  - 8.144
 world:
   launch_name: planned/ax_warehouse.world
   gz_world: ax_test
   format: session_world
   world_condition: original
   world_file: install/ax_description/share/ax_description/worlds/planned/ax_warehouse.world
-  world_sha256: 6c78d56ceacea586469b224813a2c990fd5ff81328d5db089eb8a075895c33f3
+  world_sha256: ed592550f590b1a41d9a9fe63b24e00d33d8bef8a74dcdce016611857b1cf4f4
   reference_assets: null
   source_note: src/ax_description/worlds/planned/ax_warehouse.world (프로젝트 월드, 외부 출처
     없음)
   world_copy:
     file: session/world.world
-    sha256: 6c78d56ceacea586469b224813a2c990fd5ff81328d5db089eb8a075895c33f3
+    sha256: ed592550f590b1a41d9a9fe63b24e00d33d8bef8a74dcdce016611857b1cf4f4
     matches: true
   route_world: planned/ax_warehouse.world
 robot:
@@ -52,13 +52,13 @@ robot:
   model:
     source: /ax/robot_2/robot_description
     file: robot_description.urdf
-    sha256: f45971b32205a8901d3fcd5a5732f124653a60d4dfc1088d57f382326f74e2b0
+    sha256: 118de1b983cc592f835748488d7a9706cbc48d11d6891fed2df1cfa4326461df
     robot_name: robot_2
   sensor:
     input: scan_filtered
     slam_input: merged
     scan_merge:
-      file: install/ax_localization/lib/ax_localization/scan_merge.py
+      file: /tmp/ax_w7/b2map/wt/install/ax_localization/lib/ax_localization/scan_merge.py
       sha256: bb7754ce677a1bf60462a8bb3c690a9b5ec83bcb9ba2fd675faa0f08de178ed9
     frame: robot_2/front_lidar_link
     mount_base_link:
@@ -116,52 +116,52 @@ wheel_friction:
   override_file: null
   override_sha256: null
 code:
-  git_commit: c365b037ce2dc9d6b52cbcf6792f8f694f4f3610
-  git_dirty: true
+  git_commit: 12e1574df3a73055dd937d4d0a900552a19b7219
+  git_dirty: false
 slam:
   package: slam_toolbox (async, mapping)
-  config: install/ax_localization/share/ax_localization/config/slam_mapping.yaml
+  config: /tmp/ax_w7/b2map/wt/install/ax_localization/share/ax_localization/config/slam_mapping.yaml
   config_copy: session/config/slam_mapping.yaml
   config_sha256: 8507bb641fe8a5681d49f450ace178abd4c77706e09d2ccf3ac62331c57477b8
   resolution_m: 0.05
 config_files:
   slam_mapping.yaml:
     package: ax_localization
-    source: install/ax_localization/share/ax_localization/config/slam_mapping.yaml
+    source: /tmp/ax_w7/b2map/wt/install/ax_localization/share/ax_localization/config/slam_mapping.yaml
     copy: session/config/slam_mapping.yaml
     recorded_sha256: 8507bb641fe8a5681d49f450ace178abd4c77706e09d2ccf3ac62331c57477b8
     copy_sha256: 8507bb641fe8a5681d49f450ace178abd4c77706e09d2ccf3ac62331c57477b8
     copy_matches: true
   ax2_controllers.yaml:
     package: ax_control
-    source: install/ax_control/share/ax_control/config/ax2_controllers.yaml
+    source: /tmp/ax_w7/b2map/wt/install/ax_control/share/ax_control/config/ax2_controllers.yaml
     copy: session/config/ax2_controllers.yaml
     recorded_sha256: 9806b8d99a34614e54ed3eaa841f7e17db8fe70b4ad082f3c9b5fd3ef3b8bac7
     copy_sha256: 9806b8d99a34614e54ed3eaa841f7e17db8fe70b4ad082f3c9b5fd3ef3b8bac7
     copy_matches: true
   common_controllers.yaml:
     package: ax_control
-    source: install/ax_control/share/ax_control/config/common_controllers.yaml
+    source: /tmp/ax_w7/b2map/wt/install/ax_control/share/ax_control/config/common_controllers.yaml
     copy: session/config/common_controllers.yaml
     recorded_sha256: 2c91f4afba1c75b20dba2153ab5d15438946949ddf762a36f9546a2b4b2612fc
     copy_sha256: 2c91f4afba1c75b20dba2153ab5d15438946949ddf762a36f9546a2b4b2612fc
     copy_matches: true
   sensor_mounts.yaml:
     package: ax_description
-    source: install/ax_description/share/ax_description/config/sensor_mounts.yaml
+    source: /tmp/ax_w7/b2map/wt/install/ax_description/share/ax_description/config/sensor_mounts.yaml
     copy: session/config/sensor_mounts.yaml
     recorded_sha256: be3508a486d0f0230a5ea6f7a927845aa5320877ebc3a1a57ca99f09f5af2821
     copy_sha256: be3508a486d0f0230a5ea6f7a927845aa5320877ebc3a1a57ca99f09f5af2821
     copy_matches: true
   a1_validation.yaml:
     package: ax_description
-    source: install/ax_description/share/ax_description/config/a1_validation.yaml
+    source: /tmp/ax_w7/b2map/wt/install/ax_description/share/ax_description/config/a1_validation.yaml
     copy: session/config/a1_validation.yaml
     recorded_sha256: 83c781a62c821cc4d01ac087892fe5f74791a5ff7cc110be42cdba97c3bf3c6b
     copy_sha256: 83c781a62c821cc4d01ac087892fe5f74791a5ff7cc110be42cdba97c3bf3c6b
     copy_matches: true
 route:
-  file: src/ax_localization/config/routes/ax_warehouse_full.yaml
+  file: /tmp/ax_w7/b2map/wt/src/ax_localization/config/routes/ax_warehouse_full.yaml
   sha256: f1236f6809d908ba6e3dab334d14fed8fa13a3e1ad2bc242df02a147d07b80ba
 pose_graph:
   files:
@@ -173,9 +173,9 @@ stop_gate:
     confirmed: true
     stop:
       reason: 저장 전
-      requested_sim_s: 774.676
+      requested_sim_s: 779.667
       confirmed: true
-      confirm_sim_s: 0.5049999999999955
+      confirm_sim_s: 0.5109999999999673
       odom_received: true
   completion:
     confirmed: true
@@ -184,47 +184,47 @@ verification:
   judgment_reason: null
   metrics:
     tolerance_cells: 1
-    obstacle_detection_ratio: 0.9993236388231316
-    reverse_match_ratio: 0.85997171145686
-    reference_occupied_cells: 5914
-    compared_occupied_cells: 5656
+    obstacle_detection_ratio: 0.9960212201591512
+    reverse_match_ratio: 0.8731140615570308
+    reference_occupied_cells: 6032
+    compared_occupied_cells: 6628
     wall_error_reference_to_compared:
-      mean_m: 0.019615376368165016
+      mean_m: 0.017569346353411674
       p95_m: 0.05000000074505806
       max_m: 0.11180340498685837
-      cells: 5914
+      cells: 6032
     wall_error_compared_to_reference:
-      mean_m: 0.08478384464979172
-      p95_m: 0.6500000357627869
+      mean_m: 0.07903474569320679
+      p95_m: 0.5514742225408545
       max_m: 1.2509996891021729
-      cells: 5656
+      cells: 6628
     coverage:
-      comparable_area_m2: 596.8000000000001
-      reference_only_area_m2: 26.510000000000005
-      compared_only_area_m2: 2.4825000000000004
-      unobserved_by_both_area_m2: 1465.2925000000002
-  result: log/b2_map_adopt/20261115_094242/copy/run/accuracy.json
-  drive_result: log/b2_map_adopt/20261115_094242/copy/run/drive_result.json
+      comparable_area_m2: 599.4200000000001
+      reference_only_area_m2: 23.925000000000004
+      compared_only_area_m2: 3.0975000000000006
+      unobserved_by_both_area_m2: 1464.6425000000004
+  result: log/b2_map_current/20261206_160142_rev3_candidate/eval/copy/run/accuracy.json
+  drive_result: log/b2_map_current/20261206_160142_rev3_candidate/eval/copy/run/drive_result.json
 T_world_map:
   use: 검증 전용. 운영 위치 추정·주행에 쓰지 않는다
   initial:
-    x_m: -6.799999999925755
-    y_m: 7.380227927081808e-13
-    yaw_rad: 3.1841056363057415e-18
+    x_m: -6.799999999937285
+    y_m: 6.175112315355166e-13
+    yaw_rad: 5.922592995201057e-18
   optimal:
-    x_m: -6.807393918514372
-    y_m: -0.04254310015395747
-    yaw_rad: -0.00041907571943175807
+    x_m: -6.800622289270898
+    y_m: -0.05660110193012789
+    yaw_rad: -0.0013352855891225583
   method: T_world_odom(실제 자세·odom 같은 시각) · T_map_odom⁻¹(그 시각 이후 첫 map→odom) → 참조 지도와
     ICP 정렬
 missing: []
 consistency_problems: []
-map_revision: 2
+map_revision: 3
 files:
-  map.yaml: 1e7be7232d3b0ff7cce61da5c7103a7ebb70b1710e3edfdf2008cdc8724b3e34
-  map.pgm: 16a5d72473409f093de9d0eb8ca89fac3ae2362c5c205d7556d92cb9beeb8c62
-  pose_graph.posegraph: c39a2d45e6425bb05e133b987a120a1138ab14d8f50cccad7aec61f3e8d86c9c
-  pose_graph.data: 2de5dbd4e60e051dd7d401348d806f0a5a1a83b0033db1a5803a1d5a38e378c0
+  map.yaml: b948533207775183ac2fd75191ad39141bef1dd6efb9168e5dffbbc7fd107c01
+  map.pgm: 22d46097a8f61ad99609395bb2b4ddfa66e4230f3e15b6870e81414b23c6acef
+  pose_graph.posegraph: a9502144b7868ec042e587b0f2a947657123afc3a0781df36830d49148bb12bc
+  pose_graph.data: 514f4e151e0e81cd2877f01a03e0284f6f60021d2a573d398c06a228082f50fb
 reload_check:
   match: true
   grid: true

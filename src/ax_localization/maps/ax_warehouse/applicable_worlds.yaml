@@ -1,37 +1,35 @@
-# 채택 지도 revision 2를 쓸 수 있는 월드 목록 (손으로 관리하는 파일, 생성 파일 아님)
+# 채택 지도 revision 3를 쓸 수 있는 월드 목록 (손으로 관리하는 파일, 생성 파일 아님)
 #
 # map_info.yaml은 check_map_accuracy.py --adopt가 만든 생성 파일이라 그대로 둔다.
-# revision 2는 2026-11-15 최신 기준(질감) 월드 planned/ax_warehouse.world(6c78d56c…)에서 만든 지도다.
-# 이 월드에는 이동 상자 2개(sample_fit_medium_01·sample_reject_wide_01, 높이 0.24·0.25 m)가 실제로 있으며
-# 두 LiDAR 평면(robot_2 앞 0.409 m·뒤 0.289 m) 아래라 지도에 점유가 없다. 상자가 없는 월드에서 수집한 지도가 아니다.
+# revision 3는 2026-12-06 기준(질감) 월드 planned/ax_warehouse.world(ed592550…)에서 만든 지도다.
+# 이 월드는 도착 창고 남쪽 4번 선반을 제거하고 C1 학습용 갈색 상자 2개(sample_fit_medium_01·sample_reject_wide_01)를 둔다.
+# 두 상자는 두 LiDAR 평면(robot_2 앞 0.409 m·뒤 0.289 m) 아래라 지도에 점유가 없다(바닥 범위 셀 모두 free).
 #
 # 적용 근거가 확보된 월드만 applicable_worlds에 둔다. 근거가 부족한 월드는 pending_worlds에 사유와 함께 둔다.
-# 이전 상자 143개 월드(0e88885, 35a8c0ef…·9b5bb281…)는 이 지도와 동등하다고 등록하지 않는다(rev1 근거 월드, 상자 배치 다름).
+# 이전 작성 월드(c365b03, 6c78d56c…, 4번 선반 있음)는 revision 2 근거 월드이며 이 지도와 동등하다고 등록하지 않는다.
 #
-# source_commit이 있는 항목은 해당 커밋의 월드 바이트에만 적용한다.
-# 현재 실행 파일의 해시는 tools/tests/test_map_applicable_worlds.py가 대조한다.
-map_revision: 2
+# source_commit이 있는 항목은 해당 커밋의 월드 바이트에만 적용한다(작성 기록).
+# source_commit이 없는 항목은 현재 실행 파일이며, 해시는 tools/tests/test_map_applicable_worlds.py가 대조한다.
+map_revision: 3
 authored_world:
   # 지도를 작성한 월드. source는 map_info.yaml의 code.git_commit 기준 경로다.
   launch_name: planned/ax_warehouse.world
   source: src/ax_description/worlds/planned/ax_warehouse.world
-  sha256: 6c78d56ceacea586469b224813a2c990fd5ff81328d5db089eb8a075895c33f3
-  mapping_session: log/b2_map_current/20261115_083857/run_d141/session_base_dir  # 작성 PC 기록, Git 제외
-  note: 작성 당시(c365b03) 기준 월드. 이동 상자 2개는 LiDAR 평면 아래라 점유 없음(실재).
+  sha256: ed592550f590b1a41d9a9fe63b24e00d33d8bef8a74dcdce016611857b1cf4f4
+  mapping_session: log/b2_map_current/20261206_160142_rev3_candidate/run2_d171/session_base_dir  # 작성 PC 기록, Git 제외
+  note: 작성 당시(12e1574) 기준 월드. 4번 선반 제거, 이동 상자 2개는 LiDAR 평면 아래라 점유 없음(실재).
 applicable_worlds:
   - launch_name: planned/ax_warehouse.world
-    sha256: 6c78d56ceacea586469b224813a2c990fd5ff81328d5db089eb8a075895c33f3
-    source_commit: c365b037ce2dc9d6b52cbcf6792f8f694f4f3610
-    basis: 2026-11-15 지도를 작성하고 평가한 월드. 도착 창고 남쪽에 4번 선반이 있던 형상.
-pending_worlds:
+    sha256: ed592550f590b1a41d9a9fe63b24e00d33d8bef8a74dcdce016611857b1cf4f4
+    source_commit: 12e1574df3a73055dd937d4d0a900552a19b7219
+    basis: 2026-12-06 revision 3 지도를 작성하고 평가한 질감 월드(4번 선반 제거 형상).
   - launch_name: planned/ax_warehouse.world
     sha256: ed592550f590b1a41d9a9fe63b24e00d33d8bef8a74dcdce016611857b1cf4f4
-    reason: >-
-      도착 창고 남쪽 (19, -5.8) m의 4번 선반과 충돌 형상을 제거했다.
-      C1 학습용 갈색 상자로 교체했다.
-      revision 2 지도에 남은 선반 점유와 새 월드의 LiDAR 관측·위치 추정을 재검증해야 한다.
+    basis: 2026-12-06 revision 3 지도를 작성하고 평가한 질감 월드(4번 선반 제거 형상).
+pending_worlds:
   - launch_name: planned/ax_warehouse_plain.world
     sha256: 3feeba921faa5e5e2494e052d96f5982991c5d31f82b5fc9bc335c2a6dde63e9
     reason: >-
-      같은 4번 선반을 제거하고 C1 학습용 갈색 상자로 교체했다. 변경된 형상에서 revision 2 지도와의 정합 및
-      질감 월드와 단색 월드의 LiDAR 관측 동등성을 확인해야 한다.
+      질감 월드(ed592550…)와 형상은 같게 만든 단색 월드다.
+      revision 3 지도는 질감 월드에서 작성했다.
+      질감·단색 월드의 LiDAR 관측 동등성(같은 자세 거리 대조)을 실측하기 전까지 적용하지 않는다.

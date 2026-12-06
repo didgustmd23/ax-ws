@@ -298,7 +298,8 @@ class TargetCheck(unittest.TestCase):
     def test_target_context_reads_map_info(self):
         context = CHECK.target_context(load_criteria(), CRITERIA_PATH, None)
 
-        self.assertEqual(context['map_info']['map_revision'], 2)  # 2026-11-15 채택 지도 revision 2
+        # 2026-12-06 채택 지도 revision 3(4번 선반 제거 월드, 기준 파일 target과 같음). 기대값 갱신이며 판정 기준 변경이 아니다.
+        self.assertEqual(context['map_info']['map_revision'], 3)
         self.assertIsNone(context['recorded_map'])
 
 

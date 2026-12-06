@@ -232,7 +232,13 @@ def main(args=None) -> None:
         rclpy.spin(node)
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        # ROS 2의 SIGINT 처리기가 먼저 context를 종료한 경우에는
+        # finally 블록에서 shutdown()을 다시 호출하면
+        # `rcl_shutdown already called` 예외가 발생한다.
+        # 종료 경로에서 중복 shutdown을 피하되, 정상적인 예외 종료처럼
+        # context가 아직 살아 있는 경우에는 기존 정리 동작을 유지한다.
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

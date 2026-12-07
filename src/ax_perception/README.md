@@ -52,6 +52,9 @@ ros2 launch ax_perception c1_detection.launch.py robot_id:=robot_2 camera:=front
   weights:="$PWD/vision_models/box_w4_textured/weights/last.pt"
 ```
 
+C1 RGB-D 런치의 기본 신뢰도 기준은 `0.60`이다. 비교 시험에서 이전 기준을 쓰려면
+런치에 `confidence:=0.25`를 넘긴다.
+
 C2의 `camera`·`camera_frame`을 같은 카메라로 맞추고 `detection_topic:=perception/detections`를
 설정한다. 검출은 B1 컬러 영상의 원본 stamp와 optical frame을 유지한다. 클래스 검출은 작업의
 대상 물체 ID 대응이나 자동 입고 승인과 별도로 다룬다.
@@ -157,15 +160,30 @@ robot_1 팔 RGB-D 10·15 cm 및 ToF 8·15 cm 각 3표본, 격리 domain의 합�
 [전체 결과·실행 조건](../../docs/evidence/w2_complete_2026-11-13/)과
 [B2/B3/B4·A4·C2/C4 인계 자료](../../docs/evidence/w2_complete_2026-11-13/HANDOFF.md)를 참조한다.
 
-## C2 표면 관측 입력 노드(개발 중)
+## C2 표면 관측 노드(개발 중)
 
 `scripts/c2_surface_node.py`는 같은 RGB-D 카메라의 B1 출력
 `sensors/<camera>/processed/{image,depth_image,camera_info}`와 명시한 검출 토픽(`vision_msgs/Detection2DArray`)을
 SENSOR QoS로 구독해, 정확히 같은 stamp의 깊이로 bbox 안 보이는 평면 1개를 계산한다.
-계산은 `surface_estimation.py`·`c2_detection_link.py`를 쓰며 두 모듈은 실행 스크립트와 같은 `lib/ax_perception`에 설치된다.
-`c2_surface_adapter.py`(C3 Surface 변환)는 노드가 쓰지 않아 설치하지 않는다(설치 미지원, C3 소스 경로 import).
+계산은 `surface_estimation.py`·`c2_detection_link.py`, 메시지 변환은 `c2_surface_message.py`를 쓰며 세 모듈은 실행 스크립트와 같은
+`lib/ax_perception`에 설치된다. `c2_surface_adapter.py`(C3 Surface 변환)는 노드가 쓰지 않아 설치하지 않는다(설치 미지원, C3 소스 경로 import).
 
-- 출력은 `record_path`의 JSON Lines 로컬 기록뿐이다. 공개 Surface 메시지·토픽은 확정하지 않았다.
+- 출력은 `record_path`의 JSON Lines 로컬 기록과 `ax_interfaces/SurfaceObservation` 발행이다(#123, 계약 4.3절).
+  - 토픽: 노드 상대 `perception/surfaces`(예: `__ns:=/ax/robot_1`이면 `/ax/robot_1/perception/surfaces`), EVENT QoS.
+    같은 로봇의 여러 카메라는 같은 토픽에서 `camera` 필드로 구분한다.
+  - 검출 결과마다 JSONL `detection_result` 행을 쓴 뒤 1건 발행한다(VALID·거절 모두, TF 대기 결과는 TF 확정 뒤).
+    배열 단위 거부(`detection_array_rejected`)·빈 배열은 기록만 한다. 기록 실패·상한으로 멈춘 뒤에는 발행하지 않는다.
+  - `meta`: `source_id`=노드 이름, `source_session_id`=프로세스 시작마다 `c2s-<UUID>`, `revision`=발행마다 1 증가,
+    `valid`=VALID 여부, `validity_reason`=첫 사유. `stamp_ns`(정수)와 `meta.header.stamp`는 같은 관측 원본 시각이다.
+  - 메시지에는 C1 검출 연결(`detection_index`·`detection_id`·`class_id`·`score`·bbox), 카메라 frame 기하(`observed`, VALID만),
+    평면 품질 12개(미계산 NaN·-1), 선택 TF 변환(`transform_status`·`transformed`)이 있다. object_id·질량·흡착 적합·대응 판정은 없다.
+  - 발행 실패는 노드를 멈추지 않고 `PUBLISH_FAILED` 진단·카운터로 남긴다.
+  - 받는 쪽(C3·C4): `c2_surface_message.observation_from_message(msg, max_text_len, frame='observed'|'transformed')`가
+    C2 관측 객체로 되돌리고(header·`stamp_ns` 1 ns 불일치, meta·기하 불일치, 문자열 상한 등은 사유와 함께 거부),
+    `adapt_message(msg, AdapterInputs, max_text_len, frame)`가 기존 어댑터 `to_surface`까지 호출한다. 결과는 C3 `publish_c2_result`에 넘긴다.
+    `adapt_message`는 어댑터와 같이 저장소 소스 경로에서만 동작한다.
+- 발행 설정 `publish_surfaces`(bool, 기본 true)·`surfaces_topic`(기본 `perception/surfaces`)만 기본값이 있다(#123 사용자 결정 D, 아래 "기본 운영값 없음" 원칙의 예외).
+  `publish_surfaces:=false`면 이전처럼 JSONL 기록만 한다.
 - 기록의 `VALID`/`LINKED`는 plane_fit 유효일 뿐 목표 물체 일치가 아니다. object_id·대상 대응·confidence·질량·흡착 적합성을 만들지 않는다.
 - 시각: 권위 시각은 header 정수 `stamp_ns`(sec×10^9 + nanosec)다. 관측 ID·변환 계보·대응 판정(`TargetAssociation.observation_stamp_ns`)·
   조립·버퍼·만료·중복·순서·TF 조회와 응답 대조를 정수로 한다. `stamp_s`는 표시·기하·C3 float API 전달용 파생값이며,
@@ -184,7 +202,7 @@ SENSOR QoS로 구독해, 정확히 같은 stamp의 깊이로 bbox 안 보이는 
   (`diagnostic_rows_per_reason`, 이후는 카운터만)·기록 파일(`max_record_bytes`). 큐별 크기·최대치(high-water)·축출·거부를 state 기록에 남긴다.
 - 늦게 온 부품(이미 조립·사용된 stamp)은 내용 지문으로 동일·상충·이력 축출(판단 불가)·거부 뒤 도착을 나눠 센다.
   이미 낸 결과를 철회·재계산하지 않으며 상충은 진단일 뿐이다.
-- 모든 설정에 기본 운영값이 없다. 빠지거나 범위·상호관계(예: `tf_pending_capacity ≥ max_detections_per_array`)가 맞지 않으면
+- 발행 설정 2개를 뺀 모든 설정에 기본 운영값이 없다. 빠지거나 범위·상호관계(예: `tf_pending_capacity ≥ max_detections_per_array`)가 맞지 않으면
   시작 시 `CONFIG_INVALID`로 종료(코드 2)한다. `record_path`는 절대 경로이며 이미 있으면 덮어쓰지 않고 시작을 거부한다.
 - 종료 코드: 0 정상, 2 시작 거부, 3 기록 쓰기 실패, 4 기록 바이트 상한 도달(표식 1행을 남기고 멈춤, 정상 완료 아님). 같은 실패를 반복 기록하지 않는다.
 - C1 기본 구성(`front_rgb` 입력, `perception/detections` 출력)은 이 노드 입력이 아니다. 실제 C1 연결에는 RGB-D 컬러용 가중치·추론 환경·
@@ -195,8 +213,9 @@ source /opt/ros/jazzy/setup.bash && source install/setup.bash
 ros2 run ax_perception c2_surface_node.py --ros-args -r __ns:=/ax/robot_1 --params-file <설정 YAML>
 ```
 
-검사: `tools/tests/test_c2_surface_node.py`(실제 ROS 메시지·콜백 직접 호출),
-`AX_C2_NODE_PREFIX=<격리 install> tools/tests/test_c2_surface_node_process.py`(설치본 ros2 run·DDS·종료 코드·정리).
+검사: `tools/tests/test_c2_surface_node.py`(실제 ROS 메시지·콜백 직접 호출, 발행 메시지 가로채기),
+`tools/tests/test_c2_surface_message.py`(메시지 필드 대응·거절·ns 보존·역변환·어댑터·C3 handoff 입구, `ax_interfaces` 빌드 install 필요),
+`AX_C2_NODE_PREFIX=<격리 install> tools/tests/test_c2_surface_node_process.py`(설치본 ros2 run·DDS·종료 코드·정리, `perception/surfaces` 실제 구독 포함).
 두 검사의 설정값은 시험값이며 운영 승인값이 아니다.
 
 ### C2 검증 범위와 한계 — 2026-11-17
@@ -206,6 +225,7 @@ ros2 run ax_perception c2_surface_node.py --ros-args -r __ns:=/ax/robot_1 --para
 | 계산·연결 라이브러리 | 합성 깊이·합성 검출, 순수 함수 시험(`test_c2_surface.py`, `test_c2_detection_link.py`) | 통과 |
 | 입력 노드 | 실제 ROS 메시지 객체로 구독 콜백을 직접 호출(`test_c2_surface_node.py`, 같은 프로세스, DDS 아님). 무작위 1000회 입력의 큐 상한 확인 포함 | 통과 |
 | 설치본 실행 | 격리 install을 `ros2 run`으로 실행, 격리 domain의 실제 DDS로 합성 입력(`test_c2_surface_node_process.py`) | 통과. `AX_C2_NODE_PREFIX`가 없으면 생략(skip)되며, 생략은 통과가 아니다 |
+| 표면 관측 발행(#123, 2026-12-06) | 메시지 변환 순수 시험(`test_c2_surface_message.py`), 콜백 직접 호출 발행 가로채기(`test_c2_surface_node.py`), 설치본 노드의 `perception/surfaces`를 격리 domain 실제 DDS로 구독(`test_c2_surface_node_process.py`, 합성 입력) | 통과. 실제 C1 검출·Gazebo 카메라·C3 실제 구독 노드는 연결하지 않았다 |
 | 기록 fixture 재생(1회, 정수 ns 보완 전 코드) | 고정 RGB-D 기록의 깊이·CameraInfo로 재생. 컬러는 대표 프레임 1장을 반복, 검출은 사람이 고정한 ROI로 만든 fixture bbox | 발행 30프레임·검출 90건 중 첫 프레임은 4개 토픽 모두 미수신. 노드가 받은 29프레임·검출 87건만 오프라인 계산과 상태·사유·관측 ID가 일치 |
 
 재생에서 수신분 87건이 일치했다고 해서 입력 30/90 전체가 성공한 것은 아니다.

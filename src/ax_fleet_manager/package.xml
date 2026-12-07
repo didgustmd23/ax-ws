@@ -3,12 +3,13 @@
 <package format="3">
   <name>ax_fleet_manager</name>
   <version>0.0.0</version>
-  <description>D2 group task step machine (W3-W5 development): pure engine, D2 SQLite ledger with receipt intake and inventory, mock ports and development-namespace outputs. No live actuation or operational output.</description>
+  <description>D2 group task step machine (W3-W5 development): pure engine, D2 SQLite ledger with receipt intake and inventory, mock ports and development-namespace outputs, plus a development mixed-mode node (d2_dev_live) that links D1 navigation and A4 stop state in the same process. No operational output.</description>
   <maintainer email="yhs@todo.todo">yhs</maintainer>
   <license>Apache-2.0</license>
 
   <exec_depend>rclpy</exec_depend>
   <exec_depend>ax_interfaces</exec_depend>
+  <exec_depend>ax_navigation</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>
   <exec_depend>rcl_interfaces</exec_depend>
   <exec_depend>ament_index_python</exec_depend>

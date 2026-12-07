@@ -1,0 +1,40 @@
+# A2 robot_1 팔 하중 유지 판정 기준(A4 게이트 경유 시험, check_payload_a4.py --criteria).
+# 상태: 개발용, 2026-12-06 담당(2번) 승인(reviewer 경유 "모두 권장대로"), 소비자 합의 전, 운영·실물 기준 아님.
+# 성격: 현재 개발 물리 설정(잠정 effort 100·65·25 N·m, 고정 관절 부착, S005 slip1 0.05)에서 정한 회귀용 기준이다.
+#   물리 설정·공구·TCP가 바뀌면 다시 정한다. 흡착력·진공 검증 기준이 아니다(부착은 고정 관절).
+# 범위 밖: 실제 B1~B3 입력(이번 측정은 SafetyState 대역), 검증된 A4 팔 한계, 운영 A3·C4 권한, 주행 중 하중, 실물.
+# 판정 값: PASS·FAIL·not_judged(기준 없음, 값만 기록)·recorded.
+# 시간: 모든 물리 판정 구간은 sim time(s)이다.
+
+# 시험 조건(이 조건과 다르게 실행하면 결과에 condition_mismatch를 남긴다)
+conditions:
+  robot_id: robot_1
+  masses_kg: [0.0, 0.5, 1.0, 2.0]
+  # A1 검증 자세 2개(a1_validation.yaml) + 최대 effort 자세(check_payload_tracking.py POSES)
+  poses: [reach_left, reach_right, reach_max]
+  # 하중·시나리오마다 반복 수
+  repeats: 3
+  # 유지 기록 구간(sim s). H는 보호 팔 Action 성공 직후부터, C·P는 Gazebo 정지 확인 시각부터 잰다.
+  hold_seconds: 5.0
+
+# A2-H1 유지 중 관절 처짐 상한(rad). 두 관측 경로(joint_states, Gazebo 링크 재계산) 각각에 적용한다.
+#   H(자세 유지): 목표 관절각 대비 최대 |오차|.
+#   C(취소 정지)·P(보호 정지): 정지 확인 시각의 관절각 대비 유지 구간 최대 |변화|.
+#   0.04 rad는 A4 보호 팔 서버 arm_pose_tolerance_rad와 같은 값이다.
+max_hold_joint_deviation_rad: 0.04
+
+# A2-H2 부착 유지: attach_state(attached=true, 같은 object_id)와 Gazebo 상자 위치를 모두 만족해야 한다.
+#   Gazebo 조건: 부착 직후 TCP 기준 상자 위치에서 아래 값 안(TCP 기준 미끄러짐, 낙하 없음).
+#   10 mm는 기존 A2 하중 도구(check_payload_tracking.py) 구조 판정 값이다. 세계 좌표 상자·TCP 이동은 A2-H5(기록만)다.
+attach:
+  max_box_slip_in_tcp_m: 0.01
+
+# A2-H3 하중·시나리오마다 repeats 회 모두 유효해야 하며 실패 허용 0. 실패·중단은 숨기지 않고 모두 보고한다.
+max_failed_runs: 0
+
+# 판정하지 않고 값만 기록하는 항목(결과에 recorded로 남는다)
+record_only:
+  - A2-H4   # effort와 URDF 한계 대비 비율(잠정 effort라 성능 판정 안 함)
+  - A2-H5   # 유지 중 상자·TCP 세계 좌표 이동(소비자 C 허용치 미정, 설계 14절)
+  - A2-H6   # A4 STOPPED 중 차체 Gazebo 실제 이동(odom은 바퀴 회전만 봄, slip1 옆 미끄럼)
+  - A2-H7   # A4 STOPPED 진입 시각·유지 구간 STOPPED 비율, 보호 팔 결과 사유

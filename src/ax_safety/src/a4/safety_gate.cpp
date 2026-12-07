@@ -24,6 +24,7 @@
 #include <string>
 #include <vector>
 #include <unordered_set>
+#include <time.h>
 
 using namespace std::chrono_literals;
 using ax_interfaces::msg::SafetyState;
@@ -79,7 +80,7 @@ public:
       RCLCPP_ERROR(get_logger(), "stop_arm_presence/stop_arm_joint_names invalid: STOPPED will not be confirmed.");
     // 진단 로그(기본 false). 판정·발행 내용은 바꾸지 않는다.
     diagnostics_ = declare_parameter<bool>("stop_diagnostics", false);
-    session_ = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    session_ = std::to_string(boottime());
 
     const auto base = "/ax/" + robot_;
 
@@ -119,7 +120,7 @@ public:
           safety_session_ = meta.source_session_id;
           safety_revision_ = meta.revision;
           safety_stamp_ = stamp;
-          received_safety_ = steady();
+          received_safety_ = boottime();
           got_safety_ = true;
         });
     // 피드백은 표본마다 바로 정지 근거를 갱신한다(on_odom·on_joints). 수용한 표본만 상태·수신 시각을 바꾼다.
@@ -134,12 +135,16 @@ public:
     RCLCPP_WARN(get_logger(), "A4 gate started locked. A1 pose envelope and D2/D3 permits must be explicitly verified.");
   }
 private:
-  // 통신 수신 시각은 steady clock으로 기록해 시스템 시간 변경의 영향을 받지 않게 한다.
-  // steady clock은 시스템 시간이 바뀌어도 통신 timeout을 일정하게 계산하게 한다.
-  static std::chrono::steady_clock::time_point steady() { return std::chrono::steady_clock::now(); }
+  // 통신 수신 시각은 CLOCK_BOOTTIME으로 기록해 시스템 시간 변경과 suspend의 영향을
+  // 안전하게 반영한다. ROS sim time은 메시지 표본의 물리 시각 판정에만 사용한다.
+  static double boottime() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_BOOTTIME, &ts);
+    return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
+  }
 
-  static double elapsed(std::chrono::steady_clock::time_point t) {
-    return std::chrono::duration<double>(steady()-t).count();
+  static double elapsed(double t) {
+    return std::max(0.0, boottime() - t);
   }
 
   // 피드백 정지 근거의 시간 한계.
@@ -173,7 +178,7 @@ private:
     const auto r = odom_channel_.add(stamp_s, now_s, low, content, kFeedbackTtlS);
     odom_counts_.count(r, stamp_s, now_s);
 
-    if (r == ax_safety::LowChannel::ACCEPTED) { odom_ = m; received_odom_ = steady(); got_odom_ = true; }
+    if (r == ax_safety::LowChannel::ACCEPTED) { odom_ = m; received_odom_ = boottime(); got_odom_ = true; }
   }
 
   // joint_states 표본 하나.
@@ -218,7 +223,7 @@ private:
     const double now_s = now().seconds();
     const auto r = joint_channel_.add(stamp_s, now_s, low, content, kFeedbackTtlS);
     joint_counts_.count(r, stamp_s, now_s);
-    if (r == ax_safety::LowChannel::ACCEPTED) { joints_ = m; received_joints_ = steady(); got_joints_ = true; }
+    if (r == ax_safety::LowChannel::ACCEPTED) { joints_ = m; received_joints_ = boottime(); got_joints_ = true; }
   }
 
   // 필수 팔 관절의 최대 |속도|(보고용). 팔 없음·역할 미정이면 0, 필수 관절이 없거나 비유한이면 NaN.
@@ -325,7 +330,7 @@ private:
     msg.twist.angular.z = angular;
     pub_cmd_->publish(msg);
     previous_linear_ = linear; previous_angular_ = angular;
-    previous_sent_ = steady();
+    previous_sent_ = boottime();
   }
 
   // 안전 조건이 하나라도 충족되지 않으면 사용할 공통 정지 명령이다.
@@ -350,7 +355,7 @@ private:
     if (!tasks_meta_valid_) return;
     if (!tasks_session_.empty() && message.meta.source_session_id != tasks_session_)
       tasks_retired_sessions_.insert(tasks_session_);
-    tasks_received_ = steady();
+    tasks_received_ = boottime();
     tasks_revision_ = message.meta.revision;
     tasks_session_ = message.meta.source_session_id;
     tasks_ = message;
@@ -378,14 +383,14 @@ private:
     peer.actuation_fresh = message.robot_id == peer_id &&
       message.meta.schema_version == 2 &&
       state_meta_valid(message.meta, now().seconds(), kPeerActuationTtlS);
-    peer.actuation_received = steady();
+    peer.actuation_received = boottime();
   }
 
   void on_peer_load(const std::string &peer_id, const LoadState &message) {
     auto &peer = peer_states_[peer_id];
     peer.load_fresh = message.robot_id == peer_id &&
       state_meta_valid(message.meta, now().seconds(), kPeerLoadTtlS);
-    peer.load_received = steady();
+    peer.load_received = boottime();
   }
 
   void on_corridors(const CorridorStateList &message) {
@@ -398,14 +403,14 @@ private:
     if (!corridors_meta_valid_) return;
     if (!corridors_session_.empty() && message.meta.source_session_id != corridors_session_)
       corridors_retired_sessions_.insert(corridors_session_);
-    corridors_received_ = steady();
+    corridors_received_ = boottime();
     corridors_revision_ = message.meta.revision;
     corridors_session_ = message.meta.source_session_id;
   }
 
   void on_corridor_observation(const CorridorObservationList &message) {
     const double now_s = now().seconds();
-    corridor_observation_received_ = steady();
+    corridor_observation_received_ = boottime();
     corridor_observation_seen_ = true;
     corridor_observation_meta_valid_ = message.robot_id == robot_ &&
       state_meta_valid(message.meta, now_s, kFleetObservationTtlS);
@@ -500,7 +505,7 @@ private:
 
   void on_command(const TwistStamped &msg) {
     // 입력 timestamp·불필요한 축·B4/A1/D2 조건을 순서대로 확인한 뒤 제한된 명령만 보낸다.
-    got_cmd_ = true; received_cmd_ = steady();
+    got_cmd_ = true; received_cmd_ = boottime();
     if (!stamp_fresh(msg.header.stamp, 0.2) ||
         msg.twist.linear.y!=0 || msg.twist.linear.z!=0 ||
         msg.twist.angular.x!=0 || msg.twist.angular.y!=0) { stop(); return; }
@@ -546,7 +551,7 @@ private:
       joint_channel_.reset_all();
       clock_ok = false;
     }
-    if (clock_ok && (!has_prev_tick_time_ || t_now > prev_tick_time_)) last_clock_advance_ = steady();
+    if (clock_ok && (!has_prev_tick_time_ || t_now > prev_tick_time_)) last_clock_advance_ = boottime();
     if (clock_ok) { prev_tick_time_ = t_now; has_prev_tick_time_ = true; }
     if (clock_ok && elapsed(last_clock_advance_) > kClockPauseS) clock_ok = false;   // D-09 PAUSED
 
@@ -656,7 +661,7 @@ private:
     RCLCPP_INFO(get_logger(), "%s", o.str().c_str());
 
     if (transition) last_diag_stopped_ = stopped;
-    if (periodic) last_diag_counters_ = steady();
+    if (periodic) last_diag_counters_ = boottime();
   }
 
   // 파라미터와 마지막으로 받은 안전·구동 피드백을 보관한다.
@@ -680,8 +685,8 @@ private:
   struct PeerStateCache {
     bool actuation_fresh{false};
     bool load_fresh{false};
-    std::chrono::steady_clock::time_point actuation_received{};
-    std::chrono::steady_clock::time_point load_received{};
+    double actuation_received{0.0};
+    double load_received{0.0};
   };
   GroupTaskList tasks_;
   // D-06 표본 기반 정지 근거(채널별 연속 저속 구간), 기준 관절 집합, tick 시계 감시
@@ -689,7 +694,7 @@ private:
   // 진단 전용 카운터·상태(판정에 쓰지 않음)
   ax_safety::ChannelCounters odom_counts_, joint_counts_;
   bool diagnostics_{false}, last_diag_stopped_{false};
-  std::chrono::steady_clock::time_point last_diag_counters_{steady()};
+  double last_diag_counters_{boottime()};
   std::vector<std::string> stop_arm_joints_;
   ax_safety::ArmPresence arm_presence_{ax_safety::ArmPresence::UNCONFIRMED};
   bool tasks_seen_{false}, tasks_meta_valid_{false};
@@ -701,10 +706,10 @@ private:
   std::unordered_map<std::string, PeerStateCache> peer_states_;
   bool has_prev_tick_time_{false};
   double prev_tick_time_{0.0};
-  std::chrono::steady_clock::time_point last_clock_advance_{steady()};
-  std::chrono::steady_clock::time_point received_safety_{},received_odom_{},received_joints_{},
-      received_cmd_{},tasks_received_{},corridors_received_{},
-      corridor_observation_received_{},previous_sent_{steady()};
+  double last_clock_advance_{boottime()};
+  double received_safety_{0.0},received_odom_{0.0},received_joints_{0.0},
+      received_cmd_{0.0},tasks_received_{0.0},corridors_received_{0.0},
+      corridor_observation_received_{0.0},previous_sent_{boottime()};
 
   // 입력과 상태를 연결하는 ROS publisher/subscription/timer 핸들이다.
   rclcpp::Publisher<TwistStamped>::SharedPtr pub_cmd_;

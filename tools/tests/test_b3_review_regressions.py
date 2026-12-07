@@ -8,11 +8,13 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from ax_interfaces.msg import LocalizationHealth
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'src/ax_environment'))
+from ax_environment import corridor_observer  # noqa: E402
 from ax_environment.corridor_observer import CorridorObserver  # noqa: E402
 
 
@@ -82,6 +84,15 @@ class SessionValidationReviewTests(unittest.TestCase):
         CorridorObserver.on_health(observer, health('b2-live', valid=False, revision=11))
         self.assertFalse(observer.health.meta.valid)
         self.assertEqual(observer.health_revision, 11)
+
+    def test_health_receive_age_uses_contract_boottime(self):
+        observer = self.observer()
+        with patch.object(corridor_observer.time, 'CLOCK_BOOTTIME', 7, create=True), \
+                patch.object(corridor_observer.time, 'clock_gettime', return_value=123.5) as clock:
+            CorridorObserver.on_health(observer, health('b2-live', revision=10))
+
+        self.assertEqual(observer.health_received, 123.5)
+        clock.assert_called_once_with(7)
 
 
 if __name__ == '__main__':

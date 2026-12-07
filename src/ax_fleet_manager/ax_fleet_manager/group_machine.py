@@ -19,9 +19,13 @@ from .group_events import (
 
 @dataclass(frozen=True)
 class EngineLimits:
-    """엔진 상한. 결과 대기 시간은 개발 가정값이며 운영 기준이 아니다."""
+    """엔진 상한. 결과 대기 시간은 개발 가정값이며 운영 기준이 아니다.
+
+    주행(NAVIGATE_TO)은 창고 간 20 m 이상·직선 상한 0.67 m/s라 따로 navigation_result_timeout_s를 쓴다.
+    """
 
     result_timeout_s: float = 60.0
+    navigation_result_timeout_s: float = 180.0
     max_hold_ids: int = 16
     max_retired_sessions: int = 8
 
@@ -75,6 +79,13 @@ def persistent_view(state):
             tuple(state.hold_ids), state.cancel_requested,
             state.cancel_requested_boottime_s, state.failure_event_id,
             state.last_sim_time_s, object_view(state))
+
+
+# 원장 쓰기 판단용 내용 보기: persistent_view에서 사건마다 바뀌는 last_sim_time_s만 뺀다
+def content_view(state):
+    view = persistent_view(state)
+
+    return view[:-2] + view[-1:]
 
 
 # 그룹 물체 상태(재고 항목으로 내보내는 필드)
@@ -390,11 +401,19 @@ def _cancel_completion(ctx):
     s.task_state = gm.TASK_CANCELED
 
 
+# 단계의 결과 대기 상한(s): 주행은 navigation_result_timeout_s, 나머지는 result_timeout_s
+def _result_timeout_s(ctx, step_key):
+    if gm.step_by_key(ctx.s.spec, step_key).operation == 'NAVIGATE_TO':
+        return ctx.limits.navigation_result_timeout_s
+
+    return ctx.limits.result_timeout_s
+
+
 # 진행 중 단계의 결과 대기 시간초과 → 미확정(재전송 없음)
 def _timeouts(ctx):
     for run in ctx.s.steps.values():
         if run.status in INFLIGHT and run.sent_boottime_s >= 0.0:
-            if ctx.now.boottime_s - run.sent_boottime_s > ctx.limits.result_timeout_s:
+            if ctx.now.boottime_s - run.sent_boottime_s > _result_timeout_s(ctx, run.step_key):
                 run.status = 'UNCERTAIN'
                 ctx.inhibit('RESULT_TIMEOUT')
 

@@ -343,7 +343,7 @@ ros2 launch ax_task_executor team_handoff.launch.py robot_ids:=robot_2 robot_mod
 - 기본 조합은 `robot_1,robot_2` / `AX_1,AX_2`이며 모델을 로봇 ID로 추측하지 않고 명시한다.
 - 각 `/ax/<robot_id>` namespace에서 `local_task_executor`와 `corridor_observer`만 실행한다.
 - A3는 `operational`, 시각은 팀 시뮬레이션과 같은 `use_sim_time=true`다.
-- `regions_file`과 `map_revision`(기본 2)을 지정할 수 있다. B2 채택 지도와 B3 영역 번호를 맞췄으며,
+- `regions_file`과 `map_revision`(기본 3)을 지정할 수 있다. B2 채택 지도와 B3 영역 번호를 맞췄으며,
   지도 교체 전 번호의 관측은 계속 UNKNOWN으로 차단한다. 영역 운영 승인은 별도다.
 - 기존 같은 로봇의 A3·B3 노드는 먼저 종료한다. 중복 ID·모델 개수 불일치는 시작 전에 거절한다.
 - 실행만으로 실제 배정·Goal·lease가 등록되거나, 모의 Action이 실제 조작으로 바뀌지 않는다.
@@ -519,14 +519,17 @@ ros2 run ax_task_executor lease_check --ros-args -p robot_id:=robot_1           
 |---|---|---|
 | `LOCK_HANDOFF`·`UNLOCK_HANDOFF` | 미구현(Goal 거절) | 인계 잠금 상태(`transfer_state`)·A4 차단 조건, D4 heartbeat |
 | `PICK_AND_STOW`·`UNLOAD_AND_PLACE` | 미구현(Goal 거절) | C4 `ManipulateObject`(`/ax/<robot_id>/manipulation/execute`) + lease 요청·발급·철회 Topic, 적재 확인 |
-| `RETRACT_ARM` | 미구현(Goal 거절) | A4 `ProtectedArmTrajectory`(`/ax/<robot_id>/arm/execute_trajectory`, `AUTH_A3_LOCAL_TASK`), `joint_states`로 완료 확인 |
+| `RETRACT_ARM` | 조건부 구현. 기본 비활성(`enable_retract_arm=false`), 아래 2026-12-06 절 참고 | A4 `ProtectedArmTrajectory`(`/ax/<robot_id>/arm/execute_trajectory`, `AUTH_A3_LOCAL_TASK`), `joint_states`로 완료 확인 |
 | `CONFIRM_LOAD` | 모의(시험 입력) | 실제 적재 판정(`load/state`) |
 | 배정 확인 | A3 요청·응답 대조·주기 확인·만료 및 오류 무효화 구현. D4 실제 응답은 미구현 | D4 `assignment_check/request·response` heartbeat |
 
 테스트 내 **모의 D4는 구현되어 있다**(`tools/tests/test_a3_d4_handoff_ros.py`).
 A3 요청에 모의 응답을 보내 배정 확인·응답 단절·만료 경로를 검사하며, D4 실제 원장 응답을 대신하지 않는다.
 A4 형식의 lease 클라이언트 요청도 시험하지만 실제 C4·A4·D4 전체 노드의 종단 실행 완료를 뜻하지 않는다.
-현재 ROS 연결 시험은 합의된 domain 범위가 지정되어야 실행하며, 미지정 시 건너뛴다.
+현재 담당 ROS 연결 시험은 사용자 결정으로 기록한 기본 domain 10~19에서 예약·충돌 검사 후 실행한다.
+기존 24개 중 ROS 없는 7개는 별도 파일로 분리했다. 전체 실행은
+`python3 tools/tests/run_kim_domain_checks.py`이며 자세한 범위와 제한은
+`docs/guides/KIM_ROS_TEST_DOMAINS.md`를 참고한다.
 
 ### 초기 모의 대기의 선행 정리
 
@@ -607,8 +610,8 @@ A4는 팔 구동·보호와 실제 정지 관측을 담당한다. A4 Action 성�
 
 | 구분 | 경로 | 타입 및 현재 상태 |
 |---|---|---|
-| D2 → A3 작업 요청·결과 | `/ax/<robot_id>/executor/execute_local_task` | `ax_interfaces/action/ExecuteLocalTask`. **현재 RETRACT_ARM 수락·실행은 미구현** |
-| A3 → A4 후퇴 명령·결과 | `/ax/<robot_id>/arm/execute_trajectory` | `ax_interfaces/action/ProtectedArmTrajectory`. A3 후퇴 dispatcher 연결은 미구현 |
+| D2 → A3 작업 요청·결과 | `/ax/<robot_id>/executor/execute_local_task` | `ax_interfaces/action/ExecuteLocalTask`. **승인 프로필과 실제 배정 확인이 갖춰진 경우에만 조건부 수락·실행** |
+| A3 → A4 후퇴 명령·결과 | `/ax/<robot_id>/arm/execute_trajectory` | `ax_interfaces/action/ProtectedArmTrajectory`. A3 조건부 후퇴 dispatcher 구현. 실제 승인 자세·Gazebo 검증은 별도 필요 |
 | 실제 관절 피드백 → A3 | `/ax/<robot_id>/joint_states` | `sensor_msgs/msg/JointState`, SENSOR QoS. 이번에 A3 구독과 내부 판정기를 추가 |
 | A4 실제 정지 관측 | `/ax/<robot_id>/safety/actuation_state` | `ax_interfaces/msg/ActuationState`, 후퇴 자세 확인을 대신하지 않음 |
 | A3 → D2 독립 ARM_RETRACTED 관측 | **미정·미발행** | 공통 계약에 전용 Topic·메시지 타입이 없음. D2 live ARM_RETRACTED 어댑터도 아직 없음 |
@@ -631,7 +634,7 @@ A4는 팔 구동·보호와 실제 정지 관측을 담당한다. A4 Action 성�
 
 완료하려면 A1 담당자와 승인 후퇴 자세·관절 목록·오차를, A4 담당자와 보호 궤적·구동 조건을,
 D2 담당자와 Action 결과 이후 독립 관측이 필요한지 및 필요시 Topic·타입·출처·만료 규칙을
-확정해야 한다. A3가 운영 수락·기록·취소·실제 상태 확인을 연결하기 전에는 RETRACT_ARM을
+확정해야 한다. 아래 조건부 구현의 운영 승인·실측 검증이 완료되기 전에는 RETRACT_ARM을
 계속 거절한다. 상대 소스나 공통 인터페이스를 임의 변경하지 않았다.
 
 ## Q9·Q10: 지원 작업 순서와 실제 적재 전환 조건 (2026-11-27)
@@ -781,3 +784,61 @@ python3 -m pytest tools/tests/test_a3_local_task_executor.py -q
 
 제외한 C4 Action 수락 오류는 상대 코드의 알려진 별도 문제이며 해결됐다는 뜻이 아니다.
 이 수정으로 외부 메시지 필드·코드명·허가 정책을 바꾸지 않았다. 상대 소스는 수정하지 않았다.
+
+## 2026-12-06 최신 D2/C4 연결 확인
+
+B2 revision 3에 맞춰 내 팀 launch의 B3 기본 map_revision을 3으로 변경했다.
+A3 작업 Action을 실제 구현한 것은 아니며 기존 CONFIRM_LOAD 모의 범위는 유지한다.
+최신 C4는 GoalResponse.ACCEPT를 사용하므로 앞 절에 기록한 2026-11-27 수락 상수 오류는 현재 재현되지 않는다.
+원본 C4의 lease 요청·갱신·철회와 A2 명령 확인 연결을 최신 코드로 재검사했다.
+실제 C4 궤적 공급과 D4 배정 dispatcher는 여전히 별도다.
+
+새 D2 d2_live_dev는 ACTUATION/NAVIGATION만 live이며 LOCAL_TASK는 모의다.
+현재 D2 dev_live.json의 지도 revision 2는 다른 담당 설정이라 변경하지 않았다.
+실제 A3 배정·작업·예산을 이 개발 노드가 자동으로 연결한다고 보지 않는다.
+C3 표면 연결의 실제 DDS 시험도 A3를 포함한 격리 domain과 합성 문맥으로 수행했으며 물리 명령 수락은 0건이다.
+
+## 2026-12-06: 실제 후퇴 실행 기반의 조건부 구현
+
+`operational_retract.py`는 A3가 담당하는 실행 원장, 상태 발행, A4 후퇴 명령과 실제
+관절 확인을 연결한다. 모의 `CONFIRM_LOAD`와 분리했으며 기본적으로 실제 구동은 비활성이다.
+아래 시험은 실제 A3와 시험용 D2/D4/A4의 ROS 연결이다. 실제 Gazebo·로봇 승인 결과가 아니다.
+
+### 수락과 실행 조건
+
+- 시작 시 `enable_retract_arm=true`와 검증된 `retraction_pose_approved`,
+  `retraction_joint_names`, `retraction_joint_positions`가 필요하다. 이 설정은 읽기 전용이다.
+  시험의 `test_arm_joint`/0.5 값은 운영 자세로 사용하면 안 된다.
+- 실제 `/ax/fleet/tasks`의 현재 배정·팀·세대·역할·보류 상태와 D-03 실행 ID를 대조한다.
+  D4 배정 확인 응답이 없으면 A4에 명령을 보내지 않는다.
+- A4 `/ax/<robot_id>/arm/execute_trajectory`에는 `AUTH_A3_LOCAL_TASK`, 실행 ID,
+  빈 부모 Goal, lease_generation=0을 보낸다. A4의 명령 전 권한 검사를 우회하지 않는다.
+- 하위 Action 성공만으로 완료하지 않는다. 전송 전 관절 확인 창을 비우고, 새
+  `joint_states`가 승인 자세·속도·0.5초 안정 조건을 만족해야 성공한다.
+- `VALIDATING → RETRACTING → CONFIRMING_RETRACT → SUCCEEDED` 등의 단계를
+  원장·Action Feedback·`RobotTaskStatus`에 일치시킨다. 모의 상태는 기존 구분을 유지한다.
+
+### 중복·취소·재시작
+
+`operational_db`는 모의 원장과 별도의 SQLite 파일이다. 생략하면 `execution_db`에
+`.operational.sqlite3`를 붙인다. 전송 전에 실행 의도와 하위 Goal UUID를 FULL 커밋한다.
+같은 실행 ID·같은 인자는 저장 결과를 조회하거나 진행 중인 원래 실행을 기다린다.
+인자가 다른 요청은 거절하며, 재조회 Goal이 원래 실행을 취소할 수 없다.
+
+취소·배정 철회·시간 초과 시 권한을 무효화하고 정확한 하위 Goal의 취소를 재요청한다.
+취소 ACK 자체는 완료 근거가 아니다. 하위 Action 종료와 취소 이후의 신선한 A4
+`STOPPED` 관측이 모두 필요하다. 확인하지 못하면 `UNCERTAIN`으로 기록하고 신규 실행을 막는다.
+프로세스 재시작 때 미완료 행도 같은 방식으로 복구하며 자동 재전송하지 않는다.
+원장 삭제로 이 보류를 우회하면 안 된다. 실제 상태 확인 후 복구 절차 합의가 필요하다.
+
+### 아직 운영 완료로 볼 수 없는 항목
+
+A1 승인 후퇴 자세, 실제 A4·D4 응답, 운영 D2 작업 문맥과 시계·TF 조건을 갖춘
+Gazebo 공동 시험은 별도로 필요하다. 이번 변경은 `PICK_AND_STOW`, `UNLOAD_AND_PLACE`,
+`LOCK/UNLOCK_HANDOFF`, 실제 LoadState 또는 D3 허가 정책을 추가 구현하지 않는다.
+별도의 `ARM_RETRACTED` 공개 토픽도 새로 만들지 않았다. 후퇴 판정은 A3 내부 관절
+관측과 Action 결과로 제공하며, D2의 독립 관측과 공개 인터페이스 합의는 구분한다.
+
+시험 파일은 `tools/tests/test_a3_operational_store.py`와
+`tools/tests/test_a3_operational_retract_ros.py`에 있다. 실제 장비를 구동하지 않는
+시험용 상대 노드로 중복·허위 성공·취소·철회·지연 수락·재시작을 검증한다.

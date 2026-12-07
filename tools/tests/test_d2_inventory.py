@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from ax_fleet_manager import group_model as gm  # noqa: E402
 from ax_fleet_manager import inventory as inv  # noqa: E402
+from ax_fleet_manager import dev_counterpart  # noqa: E402
 from ax_fleet_manager import receipt as rc  # noqa: E402
 from ax_fleet_manager.dev_fixtures import (  # noqa: E402
     catalog_dict, make_assignment, make_spec,
@@ -259,8 +260,9 @@ def test_full_flow_receipt_to_inventory(tmp_path):
 
 # E-31 ①: 배치 관측이 없으면 완료·AT_DESTINATION 없음, 예약 유지
 def test_e31_no_placement_no_destination(tmp_path, monkeypatch):
-    evidence = {k: [n for n in v if n != 'placed'] for k, v in scenarios.EVIDENCE.items()}
-    monkeypatch.setattr(scenarios, 'EVIDENCE', evidence)
+    # MockCounterpart가 dev_counterpart 모듈로 옮겨져 그 모듈의 EVIDENCE 표를 바꾼다
+    evidence = {k: [n for n in v if n != 'placed'] for k, v in dev_counterpart.EVIDENCE.items()}
+    monkeypatch.setattr(dev_counterpart, 'EVIDENCE', evidence)
     runtime, intake, mock, _, _ = make_world(tmp_path)
     task_id = receive_and_start(runtime, intake)
     mock.run()

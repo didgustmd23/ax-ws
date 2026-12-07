@@ -8292,7 +8292,7 @@
       <!--같은 모델 안의 강체끼리 충돌을 계산할지 지정한다.-->
       <self_collide>false</self_collide>
     </model>
-    <!--sample_fit_medium_01: C1 ??? ?? ??. ?? XYZ=(-11.2 -5.1 0.102)m, ?? 0.2 ? 0.2 ? 0.2m.-->
+    <!--sample_fit_medium_01: C1 학습용 갈색 상자. 중심 XYZ=(-11.2 -5.1 0.102)m, 크기 0.2 × 0.2 × 0.2m.-->
     <model name="sample_fit_medium_01">
       <!--true=바닥·벽·선반처럼 움직이지 않음, false=중력과 충돌로 움직이는 상자.-->
       <static>false</static>

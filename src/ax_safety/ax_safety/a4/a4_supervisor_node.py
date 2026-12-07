@@ -16,6 +16,7 @@ import rclpy
 from builtin_interfaces.msg import Time
 from rclpy.clock import Clock as RclpyClock, ClockType
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rosgraph_msgs.msg import Clock
 from ax_interfaces.msg import ActuationState, FailureEvent, SafetyState, TimeValidity
 from ax_interfaces.srv import ClearFault, RequestSafeStop
@@ -27,6 +28,7 @@ from ax_safety.a4.a4_supervisor_rules import (
     SupervisorState,
     TimeState,
 )
+from ax_safety.a4.control_anomaly import validate_actuation_observation
 
 
 TIME_STATES = {
@@ -59,6 +61,18 @@ class A4SupervisorNode(Node):
         ttl_s = float(self.declare_parameter("state_ttl_s", 0.5).value)
         max_restarts = int(self.declare_parameter("max_restart_attempts", 0).value)
         ledger_path = str(self.declare_parameter("restart_ledger_path", "").value)
+        required_components_value = self.declare_parameter(
+            "required_supervised_components", ""
+        ).value
+        # launch에서 쉼표로 전달한 문자열과 직접 설정한 문자열 배열을
+        # 모두 같은 tuple로 정규화한다. 빈 값은 감독 대상을 지정하지
+        # 않았다는 뜻이며, 그 경우 A4가 특정 팀원 노드를 추측하지 않는다.
+        if isinstance(required_components_value, str):
+            required_components = tuple(
+                item.strip() for item in required_components_value.split(",") if item.strip()
+            )
+        else:
+            required_components = tuple(required_components_value or ())
         self.auto_request_system_stop = bool(
             self.declare_parameter("request_system_safe_stop", False).value
         )
@@ -66,7 +80,8 @@ class A4SupervisorNode(Node):
         self.clock_monitor = ClockMonitor(window_s, pause_s, min_rtf, max_rtf)
         from ax_safety.a4.a4_supervisor_rules import RestartLedger
         self.rules = SafetySupervisorRules(
-            self.robot_id, max_restarts, RestartLedger(ledger_path), ttl_s
+            self.robot_id, max_restarts, RestartLedger(ledger_path), ttl_s,
+            required_components=required_components,
         )
         self._safe_stop_client = self.create_client(
             RequestSafeStop, "/ax/fleet/safe_stop/request"
@@ -74,16 +89,22 @@ class A4SupervisorNode(Node):
         self._last_safe_stop_request = 0.0
 
         prefix = f"/ax/{self.robot_id}"
-        self.time_pub = self.create_publisher(TimeValidity, "/ax/fleet/time_validity", 10)
+        # STATE 계약을 명시해 재시작 시 최신 상태를 즉시 전달하고 depth를 1로 고정한다.
+        state_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
+        self.time_pub = self.create_publisher(TimeValidity, "/ax/fleet/time_validity", state_qos)
         self.failure_pub = self.create_publisher(
             FailureEvent, f"{prefix}/failures/report", 10
         )
         self.clock_sub = self.create_subscription(Clock, "/clock", self._on_clock, 10)
         self.safety_sub = self.create_subscription(
-            SafetyState, f"{prefix}/safety/state", self._on_safety, 10
+            SafetyState, f"{prefix}/safety/state", self._on_safety, state_qos
         )
         self.actuation_sub = self.create_subscription(
-            ActuationState, f"{prefix}/safety/actuation_state", self._on_actuation, 10
+            ActuationState, f"{prefix}/safety/actuation_state", self._on_actuation, state_qos
         )
         self.clear_srv = self.create_service(
             ClearFault, f"{prefix}/safety/clear_fault", self._on_clear_fault
@@ -97,7 +118,9 @@ class A4SupervisorNode(Node):
     def _wall_now(self) -> float:
         # 시뮬레이션 시계가 멈추거나 역행해도 timeout을 측정해야 하므로
         # 감독기의 경과 시간은 ROS sim time이 아닌 단조 증가 wall clock을 쓴다.
-        return time.monotonic()
+        # ROS sim time은 메시지의 물리 시각에만 사용한다.
+        # 수신 경과·lease·감시 timeout은 suspend 이후에도 누적되는 CLOCK_BOOTTIME으로 측정한다.
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
 
     def _stamp_seconds(self, stamp: Time) -> float:
         value = float(stamp.sec) + float(stamp.nanosec) * 1e-9
@@ -129,9 +152,16 @@ class A4SupervisorNode(Node):
     def _on_actuation(self, message: ActuationState) -> None:
         """Schema 2의 실제 정지 결과를 감독 상태에 반영한다."""
         now = self._wall_now()
-        valid = bool(getattr(message.meta, "valid", False)) and message.robot_id == self.robot_id
+        # 이 검사는 Isolation Forest를 대신하지 않는다. 모델이 학습되기
+        # 전에도 A4가 잘못된 로봇·schema·속도값을 정상 관측으로 사용하지
+        # 않도록, 모델 입력으로 쓰기 전 계약 형식부터 fail-closed로 막는다.
+        verdict = validate_actuation_observation(message, self.robot_id)
+        valid = verdict.valid
         stopped = getattr(message, "state", ActuationState.UNKNOWN) == ActuationState.STOPPED
         self.rules.update_actuation(now, valid, stopped)
+        if not valid:
+            self._raise_fault("SENSOR_INVALID", verdict.reason, now)
+            return
         if self.rules.fault:
             self.rules.confirm_stop(now)
 
@@ -180,6 +210,10 @@ class A4SupervisorNode(Node):
         for name, stream in self.rules.streams.items():
             if name.startswith("process:") and not stream.fresh(now, self.rules.stream_ttl_s):
                 self._raise_fault("PEER_STATE_STALE", f"{name} stale", now)
+        for component in self.rules.missing_required_components(now):
+            # required_supervised_components에 명시된 프로세스가 heartbeat를
+            # 보내지 않으면 SROS2 권한이 있다고 가정하지 않고 감독을 중단한다.
+            self._raise_fault("PEER_STATE_STALE", f"process:{component} missing or stale", now)
         if now - self.last_clock_wall >= self.clock_monitor.pause_s:
             self._raise_fault("TIME_INVALID", "clock topic stale", now)
         if self.rules.fault:
@@ -223,7 +257,13 @@ def main(args=None) -> None:
         rclpy.spin(node)
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        # ROS 2의 SIGINT 처리기가 먼저 context를 종료한 경우에는
+        # finally 블록에서 shutdown()을 다시 호출하면
+        # `rcl_shutdown already called` 예외가 발생한다.
+        # 종료 경로에서 중복 shutdown을 피하되, 정상적인 예외 종료처럼
+        # context가 아직 살아 있는 경우에는 기존 정리 동작을 유지한다.
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

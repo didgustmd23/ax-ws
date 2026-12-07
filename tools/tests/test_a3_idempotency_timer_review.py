@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import test_a3_runtime_authority_ros as operational
+import test_a3_runtime_authority_ledger as operational
 import kim_ros_test_domain as domains
 from ax_task_executor.assignment_monitor import AssignmentMonitor
 from ax_task_executor.runtime_authority import RuntimeAuthority
@@ -110,19 +110,26 @@ class TimerReviewTests(unittest.TestCase):
 class DomainGuardTests(unittest.TestCase):
     """Check isolation setup using mocks; never publish into any ROS domain."""
 
-    def test_missing_range_skips_before_reservation(self):
+    def test_missing_range_uses_recorded_owner_range(self):
+        lock = object()
         with patch.dict(domains.os.environ, {}, clear=True), patch.object(
-                domains.ros_test_domain, 'reserve_domain') as reserve:
-            with self.assertRaises(unittest.SkipTest):
+                domains.ros_test_domain, 'reserve_domain', return_value=(10, lock)) as reserve, \
+                patch.object(domains, 'graph_names', return_value=[]), \
+                patch.object(domains.ros_test_domain, 'release') as release:
+            try:
                 domains.setUpModule()
-            reserve.assert_not_called()
+                reserve.assert_called_once_with(range(10, 20))
+                self.assertEqual(domains.os.environ['ROS_DOMAIN_ID'], '10')
+            finally:
+                domains.tearDownModule()
+            release.assert_called_once_with(lock)
+            self.assertNotIn('ROS_DOMAIN_ID', domains.os.environ)
 
     def test_conflict_releases_lock_without_changing_environment(self):
         lock = object()
         with patch.dict(domains.os.environ, {'AX_KIM_TEST_DOMAINS': '1-2'}, clear=True), \
                 patch.object(domains.ros_test_domain, 'reserve_domain', return_value=(1, lock)), \
-                patch.object(domains.ros_test_domain, 'conflicting_nodes', return_value=['/busy']), \
-                patch.object(domains.ros_test_domain, 'conflicting_services', return_value=[]), \
+                patch.object(domains, 'graph_names', side_effect=[['/busy'], []]), \
                 patch.object(domains.ros_test_domain, 'release') as release:
             with self.assertRaises(AssertionError):
                 domains.setUpModule()
@@ -130,12 +137,24 @@ class DomainGuardTests(unittest.TestCase):
             self.assertNotIn('ROS_DOMAIN_ID', domains.os.environ)
 
     def test_team_and_existing_ranges_are_rejected(self):
-        for configured in ('138-140', '180-219', '0-2'):
+        for configured in ('138-140', '180-219', '0-2', '60-69', '80-89', '90-99', ''):
             with patch.dict(domains.os.environ, {'AX_KIM_TEST_DOMAINS': configured}), \
                     patch.object(domains.ros_test_domain, 'reserve_domain') as reserve:
                 with self.assertRaises(ValueError):
                     domains.setUpModule()
                 reserve.assert_not_called()
+
+    def test_graph_probe_failure_releases_lock_before_any_environment_change(self):
+        # 탐색 실패는 "아무도 없다"가 아니다. 통신을 시작하지 않고 예약을 반환해야 한다.
+        lock = object()
+        with patch.dict(domains.os.environ, {}, clear=True), \
+                patch.object(domains.ros_test_domain, 'reserve_domain', return_value=(10, lock)), \
+                patch.object(domains, 'graph_names', side_effect=RuntimeError('probe failed')), \
+                patch.object(domains.ros_test_domain, 'release') as release:
+            with self.assertRaisesRegex(RuntimeError, 'probe failed'):
+                domains.setUpModule()
+            release.assert_called_once_with(lock)
+            self.assertNotIn('ROS_DOMAIN_ID', domains.os.environ)
 
 
 if __name__ == '__main__':

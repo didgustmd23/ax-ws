@@ -42,6 +42,11 @@ def seconds(stamp):
     return stamp.sec + stamp.nanosec * 1e-9
 
 
+def boottime_seconds():
+    """계약상 상태 수신 경과를 재는 CLOCK_BOOTTIME 초를 반환한다."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
 # 쿼터니언 → yaw
 def yaw_of(q):
     # 역할: 회전 사원수에서 평면 방향각을 구합니다.
@@ -72,8 +77,8 @@ class CorridorObserver(Node):
         regions_file = self.declare_parameter('regions_file', '').value
         description_config = self.declare_parameter('description_config_dir', '').value
         margin = float(self.declare_parameter('outline_margin_m', 0.0).value)
-        # B2 채택 지도 revision 2와 맞춘다. 옛 revision의 명시적 입력은 영역 판정에서 계속 차단한다.
-        self.map_revision = int(self.declare_parameter('map_revision', 2).value)
+        # B2 채택 지도 revision 3와 맞춘다. 번호 일치는 운영 승인·TF 정합 검증을 대신하지 않는다.
+        self.map_revision = int(self.declare_parameter('map_revision', 3).value)
         rate = float(self.declare_parameter('publish_rate_hz', 5.0).value)
         self.max_pose_age_s = float(self.declare_parameter('max_pose_age_s', 1.0).value)
         self.future_tolerance_s = float(self.declare_parameter('future_tolerance_s', 1.0).value)
@@ -155,7 +160,7 @@ class CorridorObserver(Node):
         if (not session or revision == 0 or
                 (session != self.health_session and (not message.meta.valid or not sample_fresh))):
             self.health = message
-            self.health_received = time.monotonic()
+            self.health_received = boottime_seconds()
             return
         if session == self.health_session and revision < self.health_revision:
             return
@@ -166,7 +171,7 @@ class CorridorObserver(Node):
 
         self.health_session, self.health_revision = session, revision
         self.health = message
-        self.health_received = time.monotonic()
+        self.health_received = boottime_seconds()
 
     # 현재 health가 위치 판정에 쓸 수 있는지를 (사유, degraded)로 돌려준다. 사유가 있으면 모든 통로 UNKNOWN이다.
     # - OK: 이전과 같다(std 비유한·음수만 거절).
@@ -185,7 +190,7 @@ class CorridorObserver(Node):
 
         sample = seconds(message.meta.header.stamp)
         sample_age = now - sample
-        silence = time.monotonic() - self.health_received
+        silence = boottime_seconds() - self.health_received
         fresh = (math.isfinite(now) and now > 0.0 and sample > 0.0
                  and -self.future_tolerance_s <= sample_age <= self.health_timeout_s)
         if not fresh or silence > self.health_timeout_s:

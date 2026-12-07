@@ -3,16 +3,23 @@
 순서: 평가 → 원장 기록(상태·의도) → 반영 → 실행 ID별 goal UUID 예약 기록 → 포트 전송.
 원장 기록이 실패하면 반영·전송하지 않고 이 runtime을 고장 상태로 두어 새 명령을 막는다.
 예약 뒤 중단·응답 실종은 미확정으로 남고 자동 재전송하지 않는다.
+
+관측·Tick 판정 축약: 관측 사건(ObservationReceived)과 주기 사건(Tick)의 판정이 효과 없음·내용 보기
+(content_view, last_sim_time_s 제외) 동일·evidence_used 불변이면 원장에 쓰지 않고 메모리에만 반영한다
+(revision 유지). live A4 정지 관측(20 Hz)·주기 Tick마다 상태 전체를 쓰면 사건 이력(작업별 500건)이
+밀려나기 때문이다. 다른 사건 종류는 대상이 아니다.
+관측 버퍼는 원래 복원 때 버리는 값이고, 생략한 판정의 사유는 횟수만 메모리에 세고 처음 한 번 notes에 남긴다.
 """
 import time
-from dataclasses import asdict, is_dataclass
+from collections import Counter
+from dataclasses import asdict, is_dataclass, replace
 
 from . import group_model as gm
 from .group_events import (
-    Decision, DispatchFailed, DispatchReserved, DispatchSent, GoalResponse, StepResult,
-    StoreFault,
+    Decision, DispatchFailed, DispatchReserved, DispatchSent, GoalResponse, ObservationReceived,
+    StepResult, StoreFault, Tick,
 )
-from .group_machine import mark_lock_reserved, restore_state
+from .group_machine import EngineLimits, content_view, mark_lock_reserved, restore_state
 from .ports import PortError
 from .registry import GroupRegistry
 from .task_store import DispatchAlreadyReserved, StoreError
@@ -57,23 +64,53 @@ def check_store_mode(states, mode, live_kinds):
                                f'!= {mode}{list(live_kinds)}')
 
 
+# 원장 작업의 지도 revision이 runtime 카탈로그와 같은지. 다르면 STORE_MAP_REVISION_MISMATCH로 거부한다.
+# 종료 작업도 포함한다(지도 revision이 바뀌면 새 원장으로 시작한다). 원장을 버리거나 고치지 않는다
+def check_store_map_revision(states, map_revision):
+    for state in states:
+        if state.spec.map_revision != map_revision:
+            raise gm.SpecError('STORE_MAP_REVISION_MISMATCH',
+                               f'{state.spec.task_id}: {state.spec.map_revision} != {map_revision}')
+
+
+# 원장 쓰기를 생략할 수 있는 사건 종류(관측·주기)
+SKIPPABLE_EVENTS = (ObservationReceived, Tick)
+
+
+# 원장 쓰기를 생략해도 되는 판정인지: 관측·Tick 사건이고, 효과가 없고, 내용 보기와 근거 요약이 같다
+def observation_only(previous, event, decision):
+    if not isinstance(event, SKIPPABLE_EVENTS) or decision.effects:
+        return False
+
+    after = decision.next_state
+
+    return (content_view(after) == content_view(previous)
+            and after.evidence_used == previous.evidence_used)
+
+
 class GroupRuntime:
     """작업 모음 하나의 실행 결합. ports는 {'LOCAL_TASK': 포트, 'NAVIGATION': 포트}."""
 
-    # 원장에서 상태를 복원하고(새 명령 차단) 포트·시계를 연결한다. 원장 작업의 모드·live 허용 종류가
-    # 이 runtime과 다르면 아무것도 쓰지 않고 거부한다(모의 원장을 혼합 모드로 열지 않는다)
+    # 원장에서 상태를 복원하고(새 명령 차단) 포트·시계를 연결한다. 원장 작업의 모드·live 허용 종류·
+    # 지도 revision이 이 runtime과 다르면 아무것도 쓰지 않고 거부한다(모의 원장을 혼합 모드로,
+    # 이전 지도 revision 원장을 새 카탈로그로 열지 않는다)
     def __init__(self, store, ports, clock, map_revision, locations,
-                 mode=gm.MODE_DEVELOPMENT_MOCK, max_tasks=64, live_kinds=()):
+                 mode=gm.MODE_DEVELOPMENT_MOCK, max_tasks=64, live_kinds=(),
+                 limits=EngineLimits()):
         self.store = store
         self.ports = ports
         self.clock = clock
         self.registry = GroupRegistry(map_revision, locations, max_tasks=max_tasks, mode=mode,
-                                      live_kinds=live_kinds)
+                                      live_kinds=live_kinds, limits=limits)
         self.fault = None
         self.notes = []
+        # 관측·Tick 판정 축약으로 원장 쓰기를 생략한 횟수와 그 판정 사유별 횟수((작업, 사유) → 횟수)
+        self.skipped_observation_writes = 0
+        self.skipped_observation_reasons = Counter()
 
         states = store.load_states()
         check_store_mode(states, self.registry.mode, self.registry.live_kinds)
+        check_store_map_revision(states, self.registry.map_revision)
 
         # 복원 상태(관측 폐기·진행 중 단계 미확정·RESTORED_UNRECONCILED)를 먼저 원장에 남긴다
         for state in states:
@@ -118,6 +155,9 @@ class GroupRuntime:
         previous = self.registry.states[task_id]
         decision = self.registry.evaluate(task_id, event, now)
 
+        if observation_only(previous, event, decision):
+            return self._commit_without_store(task_id, previous, decision)
+
         try:
             self.store.record_decision(task_id, previous.revision, decision,
                                        type(event).__name__, _payload(event))
@@ -132,6 +172,21 @@ class GroupRuntime:
             self._execute(task_id, intent)
 
         return decision
+
+    # 원장에 쓰지 않는 관측·Tick 판정: 메모리에만 반영하고 revision은 원장 값(직전 값)을 유지한다.
+    # 다음에 원장에 쓰는 판정의 expected_revision이 원장과 맞아야 하기 때문이다
+    def _commit_without_store(self, task_id, previous, decision):
+        state = replace(decision.next_state, revision=previous.revision)
+        self.registry.commit(task_id, state)
+        self.skipped_observation_writes += 1
+
+        for reason in decision.reasons:
+            key = (task_id, reason)
+            if not self.skipped_observation_reasons[key]:
+                self.notes.append(('OBSERVATION_REASON_NOT_STORED', task_id, reason))
+            self.skipped_observation_reasons[key] += 1
+
+        return Decision(state, (), decision.reasons)
 
     # 결과·수락 사건은 실행 기록 표에도 남긴다(goal UUID 결합 근거)
     def _record_result(self, event, decision):

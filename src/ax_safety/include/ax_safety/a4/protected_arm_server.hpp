@@ -50,7 +50,9 @@ private:
 
   bool verify_trajectory(const Action::Goal &goal, std::string &why) const;
   // SafetyState와 ActuationState가 같은 로봇·schema·session·시간 창을 만족하는지 확인한다.
-  bool safety_ready() const;
+  // 안전 게이트를 통과하지 못한 구체적인 이유를 호출자에게 전달한다.
+  // 반환값의 의미와 fail-closed 조건은 기존과 같고, 진단 문자열만 추가한다.
+  bool safety_ready(std::string *why = nullptr) const;
   bool actual_stop_confirmed() const;
   // A3 CheckCommandLease에 ACCEPT/CONTINUE 권한 확인을 요청한다.
   void ask_lease(uint8_t phase);
@@ -80,10 +82,16 @@ private:
   double safety_stamp_{0.0};
   std::unordered_set<std::string> retired_safety_sessions_;
   std::unordered_set<std::string> retired_actuation_sessions_;
-  std::chrono::steady_clock::time_point safety_received_{}, actuation_received_{}, request_start_{},
-      continue_start_{}, last_renew_{}, permission_deadline_{}, joints_received_{},
-      stop_confirm_start_{};
-  std::optional<std::chrono::steady_clock::time_point> stable_stop_since_;
+  // ROS sim time은 메시지 stamp와 정지 유지 판정에만 사용한다.
+  // 수신 만료·lease·취소 대기·정지 확인 제한은 CLOCK_BOOTTIME 초로 측정한다.
+  double safety_received_{0.0}, actuation_received_{0.0}, request_start_{0.0},
+      continue_start_{0.0}, last_renew_{0.0}, permission_deadline_{0.0}, joints_received_{0.0},
+      stop_confirm_start_{0.0};
+  // 실제 정지 유지시간은 D-06에 따라 ROS sim time으로 계산한다.
+  // 수신 timeout·lease timeout은 CLOCK_BOOTTIME으로 측정해 통신 장애를
+  // 무한정 기다리지 않도록 하고, 두 시간 기준을 한 변수에 섞지 않는다.
+  double stop_confirm_sim_start_{0.0};
+  std::optional<double> stable_stop_since_sim_;
   // lease 응답과 A2 action future를 비동기로 기다리기 위한 실행 단계이다.
   enum class Phase {IDLE, WAIT_ACCEPT, WAIT_CONTROLLER, EXECUTING, WAIT_STOP_CONFIRM};
   Phase phase_{Phase::IDLE};
@@ -99,6 +107,10 @@ private:
   std::shared_ptr<Handle> active_;
   std::shared_ptr<const Action::Goal> current_;
   ControllerHandle::SharedPtr controller_goal_;
+  // 컨트롤러 result가 이미 도착한 뒤에는 해당 Goal이 terminal 상태다.
+  // terminal Goal에 다시 cancel을 보내면 UnknownGoalHandleError가 발생할 수 있으므로
+  // finish()에서 취소 가능 여부를 보수적으로 판단하기 위한 상태 플래그다.
+  bool controller_goal_terminal_{false};
   rclcpp::Client<Lease>::SharedFuture lease_future_;
   std::shared_future<ControllerHandle::SharedPtr> controller_future_;
   std::shared_future<ControllerHandle::WrappedResult> result_future_;

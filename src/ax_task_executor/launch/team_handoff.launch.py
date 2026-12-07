@@ -73,6 +73,6 @@ def generate_launch_description():
         DeclareLaunchArgument('corridor_database', default_value=''),
         DeclareLaunchArgument('fleet_tasks_topic', default_value=OPERATIONAL_TASK_TOPIC),
         # B2 채택 지도와 B3 영역의 번호를 맞춘다. 운영 영역 승인이나 배정을 대신 허용하지 않는다.
-        DeclareLaunchArgument('map_revision', default_value='2'),
+        DeclareLaunchArgument('map_revision', default_value='3'),
         OpaqueFunction(function=setup_nodes),
     ])

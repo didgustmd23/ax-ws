@@ -7,9 +7,10 @@
 - 접근 구역: 각 통로 양 입구 바깥에 통로 폭과 같은 폭, 깊이 APPROACH_DEPTH_M(개발값)으로 둔다.
 - 작업대: source_pickup_zone·destination_unload_zone 모델의 바닥 표시 상자.
 - 대기 지점: 개발용 제안 사각형. 접근 구역·통로·작업대·충돌 형상과 떨어져 있어야 한다(시험에서 확인).
-- world→map: 채택 지도 revision 2의 검증용 초기값 (−6.8, 0, 0). 운영 정합 승인은 별도다.
+- world→map: 채택 지도 revision 3의 검증용 초기값 (−6.8, 0, 0). 운영 정합 승인은 별도다.
 """
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -23,18 +24,40 @@ WORLD = ROOT / 'src/ax_description/worlds/planned/ax_warehouse.world'
 OUTPUT = ROOT / 'src/ax_environment/config/ax_warehouse_regions.json'
 MAP_README = 'src/ax_localization/maps/ax_warehouse/README.md'
 
-# revision 2도 초기 변환은 같다. 최적 정합값이나 지도 이미지 원점을 영역 좌표에 대신 넣지 않는다.
+# revision 3의 초기 변환은 같지만 최적 정합과 약 5.7cm 차이가 있어 실제 TF 검증은 별도다.
+# 번호만 자동 추종하거나 최적 정합값/지도 이미지 원점을 영역 좌표로 대신 사용하지 않는다.
 T_WORLD_MAP = (-6.8, 0.0, 0.0)
-MAP_REVISION = 2
+MAP_REVISION = 3
 
 
-def check_map_basis():
-    """B2 지도가 다시 바뀌면 오래된 B3 좌표를 새 지도용으로 조용히 생성하지 않습니다."""
+def check_map_basis(world=None):
+    """지도 작성 기록과 현재 적용 월드를 각각 확인하고 미등록 월드는 거절합니다."""
     directory = ROOT / 'src/ax_localization/maps/ax_warehouse'
     info = yaml.safe_load((directory / 'map_info.yaml').read_text(encoding='utf-8'))
     applicable = yaml.safe_load((directory / 'applicable_worlds.yaml').read_text(encoding='utf-8'))
     if info['map_revision'] != MAP_REVISION or applicable['map_revision'] != MAP_REVISION:
         raise ValueError('B2 채택 지도 revision 변경: B3 영역 근거를 재검증하세요.')
+    # map_info는 지도를 만든 당시의 기록이다. 현재 파일의 주석까지 같아야 하는 것은 아니다.
+    # 대신 B2가 선언한 작성 해시·커밋과 현재 적용 해시를 따로 연결해야 한다.
+    name = 'planned/ax_warehouse.world'
+    authored = applicable.get('authored_world') or {}
+    authored_digest = info['world']['world_sha256']
+    authored_commit = info.get('code', {}).get('git_commit')
+    authored_ok = (
+        info['world'].get('launch_name') == name
+        and authored.get('launch_name') == name
+        and authored.get('source') == 'src/ax_description/worlds/' + name
+        and authored.get('sha256') == authored_digest
+        and bool(authored_commit)
+        and any(row.get('source_commit') == authored_commit
+                and row.get('sha256') == authored_digest and row.get('launch_name') == name
+                for row in applicable['applicable_worlds']))
+    digest = hashlib.sha256(Path(world or WORLD).read_bytes()).hexdigest()
+    current = [row for row in applicable['applicable_worlds']
+               if row.get('launch_name') == name and not row.get('source_commit')]
+    # pending_worlds나 과거 커밋 항목은 현재 적용 승인이 아니다. 정확히 한 현재 항목만 허용한다.
+    if not authored_ok or len(current) != 1 or current[0].get('sha256') != digest:
+        raise ValueError('B2 채택 월드 해시 변경: B3 영역 근거를 재검증하세요.')
     initial = info['T_world_map']['initial']
     if not all(math.isclose(value, initial[key], rel_tol=0, abs_tol=1e-6)
                for value, key in zip(T_WORLD_MAP, ('x_m', 'y_m', 'yaw_rad'))):
@@ -114,9 +137,10 @@ def region(region_id, kind, world_bounds, basis, **extra):
 
 
 # 전체 영역 파일 내용을 만든다.
-def build(world=WORLD):
+def build(world=None):
     # 지도 번호만 올려 통과시키지 않고, 기존 경계의 기준 변환도 현재 B2 근거와 대조한다.
-    check_map_basis()
+    world = Path(world or WORLD)
+    check_map_basis(world)
     boxes = model_boxes(world)
     regions = []
 

@@ -598,6 +598,14 @@ class TaskStore:
 
         return [dict(zip(names, row)) for row in cursor.fetchall()]
 
+    # 진단 노트(작업 상태를 바꾸지 않는 사건 1행). live 연결의 재대조·정지 진단 기록용.
+    # 사건 kind는 'Note', payload는 {'code': 코드, 'detail': 사전}이며 작업별 사건 상한을 함께 따른다
+    def record_note(self, task_id, code, detail):
+        with self._tx():
+            if not self.db.execute('SELECT 1 FROM tasks WHERE task_id=?', (task_id,)).fetchone():
+                raise StoreConflict(f'없는 작업의 노트: {task_id}')
+            self._append_event(task_id, 'Note', {'code': code, 'detail': detail})
+
     # 작업의 사건 기록
     def events(self, task_id):
         return [(kind, json.loads(payload)) for kind, payload in self.db.execute(

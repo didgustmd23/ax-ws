@@ -58,6 +58,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/RobotTaskStatus.msg"
   "msg/SafetyState.msg"
   "msg/StateMeta.msg"
+  "msg/SurfaceGeometry.msg"
+  "msg/SurfaceObservation.msg"
   "msg/TimeValidity.msg"
   "msg/ToolHoldState.msg"
   "srv/CheckCommandLease.srv"

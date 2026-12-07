@@ -25,10 +25,10 @@ class WaitingLocationTest(unittest.TestCase):
         stop = Record(robot_role='TRANSPORTER', pose=Record(header=Record(frame_id='map'), pose=self.pose),
                       position_tolerance_m=.1, yaw_tolerance_rad=.1)
         self.location = Record(location_id='wait_src', purpose='WAIT', state=1, AVAILABLE=1,
-                               reservation_id='', location_revision=1, map_revision=2, stop_poses=[stop])
+                               reservation_id='', location_revision=1, map_revision=3, stop_poses=[stop])
 
     def goal(self):
-        return waiting_goal(self.location, map_revision=2, location_revision=1,
+        return waiting_goal(self.location, map_revision=3, location_revision=1,
                             role='TRANSPORTER', regions=self.regions, footprint=self.footprint)
 
     def test_map_catalog_requires_explicit_approval(self):

@@ -113,7 +113,7 @@ class AssignmentPublisher(Node):
     def __init__(self):
         super().__init__(
             "d4_assignment_publisher",
-            parameter_overrides=[Parameter("use_sim_time", value=True)],
+            parameter_overrides=[Parameter(name="use_sim_time", value=True)],
         )
         # 상태 입력과 응답 만료는 기존 D2/D4 계약의 기본 토픽과 시간을 사용합니다.
         topic = self.declare_parameter("tasks_topic", "/ax/fleet/tasks").value

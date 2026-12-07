@@ -1,7 +1,9 @@
 """A3가 실제 관절 피드백으로 후퇴 자세와 연속 정지를 함께 확인한다."""
 
 from dataclasses import dataclass
+import json
 import math
+from pathlib import Path
 import threading
 
 
@@ -105,3 +107,19 @@ class ArmRetractionObserver:
         self.since = self.last_stamp = self.received = None
         self.evidence = RetractionEvidence('UNKNOWN', reason)
         return self.evidence
+
+
+def load_retraction_profiles(path, robots):
+    profiles = json.loads(Path(path).read_text(encoding='utf-8'))
+    if not isinstance(profiles, dict) or not profiles or not set(profiles) <= set(robots):
+        raise ValueError('arm profiles must be keyed by configured robot IDs')
+    verified = {}
+    for robot, profile in profiles.items():
+        if (not isinstance(profile, dict) or profile.get('approved') is not True
+                or not isinstance(profile.get('names'), list)
+                or not isinstance(profile.get('positions'), list)):
+            raise ValueError(f'approved retraction profile required for {robot}')
+        observer = ArmRetractionObserver(profile['names'], profile['positions'], True,
+                                         profile.get('tolerance', 0.02))
+        verified[robot] = observer
+    return verified

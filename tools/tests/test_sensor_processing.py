@@ -37,12 +37,32 @@ def images(values):
 class Publisher:
     def __init__(self):
         self.messages = []
+        self.subscribers = 1
+
+    def get_subscription_count(self):
+        return self.subscribers
 
     def publish(self, message):
         self.messages.append(message)
 
 
 class SensorProcessingTests(unittest.TestCase):
+    def test_depth_cleanup_preserves_big_endian_stride_header_and_input(self):
+        raw = np.asarray([1.5, 10.], dtype='>f4').tobytes() + b'pad!'
+        message = Image(height=1, width=2, encoding='32FC1', is_bigendian=1,
+                        step=12, data=raw)
+        message.header.frame_id = 'robot_1/front_rgbd_optical_frame'
+        message.header.stamp.sec = 2
+        cleaned = sensor.cleaned_depth(message, .05, 5.)
+        self.assertEqual(bytes(message.data), raw)
+        self.assertEqual(cleaned.header, message.header)
+        self.assertEqual((cleaned.step, cleaned.is_bigendian), (12, 1))
+        result = bytes(cleaned.data)
+        self.assertEqual(result[8:], b'pad!')
+        values = np.frombuffer(result, dtype='>f4', count=2)
+        self.assertEqual(values[0], 1.5)
+        self.assertTrue(np.isnan(values[1]))
+
     def test_receive_timeout_counts_suspend_with_frozen_ros_and_monotonic_clocks(self):
         from diagnostic_msgs.msg import DiagnosticStatus
         node, receive, _ = self.receiver()
@@ -327,6 +347,24 @@ class SensorProcessingTests(unittest.TestCase):
             self.assertEqual(node.health[name + '/depth_valid']['valid_depth_fraction'], fraction)
             self.assertEqual(node.outputs[name, 'points'].messages[-1].is_dense, fraction == 1.)
         self.assertEqual(len(node.outputs[name, 'points'].messages), 3)
+
+        node.outputs[name, 'points'].subscribers = 0
+        depth, rgb, info = images([1., 2.])
+        with patch.object(sensor, 'optical_cloud') as make_cloud:
+            for key, message in (('image', rgb), ('depth_image', depth), ('camera_info', info)):
+                sensor.SensorProcessing.rgbd(node, name, key, message)
+            make_cloud.assert_not_called()
+        self.assertEqual(len(node.outputs[name, 'points'].messages), 3)
+        self.assertEqual(len(node.outputs[name, 'depth_image'].messages), 4)
+        self.assertTrue(node.health[name + '/depth_valid']['ok'])
+        for publisher in node.outputs.values():
+            publisher.subscribers = 0
+        depth, rgb, info = images([1., float('nan')])
+        with patch.object(sensor, 'cleaned_depth', side_effect=AssertionError('no depth consumers')):
+            for key, message in (('image', rgb), ('depth_image', depth), ('camera_info', info)):
+                sensor.SensorProcessing.rgbd(node, name, key, message)
+        self.assertEqual(len(node.outputs[name, 'depth_image'].messages), 4)
+        self.assertEqual(node.health[name + '/depth_valid']['valid_depth_fraction'], 0.5)
 
 
 if __name__ == '__main__':

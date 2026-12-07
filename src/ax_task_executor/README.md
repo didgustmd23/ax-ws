@@ -517,11 +517,33 @@ ros2 run ax_task_executor lease_check --ros-args -p robot_id:=robot_1           
 
 | 운영 작업 종류 | 현재 | 연결할 하위 대상(예정) |
 |---|---|---|
-| `LOCK_HANDOFF`·`UNLOCK_HANDOFF` | 미구현(Goal 거절) | 인계 잠금 상태(`transfer_state`)·A4 차단 조건, D4 heartbeat |
-| `PICK_AND_STOW`·`UNLOAD_AND_PLACE` | 미구현(Goal 거절) | C4 `ManipulateObject`(`/ax/<robot_id>/manipulation/execute`) + lease 요청·발급·철회 Topic, 적재 확인 |
+| `LOCK_HANDOFF` | 조건부 확인 구현(`enable_handoff_checks=true`) | 현재 D2 인계·D4 배정과 실제 A4 STOPPED·HANDOFF_LOCK 확인 |
+| `UNLOCK_HANDOFF` | 조건부 해제 전 확인 구현(`enable_handoff_checks=true`) | A4 정차·잠금과 조작 측 후퇴·해제, 운송 측 현재 적재와 같은 인계의 확인 이력 |
+| `PICK_AND_STOW`·`UNLOAD_AND_PLACE` | A3 조건부 실행 경로 구현. 기본 비활성(`enable_pick_and_place=false`) | C4 `ManipulateObject`(`/ax/<robot_id>/manipulation/execute`), lease, 물체별 보유·해제 관측 |
 | `RETRACT_ARM` | 조건부 구현. 기본 비활성(`enable_retract_arm=false`), 아래 2026-12-06 절 참고 | A4 `ProtectedArmTrajectory`(`/ax/<robot_id>/arm/execute_trajectory`, `AUTH_A3_LOCAL_TASK`), `joint_states`로 완료 확인 |
-| `CONFIRM_LOAD` | 모의(시험 입력) | 실제 적재 판정(`load/state`) |
+| `CONFIRM_LOAD` | 조건부 STOWED·EMPTY 확인 구현. 기본은 기존 모의 실행 | 최신 유효 `load/state` 및 자기 A4 정차·잠금 확인 |
 | 배정 확인 | A3 요청·응답 대조·주기 확인·만료 및 오류 무효화 구현. D4 실제 응답은 미구현 | D4 `assignment_check/request·response` heartbeat |
+
+`team_handoff.launch.py enable_pick_and_place:=true`로 AX1의 실행 경로를 열 수 있다.
+신선한 D2 인계 상태, D4 배정 확인, PICK·PLACE 실행 ID에 위임된 예산이 모두 필요하다.
+A3는 각 하위 실행을 원장에 기록하고 C4에 전달한다. C4 성공과 새 보유 상태를 확인해야
+다음 단계로 진행하며, PLACE 뒤 해제 상태를 확인해야 A3가 성공을 보고한다.
+이 작업 결과는 A3 조작 완료를 뜻한다. 전체 운반 완료에는 D2의 실제 작업 연결,
+운송 로봇의 적재 확인과 인계 잠금·해제, 실제 팔 후퇴 증거가 필요하다.
+
+Gazebo의 AX2 적재 시험에서는 `sim_cargo_geometry_file:=<JSON>`을 지정한다. 파일은
+정확한 Gazebo 모델 이름을 충돌 상자의 XYZ 길이(m)에 매핑한다. 예를 들어
+`{"sample_fit_medium_01":[0.2,0.2,0.2]}`를 사용한다. D2 작업 목록의 지정 물체가
+적재판에 접촉하고, Gazebo 자세와 `cargo_link` 변환으로 계산한 상자가 적재 영역 안에
+있을 때 `/ax/<robot_id>/load/state`에 `STOWED`를 발행한다. 증거가 없으면
+`UNKNOWN`을 발행한다. `sim_complete_cargo_geometry:=true`는 시험 월드의 전체 이동 가능
+화물이 파일에 들어 있을 때 지정한다. 이 조건에서는 모든 상자의 최신 위치가 적재 영역
+바깥이면 Gazebo 위치를 근거로 `EMPTY`를 발행한다. 접촉 메시지 중단으로 비움을 판정하지 않는다.
+
+`arm_retraction_profiles_file:=<JSON>`에는 승인된 로봇별 `names`, `positions`,
+`approved: true`와 선택 `tolerance`를 지정한다. 같은 파일을 D2에 넘기면 두 노드가
+동일한 관절 목표와 유효성 조건을 사용한다. 해제 확인 결과를 받아 `transfer_state`를
+변경하는 주체는 D2다.
 
 테스트 내 **모의 D4는 구현되어 있다**(`tools/tests/test_a3_d4_handoff_ros.py`).
 A3 요청에 모의 응답을 보내 배정 확인·응답 단절·만료 경로를 검사하며, D4 실제 원장 응답을 대신하지 않는다.

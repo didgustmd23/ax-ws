@@ -21,12 +21,14 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from threading import Lock
 import time
+from types import SimpleNamespace
 import unittest
 
 import rclpy
 from ament_index_python.packages import get_package_prefix, get_package_share_directory
-from ax_interfaces.msg import GroupTaskList
+from ax_interfaces.msg import GroupTaskList, LoadState, ToolHoldState
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -42,6 +44,119 @@ STATE_QOS = QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
 TASK_COMPLETED = 4
 OUTPUT_TAIL_LINES = 40
 _domain_state = None
+
+
+def test_real_cargo_observation_is_bound_to_the_assigned_transporter_and_object():
+    from ax_fleet_manager.live_node import LiveDevNode
+
+    seen = []
+    states = [
+        SimpleNamespace(spec=SimpleNamespace(task_id='test-1', object_id='box'),
+                        assignment=SimpleNamespace(transporter_robot_id='robot_2')),
+        SimpleNamespace(spec=SimpleNamespace(task_id='test-2', object_id='other'),
+                        assignment=SimpleNamespace(transporter_robot_id='robot_4')),
+    ]
+    runtime = SimpleNamespace(states=lambda: states,
+                              handle=lambda task, event: seen.append((task, event.observation)))
+    message = LoadState(robot_id='robot_2', object_id='box', state=LoadState.STOWED,
+                        source=LoadState.SOURCE_COMBINED, contact=True, in_zone=True)
+    meta = message.meta
+    meta.schema_version, meta.revision = 1, 10
+    meta.source_id, meta.source_session_id = 'a3_sim_cargo_load', 'cargo-test-session'
+    meta.valid, meta.header.stamp.sec = True, 20
+    node = SimpleNamespace(runtime=runtime)
+    LiveDevNode._on_load(node, 'robot_2', message)
+    assert len(seen) == 1 and seen[0][0] == 'test-1'
+    assert seen[0][1].valid and seen[0][1].provenance == 'LIVE'
+
+    message.object_id = 'other'
+    LiveDevNode._on_load(node, 'robot_2', message)
+    assert not seen[-1][1].valid
+
+    meta.source_id = 'a3_mock'
+    LiveDevNode._on_load(node, 'robot_2', message)
+    assert len(seen) == 2
+
+
+def test_real_hold_observation_excludes_mock_proof_and_other_robots():
+    from ax_fleet_manager.live_node import LiveDevNode
+
+    seen = []
+    state = SimpleNamespace(spec=SimpleNamespace(task_id='test-1'),
+                            assignment=SimpleNamespace(manipulator_robot_id='robot_1'))
+    runtime = SimpleNamespace(states=lambda: [state],
+                              handle=lambda task, event: seen.append((task, event.observation)))
+    node = SimpleNamespace(runtime=runtime)
+    message = ToolHoldState(robot_id='robot_1', object_id='box', state=ToolHoldState.RELEASED,
+                            evidence='ATTACH_STATE')
+    meta = message.meta
+    meta.source_id, meta.source_session_id = 'c4_manipulate_object_server', 'c4-test'
+    meta.schema_version, meta.revision, meta.valid = 1, 3, True
+    meta.header.stamp.sec = 20
+    LiveDevNode._on_hold(node, 'robot_3', message)
+    assert not seen
+    LiveDevNode._on_hold(node, 'robot_1', message)
+    assert len(seen) == 1 and seen[0][0] == 'test-1'
+    assert seen[0][1].valid and seen[0][1].provenance == 'LIVE'
+    message.evidence = 'MOCK_ATTACH_STATE'
+    LiveDevNode._on_hold(node, 'robot_1', message)
+    assert len(seen) == 1
+
+
+def test_placement_requires_fresh_stationary_pose_inside_registered_bounds():
+    from ax_fleet_manager.group_model import ClockSnapshot
+    from ax_fleet_manager.sim_placement import SimPlacement
+
+    observer = SimPlacement.__new__(SimPlacement)
+    observer.lock, observer.session = Lock(), 'placement-test'
+    observer.windows, observer.last_ros = {}, 0.
+    observer.locations = {'drop': [[0., 1.], [0., 1.], [0., 1.]]}
+    spec = SimpleNamespace(task_id='task', task_revision=1, destination_location_id='drop',
+                           object_id='box')
+    assignment = SimpleNamespace(assignment_generation=1, manipulator_robot_id='robot_1')
+    state = SimpleNamespace(spec=spec, assignment=assignment, task_state='RUNNING')
+    seen = []
+    runtime = SimpleNamespace(states=lambda: [state],
+                              handle=lambda _, event: seen.append(event.observation))
+    for step in range(4):
+        sim = 1. + step * 0.2
+        observer.sample = (sim, time.monotonic(), {'box': (0.5, 0.5, 0.5)})
+        observer.publish(runtime, ClockSnapshot(10., sim))
+    assert [obs.valid for obs in seen] == [False, False, False, True]
+    observer.sample = (1.8, time.monotonic(), {'box': (1.1, 0.5, 0.5)})
+    observer.publish(runtime, ClockSnapshot(10.2, 1.8))
+    assert not seen[-1].valid
+
+
+def test_live_arm_evidence_uses_joint_window_and_expires():
+    from ax_fleet_manager.group_model import ClockSnapshot
+    from ax_fleet_manager.live_node import LiveDevNode
+    from ax_task_executor.arm_retraction import ArmRetractionObserver
+    from sensor_msgs.msg import JointState
+
+    robot = 'robot_1'
+    proof = ArmRetractionObserver(['joint'], [0.5], True)
+    seen = []
+    task = SimpleNamespace(task_state='RUNNING', spec=SimpleNamespace(task_id='task'),
+                           assignment=SimpleNamespace(manipulator_robot_id=robot))
+    runtime = SimpleNamespace(states=lambda: [task],
+                              handle=lambda _, event: seen.append(event.observation))
+    now = [1.]
+    node = SimpleNamespace(runtime=runtime, arm_proofs={robot: proof},
+                           arm_status={}, arm_sessions={robot: 'arm-profile-test'},
+                           _engine_clock=lambda: ClockSnapshot(time.monotonic(), now[0]))
+    joint = JointState(name=['joint'], position=[0.5], velocity=[0.0])
+    for index in range(4):
+        now[0] = 1. + index * 0.2
+        joint.header.stamp.sec = 1
+        joint.header.stamp.nanosec = index * 200_000_000
+        proof.update(joint, now[0], time.monotonic())
+        LiveDevNode._publish_arm_observations(node)
+    assert seen[-1].valid and seen[-1].value == 1
+    assert not seen[0].valid
+    now[0] = 2.
+    LiveDevNode._publish_arm_observations(node)
+    assert not seen[-1].valid
 
 
 # 모듈 domain 예약과 빈 domain 확인
@@ -361,7 +476,12 @@ class D2LiveNodeRosTest(unittest.TestCase):
                        for r in ('robot_1', 'robot_2'))
 
         self.wait_for(active, 60.0, 'robot_1·2 D1 ACTIVE')
-        self.assertEqual(self.stop(live), 0, self.tails())
+        if os.environ.get('AX_TEST_D2_KILL_BEFORE_RESTART') == 'true':
+            live.stopped = True
+            live.kill()
+            self.assertEqual(live.wait(timeout=10), -signal.SIGKILL)
+        else:
+            self.assertEqual(self.stop(live), 0, self.tails())
         status = self.fake_status(fakes)
         self.assertEqual((status['robot_1']['goals'], status['robot_2']['goals']), (1, 1))
 
@@ -407,6 +527,13 @@ class D2LiveNodeRosTest(unittest.TestCase):
         self.assertEqual((status['robot_1']['goals'], status['robot_2']['goals']), (1, 1))
         self.assertEqual(self.stop(live), 0, self.tails())
         self.stop(fakes)
+        for path in (self.store, *(self.d1_dir / f'{robot}.sqlite' for robot in ROBOTS)):
+            db = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
+            try:
+                self.assertEqual(db.execute('PRAGMA journal_mode').fetchone()[0], 'wal')
+                self.assertEqual(db.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
+            finally:
+                db.close()
         self.keep_stats(live, 'restart_timeout')
 
     # 5. 재시작(Nav2도 재시작해 goal 없음): GetResult 응답은 오지만 원장 불변 → INCONCLUSIVE 3회 → GAVE_UP

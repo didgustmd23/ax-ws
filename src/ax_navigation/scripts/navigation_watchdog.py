@@ -6,11 +6,17 @@ class InputWatchdog:
     # D-05 health lifetime; scan lifetime matches existing D1 costmap setting.
     LIMITS = {'localization': 1.0, 'front': .5, 'rear': .5}
 
-    def __init__(self):
+    def __init__(self, *, scan_receive_timeout_s=.5):
+        if not math.isfinite(scan_receive_timeout_s) or scan_receive_timeout_s <= 0:
+            raise ValueError('Scan receive timeout must be finite and positive')
+        self.scan_receive_timeout_s = scan_receive_timeout_s
         self.samples = {}
         self.last_ros = None
 
     def observe(self, source, stamp, now_boot, valid=True):
+        previous = self.samples.get(source)
+        if source in ('front', 'rear') and valid and previous is not None and stamp == previous[0]:
+            return
         self.samples[source] = (stamp, now_boot, valid)
 
     def reason(self, now_ros, now_boot):
@@ -32,6 +38,7 @@ class InputWatchdog:
                 return source.upper() + '_TIME_INVALID'
             if stamp <= 0 or stamp > now_ros + .05 or received > now_boot:
                 return source.upper() + '_TIME_INVALID'
-            if now_ros - stamp > lifetime or now_boot - received > lifetime:
+            receive_lifetime = lifetime if source == 'localization' else self.scan_receive_timeout_s
+            if now_ros - stamp > lifetime or now_boot - received > receive_lifetime:
                 return source.upper() + '_STALE'
         return ''

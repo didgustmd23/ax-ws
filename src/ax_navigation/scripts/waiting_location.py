@@ -12,12 +12,13 @@ def checked_bounds(zone):
 def waiting_goal(location, *, map_revision, location_revision, role, regions, footprint):
     """Return x, y, yaw. D still owns dispatch, occupancy and transit permission."""
     if (location.purpose != 'WAIT' or location.state != location.AVAILABLE
-            or location.reservation_id or not location_revision or not map_revision
-            or location.location_revision != location_revision
-            or location.map_revision != map_revision):
+            or location.reservation_id or not location_revision
+            or location.location_revision != location_revision):
         raise ValueError('Waiting location is unavailable or has changed')
-    if (regions.get('approved') is not True or regions.get('frame_id') != 'map'
-            or regions.get('map_revision') != map_revision):
+    if not map_revision or location.map_revision != map_revision or regions.get('map_revision') != map_revision:
+        raise ValueError(f'Waiting map revision mismatch: requested={map_revision}, '
+                         f'location={location.map_revision}, regions={regions.get("map_revision")}')
+    if regions.get('approved') is not True or regions.get('frame_id') != 'map':
         raise ValueError('Approved B3 geometry for this map revision is required')
     if role not in ('MANIPULATOR', 'TRANSPORTER'):
         raise ValueError('Unknown robot role')

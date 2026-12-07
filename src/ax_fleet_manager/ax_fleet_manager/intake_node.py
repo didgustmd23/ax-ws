@@ -289,7 +289,9 @@ class ReceiptIntakeDevNode(Node):
             setattr(out, key, item[key])
         out.pose = _pose(item['pose'], stamp)
         out.approach_pose = _pose(item['pose'], stamp)
-        out.stop_poses = [RobotStopPose(robot_role=role, pose=_pose(pose, stamp))
+        out.stop_poses = [RobotStopPose(robot_role=role, pose=_pose(pose, stamp),
+                                       position_tolerance_m=pose.get('position_tolerance_m', 0.),
+                                       yaw_tolerance_rad=pose.get('yaw_tolerance_rad', 0.))
                           for role, pose in sorted(item['stop_poses'].items())]
 
         return out

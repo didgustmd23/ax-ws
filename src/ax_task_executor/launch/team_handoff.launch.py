@@ -1,5 +1,6 @@
 """김성민 담당 노드를 상대 파트의 공통 경로에 연결해 실행합니다."""
 from ax_corridor_manager.task_inputs import checked_task_topic, OPERATIONAL_TASK_TOPIC
+from ax_task_executor.arm_retraction import load_retraction_profiles
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
@@ -26,22 +27,64 @@ def setup_nodes(context):
     with_w3 = LaunchConfiguration('with_w3', default='false').perform(context).lower()
     if with_w3 not in ('true', 'false'):
         raise ValueError('with_w3 must be true or false')
+    manipulation = LaunchConfiguration('enable_pick_and_place', default='false').perform(context)
+    handoff_checks = LaunchConfiguration('enable_handoff_checks', default='false').perform(context)
+    cargo_geometry = LaunchConfiguration('sim_cargo_geometry_file', default='').perform(context)
+    complete_geometry = LaunchConfiguration('sim_complete_cargo_geometry', default='false').perform(context)
+    arm_file = LaunchConfiguration('arm_retraction_profiles_file', default='').perform(context)
+    profiles = load_retraction_profiles(arm_file, robot_ids) if arm_file else {}
+    if any(robot in profiles and model != 'AX_1' for robot, model in zip(robot_ids, models)):
+        raise ValueError('arm retraction profiles require AX_1 robots')
+    if manipulation not in ('true', 'false'):
+        raise ValueError('enable_pick_and_place must be true or false')
     task_topic = checked_task_topic(LaunchConfiguration(
         'fleet_tasks_topic', default=OPERATIONAL_TASK_TOPIC).perform(context))
+    assignment_store = LaunchConfiguration('assignment_d2_store_path').perform(context)
+    assignment_source = LaunchConfiguration('assignment_fleet_source').perform(context)
+    with_c4 = LaunchConfiguration('with_c4').perform(context) == 'true'
+    trajectories = LaunchConfiguration('c4_verified_trajectories_file').perform(context)
+    if bool(assignment_store) != bool(assignment_source):
+        raise ValueError('assignment checks require both the D2 store path and exact source ID')
+    remap = [(OPERATIONAL_TASK_TOPIC, task_topic)] if assignment_store else []
     nodes = []
     for robot, model in zip(robot_ids, models):
         # 기본은 로봇별 A3·B3다. 상대 파트 노드나 안전 허용 설정은 변경하지 않는다.
         common = {'robot_id': robot, 'use_sim_time': True}
+        arm = profiles.get(robot)
+        retraction = {}
+        if arm is not None:
+            retraction = dict(enable_retract_arm=True, retraction_pose_approved=True,
+                              retraction_joint_names=list(arm.names),
+                              retraction_joint_positions=list(map(float, arm.positions)),
+                              retraction_position_tolerance_rad=float(arm.tolerance))
         # 상대가 Gazebo 시각으로 보낸 stamp를 벽시계와 비교하지 않도록 내 노드의 시계를 맞춘다.
         nodes.extend([
             Node(package='ax_task_executor', executable='local_task_executor',
                  namespace=f'/ax/{robot}', name='local_task_executor', output='screen',
-                 parameters=[dict(common, policy='operational')]),
+                 remappings=remap,
+                 parameters=[dict(common, policy='operational',
+                                  enable_handoff_checks=handoff_checks == 'true',
+                                  enable_pick_and_place=manipulation == 'true' and model == 'AX_1',
+                                  **retraction)]),
             Node(package='ax_environment', executable='corridor_observer',
                  namespace=f'/ax/{robot}', name='corridor_observer', output='screen',
                  parameters=[dict(common, robot_model=model, regions_file=regions,
                                   map_revision=revision)]),
         ])
+        if cargo_geometry and model == 'AX_2':
+            nodes.append(Node(
+                package='ax_task_executor', executable='sim_cargo_load',
+                namespace=f'/ax/{robot}', name='sim_cargo_load', output='screen',
+                remappings=remap,
+                parameters=[dict(common, cargo_geometry_file=cargo_geometry,
+                                 complete_cargo_geometry=complete_geometry == 'true',
+                                 world_name=LaunchConfiguration('sim_world_name').perform(context))]))
+        if with_c4 and model == 'AX_1':
+            nodes.append(Node(
+                package='ax_c4', executable='manipulate_object_server',
+                namespace=f'/ax/{robot}', name='manipulate_object_server', output='screen',
+                remappings=remap, parameters=[dict(common, mock_execution=False,
+                                                   verified_trajectories_file=trajectories)]))
         if with_w3 == 'true' and model == 'AX_1':
             # C3는 조작 역할 모델에만 시작한다. 실제 C2/C4 호출·검증기가 없으면 후보는 비어 있다.
             nodes.append(Node(
@@ -60,6 +103,13 @@ def setup_nodes(context):
         nodes.append(Node(
             package='ax_corridor_manager', executable='corridor_manager',
             name='corridor_manager', output='screen', parameters=[parameters]))
+    if assignment_store:
+        nodes.append(Node(
+            package='ax_d4', executable='d4_assignment_checks', output='screen',
+            parameters=[{'robot_ids': robot_ids, 'use_sim_time': True,
+                         'fleet_tasks_topic': task_topic, 'fleet_tasks_source': assignment_source,
+                         'd2_store_path': assignment_store,
+                         'allow_sim_development': task_topic != OPERATIONAL_TASK_TOPIC}]))
     return nodes
 
 
@@ -70,6 +120,19 @@ def generate_launch_description():
         DeclareLaunchArgument('robot_models', default_value='AX_1,AX_2'),
         DeclareLaunchArgument('regions_file', default_value=''),
         DeclareLaunchArgument('with_w3', default_value='false'),
+        DeclareLaunchArgument('with_c4', default_value='false', choices=['false', 'true']),
+        DeclareLaunchArgument('c4_verified_trajectories_file', default_value=''),
+        DeclareLaunchArgument('assignment_d2_store_path', default_value=''),
+        DeclareLaunchArgument('assignment_fleet_source', default_value=''),
+        DeclareLaunchArgument('enable_pick_and_place', default_value='false',
+                              choices=['false', 'true']),
+        DeclareLaunchArgument('enable_handoff_checks', default_value='false',
+                              choices=['false', 'true']),
+        DeclareLaunchArgument('sim_cargo_geometry_file', default_value=''),
+        DeclareLaunchArgument('sim_complete_cargo_geometry', default_value='false',
+                              choices=['false', 'true']),
+        DeclareLaunchArgument('sim_world_name', default_value='ax_test'),
+        DeclareLaunchArgument('arm_retraction_profiles_file', default_value=''),
         DeclareLaunchArgument('corridor_database', default_value=''),
         DeclareLaunchArgument('fleet_tasks_topic', default_value=OPERATIONAL_TASK_TOPIC),
         # B2 채택 지도와 B3 영역의 번호를 맞춘다. 운영 영역 승인이나 배정을 대신 허용하지 않는다.

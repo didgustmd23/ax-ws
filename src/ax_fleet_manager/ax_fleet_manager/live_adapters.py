@@ -14,6 +14,8 @@
   종류만 판정 근거가 된다(provenance_acceptable). 모의 모드에서는 받지 않는다.
   src/ax_navigation 파일은 수정하지 않는다.
 """
+import time
+
 from . import group_model as gm
 from .group_events import StepResult
 from .ports import PortError, PortUnsupported
@@ -54,10 +56,11 @@ class D1NavigationPort:
     generates_goal_uuid = True
 
     # D1 클라이언트·카탈로그를 받는다. enabled=False면 지원하지 않는다(runtime이 보내지 않음)
-    def __init__(self, clients, catalog, enabled=False):
+    def __init__(self, clients, catalog, enabled=False, waiting_input=None):
         self.clients = dict(clients)
         self.catalog = catalog
         self.enabled = enabled
+        self.waiting_input = waiting_input
         self.submitted = {}
 
     # 명시적으로 켜고, 혼합 개발 모드에서 NAVIGATION을 live로 연 경우에만 사용한다.
@@ -66,8 +69,7 @@ class D1NavigationPort:
         return (self.enabled and mode == gm.MODE_DEVELOPMENT_MIXED
                 and gm.LIVE_KIND_NAVIGATION in live_kinds)
 
-    # 등록 지점 revision 대조 후 역할별 정차 자세(map 기준 x, y, yaw)
-    def stop_pose(self, intent):
+    def _location_info(self, intent):
         args = intent.args
         info = self.catalog.get(args['location_id'])
         if info is None:
@@ -77,7 +79,11 @@ class D1NavigationPort:
                 or self.catalog.map_revision != args['map_revision']):
             raise PortError('LOCATION_REVISION_MISMATCH', uncertain=False)
 
-        pose = info['stop_poses'].get(_role_of(intent.step_key))
+        return info
+
+    # 등록 지점 revision 대조 후 역할별 정차 자세(map 기준 x, y, yaw)
+    def stop_pose(self, intent):
+        pose = self._location_info(intent)['stop_poses'].get(_role_of(intent.step_key))
         if pose is None:
             raise PortError('STOP_POSE_MISSING', uncertain=False)
 
@@ -93,14 +99,22 @@ class D1NavigationPort:
         if client is None:
             raise PortUnsupported(f'D1_CLIENT_MISSING:{intent.robot_id}')
 
-        pose = self.stop_pose(intent)
+        info = self._location_info(intent)
+        waiting = info.get('purpose') == 'WAIT'
+        if waiting:
+            if self.waiting_input is None:
+                raise PortError('WAIT_INVENTORY_UNAVAILABLE', uncertain=False)
+            location, wait_args = self.waiting_input.resolve(intent)
+        else:
+            pose = self.stop_pose(intent)
         execution = intent.execution
-
+        request = {key: execution[key] for key in
+                   ('execution_id', 'assignment_id', 'assignment_generation')}
         try:
-            row = client.submit(execution_id=execution['execution_id'],
-                                assignment_id=execution['assignment_id'],
-                                assignment_generation=execution['assignment_generation'],
-                                x=pose['x'], y=pose['y'], yaw=pose['yaw'])
+            if waiting:
+                row = client.submit_waiting(location, **wait_args, **request)
+            else:
+                row = client.submit(x=pose['x'], y=pose['y'], yaw=pose['yaw'], **request)
         except Exception as error:  # noqa: BLE001 - D1 예외 종류를 계약으로 정하지 않았다
             name = type(error).__name__
             if submit_not_reserved(client, execution['execution_id']):
@@ -125,6 +139,54 @@ class D1NavigationPort:
             client.cancel(intent.execution['execution_id'])
         except Exception as error:  # noqa: BLE001
             raise PortError(f'D1_CANCEL_FAILED:{type(error).__name__}', uncertain=True) from error
+
+
+class WaitingInput:
+    """Supply the current registered wait and B3 geometry to D1."""
+
+    MAX_AGE_S = 3.0  # InventorySnapshot contract
+
+    def __init__(self, clock, regions, mobility):
+        self.clock = clock
+        self.regions = regions
+        self.mobility = mobility
+        self.snapshot = None
+
+    def observe(self, message):
+        meta = message.meta
+        if (meta.source_id != 'd2_dev_intake' or meta.schema_version != 1
+                or not meta.source_session_id):
+            return
+        if self.snapshot is not None:
+            previous = self.snapshot[0].meta
+            if (meta.source_session_id == previous.source_session_id
+                    and meta.revision < previous.revision):
+                return
+        self.snapshot = (message, time.clock_gettime(time.CLOCK_BOOTTIME))
+
+    def resolve(self, intent):
+        if self.snapshot is None:
+            raise PortError('WAIT_INVENTORY_UNAVAILABLE', uncertain=False)
+        msg, received = self.snapshot
+        stamp = msg.meta.header.stamp
+        published = stamp.sec * 10**9 + stamp.nanosec
+        age = (self.clock().nanoseconds - published) / 1e9
+        receive_age = time.clock_gettime(time.CLOCK_BOOTTIME) - received
+        if (not msg.meta.valid or published <= 0
+                or not 0 <= age <= self.MAX_AGE_S or not 0 <= receive_age <= self.MAX_AGE_S):
+            raise PortError('WAIT_INVENTORY_STALE', uncertain=False)
+        args = intent.args
+        if msg.map_revision != args['map_revision']:
+            raise PortError('WAIT_MAP_REVISION_MISMATCH', uncertain=False)
+        locations = [loc for loc in msg.locations if loc.location_id == args['location_id']]
+        if len(locations) != 1:
+            raise PortError('WAIT_LOCATION_MISSING_OR_AMBIGUOUS', uncertain=False)
+        role = _role_of(intent.step_key)
+        model = 'robot_1' if role == gm.MANIPULATOR else 'robot_2'
+        return locations[0], dict(map_revision=args['map_revision'],
+                                  location_revision=args['location_revision'],
+                                  role=role, regions=self.regions,
+                                  footprint=self.mobility[model]['footprint_xy_m'])
 
 
 # D1 원장 행(execution_id·robot·state·goal_uuid) → D2 결과 사건. 종료 전 상태면 None

@@ -43,6 +43,9 @@ ros2 launch ax_perception sensors.launch.py robot_ids:=robot_1,robot_2 tool:=epi
 
 B1 노드와 센서 브리지는 큰 영상·점군 누락을 막기 위해 `ax_description/config/fastdds_large_data.xml`을 `FASTRTPS_DEFAULT_PROFILES_FILE`로 받는다(launch가 비어 있을 때만 지정). B1을 `ros2 run`으로 띄우거나 bag을 재생할 때는 `export FASTRTPS_DEFAULT_PROFILES_FILE=$(ros2 pkg prefix ax_description)/share/ax_description/config/fastdds_large_data.xml`을 먼저 실행한다.
 
+B1은 처리 점군을 구독하는 노드가 있을 때 RGB-D 영상에서 점군을 계산한다.
+컬러·깊이 영상과 CameraInfo 동기화, 깊이 유효성 진단은 점군 구독 여부와 관계없이 수행한다.
+
 ### W5 C1 RGB-D 연결
 
 ROS 설치 환경과 YOLO 실행 환경을 불러온 뒤 같은 ROS 도메인에서 B1과 아래 C1 런치를 실행한다.

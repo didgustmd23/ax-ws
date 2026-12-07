@@ -12,9 +12,10 @@ from uuid import UUID as ParsedUUID, uuid4
 
 from action_msgs.msg import GoalStatus
 from action_msgs.srv import CancelGoal
-from ax_interfaces.action import ExecuteLocalTask, ProtectedArmTrajectory
-from ax_interfaces.msg import ActuationState, ExecutionRef, GroupTaskList, ResultStatus
-from ax_interfaces.msg import RobotTaskStatus
+from ax_interfaces.action import ExecuteLocalTask, ManipulateObject, ProtectedArmTrajectory
+from ax_interfaces.msg import ActuationState, AttemptUsage, ExecutionRef, GroupTaskList
+from ax_interfaces.msg import LoadState, ResultStatus
+from ax_interfaces.msg import RobotTaskStatus, ToolHoldState
 from ax_task_executor.mock_executor import goal_key_of
 from ax_task_executor.operational_inputs import OperationalInputs
 from ax_task_executor.operational_store import OperationalStore
@@ -37,27 +38,73 @@ def task_result(outcome, code='', detail=''):
     return result
 
 
+MANIPULATION = {
+    ExecuteLocalTask.Goal.PICK_AND_STOW: 'PICK_AND_STOW',
+    ExecuteLocalTask.Goal.UNLOAD_AND_PLACE: 'UNLOAD_AND_PLACE',
+}
+HANDOFF_CHECKS = {
+    ExecuteLocalTask.Goal.LOCK_HANDOFF: 'LOCK_HANDOFF',
+    ExecuteLocalTask.Goal.UNLOCK_HANDOFF: 'UNLOCK_HANDOFF',
+    ExecuteLocalTask.Goal.CONFIRM_LOAD: 'CONFIRM_LOAD',
+}
+OPERATIONS = {**MANIPULATION, **HANDOFF_CHECKS, ExecuteLocalTask.Goal.RETRACT_ARM: 'RETRACT_ARM'}
+OPERATIONAL_KINDS = frozenset(OPERATIONS)
+
+
+def execution_id(ref, operation):
+    data = {'root_execution_id': ref.root_execution_id, 'step_key': ref.step_key,
+            'operation': operation, 'attempt_index': ref.attempt_index}
+    return hashlib.sha256(json.dumps(
+        data, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()[:32]
+
+
 def checked_request(request):
-    """D-03 실행 번호와 실제 후퇴 요청의 구조를 검사합니다. 새 실행 번호는 만들지 않습니다."""
+    """D-03 실행 번호와 실제 작업 요청의 구조를 검사합니다."""
     ref = request.execution
-    if (request.task_kind != ExecuteLocalTask.Goal.RETRACT_ARM or ref.operation != 'RETRACT_ARM'
+    operation = OPERATIONS.get(request.task_kind)
+    if (request.task_kind not in OPERATIONAL_KINDS or ref.operation != operation
             or ref.derive_rule_version != 'derive-v1' or ref.attempt_index != 0
             or not re.fullmatch(r'team_[0-9]+', ref.team_id)
             or not ref.step_key or ref.task_revision <= 0
-            or ref.assignment_generation <= 0 or request.map_revision <= 0
-            or request.pick_pose != PoseStamped() or request.place_pose != PoseStamped()):
-        raise ValueError('invalid operational RETRACT_ARM request')
+            or ref.assignment_generation <= 0 or request.map_revision <= 0):
+        raise ValueError('invalid operational request')
+    if request.task_kind in MANIPULATION:
+        cargo_frame = request.peer_robot_id + '/cargo_link'
+        frames = ('map', cargo_frame) if operation == 'PICK_AND_STOW' else (cargo_frame, 'map')
+        if (not ref.transfer_id or not re.fullmatch(r'robot_[1-4]', request.peer_robot_id)
+                or not request.object_id or request.inventory_revision <= 0
+                or not request.source_location_id or request.source_location_revision <= 0
+                or not request.destination_location_id or request.destination_location_revision <= 0):
+            raise ValueError('transfer request requires peer, object and location revisions')
+        for pose, frame in zip((request.pick_pose, request.place_pose), frames):
+            p, q = pose.pose.position, pose.pose.orientation
+            if (pose.header.frame_id != frame
+                    or not all(math.isfinite(v) for v in (p.x, p.y, p.z, q.x, q.y, q.z, q.w))
+                    or not math.isclose(math.hypot(q.x, q.y, q.z, q.w), 1., abs_tol=1e-5)):
+                raise ValueError('invalid manipulation target pose')
+        grants = [budget.budget_grant_id for budget in request.budgets]
+        if len(set(grants)) != len(grants):
+            raise ValueError('duplicate delegated budget IDs')
+        for child in ('PICK', 'PLACE'):
+            child_id = execution_id(ref, child)
+            if not any(budget.kind == 'GRASP_ATTEMPT' and budget.granted_attempts > 0
+                       and budget.budget_grant_id and child_id in budget.allowed_execution_ids
+                       and math.isfinite(budget.time_budget_s) and budget.time_budget_s > 0
+                       for budget in request.budgets):
+                raise ValueError(f'missing delegated budget for {child}')
+    else:
+        if request.pick_pose != PoseStamped() or request.place_pose != PoseStamped():
+            raise ValueError('non-manipulation actions do not take target poses')
+        if request.task_kind in HANDOFF_CHECKS and (not ref.transfer_id or not request.peer_robot_id
+                                                    or not request.object_id):
+            raise ValueError('handoff observation requires a transfer, peer and object')
     for name, prefix in (('task_id', 'task-'), ('assignment_id', 'asg-'),
                          ('root_execution_id', 'exec-')):
         value = getattr(ref, name)
         parsed = ParsedUUID(value[len(prefix):]) if value.startswith(prefix) else None
         if parsed is None or parsed.version != 4 or str(parsed) != value[len(prefix):]:
             raise ValueError('invalid execution identity')
-    data = {'root_execution_id': ref.root_execution_id, 'step_key': ref.step_key,
-            'operation': ref.operation, 'attempt_index': ref.attempt_index}
-    expected = hashlib.sha256(json.dumps(
-        data, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()[:32]
-    if ref.execution_id != expected:
+    if ref.execution_id != execution_id(ref, operation):
         raise ValueError('execution_id does not match derive-v1')
     data = message_to_ordereddict(request)
     fingerprint_data = deepcopy(data)
@@ -67,7 +114,7 @@ def checked_request(request):
 
 
 class OperationalRetract:
-    """실제 후퇴만 조건부 지원하며 모의 CONFIRM_LOAD의 결과 계산과 원장을 분리합니다."""
+    """실제 작업과 모의 CONFIRM_LOAD의 결과 계산과 원장을 분리합니다."""
 
     def __init__(self, node):
         """승인 자세·작업 문맥·배정·하위 서버가 준비돼야 실제 전송을 허용합니다."""
@@ -87,13 +134,18 @@ class OperationalRetract:
 
         # 실행 중 설정 표시와 실제 승인 자세가 달라지지 않도록 시작 인자로만 받는다.
         self.enabled = parameter('enable_retract_arm', False)
+        self.manipulation_enabled = parameter('enable_pick_and_place', False)
+        self.handoff_enabled = parameter('enable_handoff_checks', False)
         self.duration = float(parameter('retraction_duration_s', 2.0))
         self.timeout = float(parameter('retraction_timeout_s', 15.0))
+        self.manipulation_timeout = float(parameter('pick_and_place_timeout_s', 45.0))
         self.assignment_wait = float(parameter('assignment_wait_s', 2.0))
         self.cancel_wait = float(parameter('retraction_cancel_wait_s', 3.0))
         if (not all(math.isfinite(v) and v > 0 for v in
-                    (self.duration, self.timeout, self.assignment_wait, self.cancel_wait))
+                    (self.duration, self.timeout, self.manipulation_timeout,
+                     self.assignment_wait, self.cancel_wait))
                 or self.timeout < self.duration + 0.5 or self.timeout > 120
+                or self.manipulation_timeout > 120
                 or self.cancel_wait > 30 or self.assignment_wait > 10):
             raise ValueError('invalid operational retraction timing')
         path = parameter('operational_db', '')
@@ -102,7 +154,7 @@ class OperationalRetract:
             ResultStatus.UNCERTAIN, detail='재시작 전 실제 작업의 완료를 확인하지 못했습니다. 재전송하지 않습니다.'))
         self.store = OperationalStore(path, node.robot_id, interrupted)
         self.inputs = OperationalInputs(node.robot_id, lambda: node.get_clock().now().nanoseconds)
-        self.client = self.cancel_client = None
+        self.client = self.cancel_client = self.manipulation = self.manipulation_cancel = None
         self.wait_timer = None
         if self.enabled:
             base = f'/ax/{node.robot_id}/arm/execute_trajectory'
@@ -110,11 +162,24 @@ class OperationalRetract:
                                        callback_group=node.action_group)
             self.cancel_client = node.create_client(
                 CancelGoal, base + '/_action/cancel_goal', callback_group=node.action_group)
+        if self.manipulation_enabled:
+            base = f'/ax/{node.robot_id}/manipulation/execute'
+            self.manipulation = ActionClient(node, ManipulateObject, base,
+                                             callback_group=node.action_group)
+            self.manipulation_cancel = node.create_client(
+                CancelGoal, base + '/_action/cancel_goal', callback_group=node.action_group)
+        if self.enabled or self.manipulation_enabled or self.handoff_enabled:
             qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
             node.create_subscription(GroupTaskList, '/ax/fleet/tasks', self.inputs.on_tasks, qos)
             node.create_subscription(ActuationState, f'/ax/{node.robot_id}/safety/actuation_state',
                                      self.inputs.on_stop, qos)
+            if self.manipulation_enabled or self.handoff_enabled:
+                node.create_subscription(ToolHoldState, f'/ax/{node.robot_id}/manipulation/hold_state',
+                                         self.inputs.on_hold, qos)
+            if self.handoff_enabled:
+                node.create_subscription(LoadState, f'/ax/{node.robot_id}/load/state',
+                                         self.inputs.on_load, qos)
             # 매 대기마다 타이머를 파괴하면 다른 실행기 스레드의 준비된 콜백과 경합한다.
             # 노드 수명 동안 하나를 재사용하고 기다리는 Future만 깨운다.
             self.wait_timer = node.create_timer(
@@ -137,10 +202,15 @@ class OperationalRetract:
             replay = existing is not None and existing['result'] is not None
             if existing and existing['fingerprint'] != fingerprint:
                 return GoalResponse.REJECT
-            if not replay and (not self.enabled or self.closed or self.failed
+            if request.task_kind in HANDOFF_CHECKS:
+                enabled = self.handoff_enabled
+            elif request.task_kind in MANIPULATION:
+                enabled = self.manipulation_enabled
+            else:
+                enabled = self.enabled and self.node.arm_retraction.approved
+            if not replay and (not enabled or self.closed or self.failed
                                or self.store.blocked()
                                or not isinstance(self.node.authority, RuntimeAuthority)
-                               or not self.node.arm_retraction.approved
                                or not self.inputs.matches(request)):
                 return GoalResponse.REJECT
             if self.node.store.contains(request.execution.execution_id):
@@ -249,7 +319,7 @@ class OperationalRetract:
     def reply(self, handle, data):
         """저장한 결과만 반환합니다. 재조회는 상태 발행이나 물리 전송을 반복하지 않습니다."""
         result = ExecuteLocalTask.Result()
-        set_message_fields(result, data)
+        set_message_fields(result, deepcopy(data))
         if result.status.outcome == ResultStatus.SUCCEEDED:
             handle.succeed()
         elif result.status.outcome == ResultStatus.CANCELED and handle.is_cancel_requested:
@@ -292,6 +362,10 @@ class OperationalRetract:
                 await self.pause()
             else:
                 return self.finish(handle, task_result(ResultStatus.FAILED, 'ASSIGNMENT_STALE'))
+            if handle.request.task_kind in MANIPULATION:
+                return self.finish(handle, await self.execute_manipulation(handle))
+            if handle.request.task_kind in HANDOFF_CHECKS:
+                return self.finish(handle, await self.confirm_handoff(handle))
             fresh = self.node.arm_retraction_evidence().reason in (
                 'CONFIRMED', 'POSE_MISMATCH', 'ARM_MOVING', 'STOP_WINDOW_INCOMPLETE')
             if (self.failed or not fresh or not self.inputs.matches(handle.request)
@@ -372,9 +446,177 @@ class OperationalRetract:
                 if not done.done():
                     done.set_result(True)
 
-    async def cancel_child(self, handle, send, child_uuid, outcome, code, result_future=None):
+    async def confirm_handoff(self, handle):
+        request = handle.request
+        locking = request.task_kind == ExecuteLocalTask.Goal.LOCK_HANDOFF
+        unlocking = request.task_kind == ExecuteLocalTask.Goal.UNLOCK_HANDOFF
+        if locking:
+            self.phase(request.execution, 'LOCKING', handle)
+        phase = 'CHECKING_UNLOCK' if unlocking else 'CHECKING_LOAD'
+        self.phase(request.execution, 'CONFIRMING_LOCK' if locking else phase, handle)
+        transport_unlock = unlocking and self.inputs.is_transporter(request)
+        expected_load = self.store.confirmed_load(request.execution) if transport_unlock else None
+        started, ros_ns = time.monotonic(), self.node.get_clock().now().nanoseconds
+        deadline = started + self.assignment_wait
+        while not self.closed and time.monotonic() < deadline:
+            if self.cancel_requested(handle):
+                return task_result(ResultStatus.CANCELED)
+            self.node.authority.expire_assignment()
+            with self.node.authority.lock:
+                assignment = self.node.authority.assignment
+            ref = request.execution
+            if assignment != (ref.assignment_id, ref.assignment_generation) or not self.inputs.matches(request):
+                return task_result(ResultStatus.UNCERTAIN, 'ASSIGNMENT_STALE')
+            if self.inputs.stopped_after(started, ros_ns, handoff_locked=True):
+                if locking:
+                    return task_result(ResultStatus.SUCCEEDED)
+                if unlocking and not transport_unlock:
+                    if (self.node.arm_retraction_evidence().state == 'RETRACTED'
+                            and self.inputs.confirms_hold(request.object_id, ToolHoldState.RELEASED,
+                                                          ros_ns, started, None)):
+                        self.phase(ref, 'UNLOCKING', handle)
+                        return task_result(ResultStatus.SUCCEEDED)
+                    await self.pause()
+                    continue
+                load = self.inputs.load_state_after(request.object_id, started, ros_ns)
+                if load in (LoadState.STOWED, LoadState.EMPTY) and (not unlocking or load == expected_load):
+                    if unlocking:
+                        self.phase(ref, 'UNLOCKING', handle)
+                    result = task_result(ResultStatus.SUCCEEDED)
+                    result.load_state = load
+                    return result
+            await self.pause()
+        return task_result(ResultStatus.UNCERTAIN,
+                           'HANDOFF_LOCK_LOST' if locking or unlocking else 'LOAD_UNKNOWN')
+
+    async def execute_manipulation(self, handle):
+        request = handle.request
+        aggregate = task_result(ResultStatus.SUCCEEDED)
+        started_task = time.monotonic()
+        end = started_task + self.manipulation_timeout
+        stowing = request.task_kind == ExecuteLocalTask.Goal.PICK_AND_STOW
+        for operation, pose, expected, phase in (
+                ('PICK', request.pick_pose, ToolHoldState.HELD, 'PICKING' if stowing else 'UNLOADING'),
+                ('PLACE', request.place_pose, ToolHoldState.RELEASED, 'STOWING' if stowing else 'PLACING')):
+            if self.cancel_requested(handle):
+                aggregate.status = ResultStatus(
+                    outcome=ResultStatus.UNCERTAIN if operation == 'PLACE' else ResultStatus.CANCELED)
+                return aggregate
+            if (self.failed or not self.inputs.matches(request)
+                    or not self.manipulation.server_is_ready() or time.monotonic() >= end):
+                aggregate.status = ResultStatus(
+                    outcome=ResultStatus.UNCERTAIN if operation == 'PLACE' else ResultStatus.FAILED,
+                    error_code='AUTHORITY_INVALID')
+                return aggregate
+            child = deepcopy(request.execution)
+            child.parent_execution_id = request.execution.execution_id
+            child.operation, child.execution_id = operation, execution_id(child, operation)
+            budgets = []
+            for delegated in request.budgets:
+                if child.execution_id not in delegated.allowed_execution_ids:
+                    continue
+                consumed = sum(usage.budget_grant_id == delegated.budget_grant_id
+                               for usage in aggregate.usage)
+                remaining = delegated.time_budget_s - (time.monotonic() - started_task)
+                if consumed < delegated.granted_attempts and remaining > 0:
+                    budget = deepcopy(delegated)
+                    budget.granted_attempts -= consumed
+                    budget.time_budget_s = remaining
+                    budgets.append(budget)
+            goal = ManipulateObject.Goal(
+                operation=getattr(ManipulateObject.Goal, operation), execution=child,
+                peer_robot_id=request.peer_robot_id, object_id=request.object_id,
+                target_pose=pose, budgets=budgets,
+                has_candidate_preference=operation == 'PICK' and request.has_candidate_preference,
+                candidate_preference=request.candidate_preference)
+            uuid = uuid4().hex
+            send = result_future = None
+            response = None
+            confirming_release = False
+            started, started_ns = time.monotonic(), self.node.get_clock().now().nanoseconds
+            previous = self.inputs.hold_revision()
+            try:
+                self.store.checkpoint(request.execution.execution_id, phase, uuid)
+                self.phase(request.execution, phase, handle, persist=False)
+                self.node.register_manipulation_goal(child, uuid, budgets)
+                if self.cancel_requested(handle) or not self.inputs.matches(request):
+                    aggregate.status = ResultStatus(outcome=ResultStatus.UNCERTAIN,
+                                                    error_code='AUTHORITY_INVALID')
+                    return aggregate
+                send = self.track(self.manipulation.send_goal_async(
+                    goal, goal_uuid=UUID(uuid=list(bytes.fromhex(uuid)))))
+                while not self.closed and time.monotonic() < end:
+                    self.node.authority.expire_assignment()
+                    with self.node.authority.lock:
+                        ctx = self.node.authority.context
+                        authorized = ctx is not None and not ctx.revoked and ctx.goal_id == uuid
+                    if (self.cancel_requested(handle) or not authorized
+                            or not self.inputs.matches(request)):
+                        break
+                    if send.done() and result_future is None:
+                        child_handle = send.result()
+                        if not child_handle.accepted:
+                            if operation == 'PICK':
+                                aggregate.status = ResultStatus(outcome=ResultStatus.FAILED,
+                                                                error_code='AUTHORITY_INVALID')
+                                return aggregate
+                            break
+                        result_future = self.track(child_handle.get_result_async())
+                    if result_future is not None and result_future.done():
+                        response = result_future.result()
+                        if (response.status != GoalStatus.STATUS_SUCCEEDED
+                                or response.result.status.outcome != ResultStatus.SUCCEEDED
+                                or response.result.object_hold_state != expected):
+                            break
+                        if operation == 'PLACE' and not confirming_release:
+                            self.phase(request.execution, 'RELEASING', handle)
+                            confirming_release = True
+                        usage = response.result.usage
+                        budget_ids = {budget.budget_grant_id for budget in budgets}
+                        if (response.result.attempt_count == len(usage) and bool(usage)
+                                and all(item.execution_id == child.execution_id
+                                        and item.budget_grant_id in budget_ids
+                                        and item.state == AttemptUsage.FINISHED for item in usage)
+                                and self.inputs.confirms_hold(
+                                    request.object_id, expected, started_ns, started, previous)):
+                            aggregate.usage.extend(response.result.usage)
+                            aggregate.object_hold_state = expected
+                            break
+                    await self.pause()
+                if aggregate.object_hold_state == expected:
+                    continue
+            except Exception as error:
+                self.node.get_logger().error(f'Manipulation {operation} uncertain: {error!r}')
+            finally:
+                try:
+                    if send is not None and aggregate.object_hold_state != expected:
+                        try:
+                            self.node.revoke_manipulation_lease()
+                        finally:
+                            await self.cancel_child(
+                                handle, send, uuid, ResultStatus.UNCERTAIN, '', result_future,
+                                cancel_client=self.manipulation_cancel)
+                finally:
+                    self.node.finish_manipulation_goal(child.execution_id, uuid)
+            error_code = ''
+            if response is not None:
+                child_result = response.result
+                aggregate.usage.extend(child_result.usage)
+                aggregate.need_reobservation_move = child_result.need_reobservation_move
+                aggregate.observation_reason = child_result.observation_reason
+                aggregate.observation_target = child_result.observation_target
+                error_code = child_result.status.error_code
+            aggregate.object_hold_state = ToolHoldState.UNKNOWN
+            aggregate.status = ResultStatus(outcome=ResultStatus.UNCERTAIN, error_code=error_code,
+                                            detail=f'{operation} completion evidence unavailable')
+            return aggregate
+        return aggregate
+
+    async def cancel_child(self, handle, send, child_uuid, outcome, code, result_future=None,
+                           *, cancel_client=None):
         """취소 ACK 대신 하위 종료와 취소 이후 실제 정지를 함께 확인합니다."""
         execution = handle.request.execution
+        cancel_client = self.cancel_client if cancel_client is None else cancel_client
         started, ros_ns = time.monotonic(), self.node.get_clock().now().nanoseconds
         self.invalidate()
         self.node.assignment_monitor.stop(execution.execution_id)
@@ -387,10 +629,10 @@ class OperationalRetract:
         end, next_cancel = started + self.cancel_wait, 0.0
         while not self.closed and time.monotonic() < end:
             try:
-                if self.cancel_client.service_is_ready() and time.monotonic() >= next_cancel:
+                if cancel_client.service_is_ready() and time.monotonic() >= next_cancel:
                     request = CancelGoal.Request()
                     request.goal_info.goal_id.uuid = list(bytes.fromhex(child_uuid))
-                    future = self.track(self.cancel_client.call_async(request))
+                    future = self.track(cancel_client.call_async(request))
                     future.add_done_callback(self.cancel_ack)
                     next_cancel = time.monotonic() + 0.2
                 if send.done() and result_future is None:
@@ -446,7 +688,7 @@ class OperationalRetract:
             result = task_result(ResultStatus.UNCERTAIN, 'A3_RECORD_FAILED', str(error))
             saved, phase = message_to_ordereddict(result), 'UNCERTAIN'
         result = ExecuteLocalTask.Result()
-        set_message_fields(result, saved)
+        set_message_fields(result, deepcopy(saved))
         phase = {ResultStatus.SUCCEEDED: 'SUCCEEDED', ResultStatus.CANCELED: 'CANCELED',
                  ResultStatus.UNCERTAIN: 'UNCERTAIN'}.get(result.status.outcome, 'FAILED')
         try:
@@ -471,6 +713,8 @@ class OperationalRetract:
                 self.observe_future(future)
         if self.client is not None:
             self.client.destroy()
+        if self.manipulation is not None:
+            self.manipulation.destroy()
         if self.wait_timer is not None:
             self.node.destroy_timer(self.wait_timer)
         self.store.close()

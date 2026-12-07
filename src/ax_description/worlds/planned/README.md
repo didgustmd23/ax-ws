@@ -42,7 +42,181 @@ source install/setup.bash
 ros2 launch ax_control simulation.launch.py
 ```
 
-채택 지도 revision 2는 도착 충전소의 4번 선반이 있던 월드에서 만들었다. 충전소 주변에는 이전 선반의 점유가 남을 수 있다. 두 월드에 대한 지도 적용 상태는 [B2 적용 월드 목록](../../../ax_localization/maps/ax_warehouse/applicable_worlds.yaml)에 기록한다.
+## 4대 격리 시험 설정
+
+한 PC의 Fast DDS 시험에서 모든 터미널에 같은 ROS domain과 loopback 발견 프로필을 지정한다.
+이미 실행 중인 노드는 기존 프로필을 유지하므로 프로필 적용 후 함께 기동한다.
+
+```bash
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+export ROS_AUTOMATIC_DISCOVERY_RANGE=SYSTEM_DEFAULT
+export FASTRTPS_DEFAULT_PROFILES_FILE="$(ros2 pkg prefix --share ax_description)/config/fastdds_localhost_4robots.xml"
+```
+
+이 조합에서는 XML이 UDP 인터페이스와 발견 주소를 `127.0.0.1`로 제한한다.
+Jazzy의 `LOCALHOST`를 사용하면 RMW가 자체 UDP·SHM 전송 설정을 추가하므로 이 프로필과 함께 쓰지 않는다.
+
+4대 Nav2까지 띄우는 격리 시험에서 시작 응답이 지연될 때는 loopback 발견 서버를
+별도 터미널에서 실행하고, 시험 노드를 띄울 터미널에 같은 주소를 지정한다.
+
+```bash
+# 발견 서버 터미널
+fastdds discovery -i 0 -l 127.0.0.1 -p 18219
+
+# 시험 터미널
+export ROS_DISCOVERY_SERVER=127.0.0.1:18219
+```
+
+이 설정으로 카메라를 끈 주행 전용 시험에서 Nav2 4개를 순차 활성화하고,
+`robot_2`의 센서 단절과 목표 취소를 확인했다. 발견 서버와 카메라 조건을 함께 바꾼 결과다.
+
+카메라 부하의 별도 비교 조건은 Gazebo 실행 앞에 `AX_SIM_CAMERA_RATE_HZ=5`를 붙인다. 기본 카메라는
+15 Hz이며 이 옵션은 LiDAR 주기와 카메라 해상도를 변경하지 않는다.
+별도 해상도 비교에는 `AX_SIM_CAMERA_WIDTH=320`을 사용한다. 카메라 해상도를
+640×480에서 320×240으로 줄이고, 화각을 유지하며 CameraInfo의 초점거리와 주점을
+같은 비율로 조정한다. 기본 부하 시험에는 640×480을 사용한다. 고정 마찰 비교 시험은
+`AX_SIM_WHEEL_SLIP1`로 고정값을 지정하고 새로 기동한다. 정지 유지와 회전 주행을 함께 평가한다.
+
+2 kg 하중 정차 시험의 팔 끝 이동과 별도 무부하 제자리 회전 시험의 차체 이동을 비교했다.
+
+| `slip1` | 정차 후 팔 끝 이동 | 제자리 회전 중 차체 이동 |
+|---|---:|---:|
+| 0.05 | 5.31 mm | 26~29 mm |
+| 0.04 | 4.06 mm | 22~44 mm |
+| 0.025 | 1.83 mm | 182~207 mm |
+| 0 | 0.42 mm | 738~739 mm |
+| 속도 연동 WheelSlip | 0.37 mm | 12~30 mm |
+
+0.04에서는 정차 후 팔 끝 이동이 줄었고 오른쪽 회전의 차체 이동은 늘었다.
+0.025와 0에서는 제자리 회전 중 차체 이동이 크게 늘었다.
+팔 끝 이동은 하중 시험의 측정값이며 정차 중 차체 자체의 이동은 별도 기준으로 평가한다.
+
+일반 Gazebo 실행에서 AX1(`robot_1`, `robot_3`)은 Gazebo WheelSlip을 기본으로 사용한다.
+정차 때 바퀴의 회전 속도가 0에 가까워지면 옆방향 순응도 작아진다. AX2는 고정값 0.05를
+사용한다. AX1을 고정값 0.05로 비교할 때는 `AX_SIM_AX1_SPEED_WHEEL_SLIP=false`를,
+다른 고정값을 비교할 때는 `AX_SIM_WHEEL_SLIP1`을 명시한다.
+
+```bash
+ros2 launch ax_control simulation.launch.py \
+  robot_ids:=robot_1 gui:=false safety:=true
+```
+
+AX1 1대와 빈 시험 바닥에서 2 kg 하중 정차를 설정별 2회 추가 시험했다. 정차 이후 약
+2.9초의 Gazebo 차체 수평 이동은 고정 0.05에서 5.57~5.79 mm, 속도 연동에서
+0.001 mm 이하였고 팔 끝 이동은 5.25~5.43 mm에서 0.42~0.45 mm로 줄었다.
+계획 창고 바닥의 AX1 시험에서는 0·1·2 kg 하중별 취소 정지를 검증했다.
+정차 후 차체 이동은 세 조건에서 0.002 mm 이하였고, 팔 끝 이동은 0.37~0.42 mm였다.
+계획 창고의 0.50 rad/s 제자리 회전에서는 좌우 2회씩 차체 이동이 12.24~30.38 mm였다.
+빈 바닥의 저속 회전에서는 0.15 rad/s 최대 5.20 mm, 0.30 rad/s 최대 13.37 mm를
+기록했다. 이 수치는 Gazebo의 평면 개발 시험에서 측정했다.
+
+영상이 필요 없는 주행 격리 시험에서는 Gazebo 카메라 브리지를 구독이 들어올 때만 연결하고,
+B1은 카메라 처리 없이 띄울 수 있다. LiDAR·IMU·ToF·적재판 접촉 브리지는 계속 연결된다.
+G1 기본 부하 및 집기·하역 시험에는 전체 센서 조건을 사용한다.
+
+```bash
+AX_SIM_LAZY_CAMERAS=true ros2 launch ax_control simulation.launch.py \
+  robot_ids:=robot_1,robot_2,robot_3,robot_4 gui:=false safety:=true
+# 다른 터미널에서 같은 ROS domain과 DDS 설정으로 실행
+ros2 launch ax_perception sensors.launch.py \
+  robot_ids:=robot_1,robot_2,robot_3,robot_4 process_cameras:=false
+```
+
+WSL2에서 지원되는 NVIDIA GPU를 선택하는 별도 비교는 Gazebo 실행 프로세스에만 아래 값을 준다.
+Gazebo Ogre 로그(`~/.gz/rendering/ogre2.log`)의 `GL_RENDERER`와 카메라 입력을 함께 확인한다.
+
+```bash
+GALLIUM_DRIVER=d3d12 MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA \
+  ros2 launch ax_control simulation.launch.py \
+  robot_ids:=robot_1,robot_2,robot_3,robot_4 gui:=false
+```
+
+GPU 선택은 PC별 설정이다. Mesa 확장 우회 설정과 센서값 동등성은 별도로 검증한다.
+2026-12-06 RTX 4060 Ti 탑재 WSL2 PC의 Gazebo+B1 4대 대기 비교에서, 60초 기준
+640×480·15 Hz의 CPU 렌더링은 RTF 0.164, NVIDIA 렌더링은 0.355였다.
+NVIDIA 및 320×240·5 Hz 개발 조건은 RTF 0.484였고 앞·뒤 LiDAR 8개의
+최대 수신 간격은 0.396초였다. 각 조건에서 RGB-D 수신을 확인했다. 이 수치는
+A4·B4·B2·Nav2·D2를 모두 실행한 부하나 실제 주행의 판정 근거로 쓰지 않는다.
+
+후속 격리 시험에서는 RTX 4060 Ti, 발견 서버, A4 구동 잠금, 개발용 D1 수신 한도
+0.90초를 사용했다. B1·A4·B2 및 Nav2 4개가 실행된 상태에서 `robot_2` 목표의
+8초 활성 구간 RTF는 기본 카메라 640×480·15 Hz에서 0.239, 320×240·5 Hz에서
+0.254였다. 두 조건 모두 센서 단절 후 목표 취소와 A4의 새 STOPPED를 확인했다.
+
+기본 카메라·B4·대기 중인 D2를 포함한 4대 부하에서는 앞·뒤 LiDAR 수신 최대 공백이
+기본 10 Hz에서 0.603초였다. 개발 옵션 `AX_SIM_LIDAR_RATE_HZ=15`에서 0.353초로
+줄었으며, 두 조건의 20초 RTF는 약 0.227이었다. 15 Hz에서 D1 기본 감시 한도인
+0.5초로 목표 수락·센서 단절·취소·A4 정차 확인을 통과했다.
+B4 센서별 유효 판정에는 여전히 만료가 있었으며, 이 시험에는 B3 통로 관측과 D2 작업 배정을 넣지 않았다.
+
+`AX_SIM_CLOCK_MAX_HZ=50`은 Gazebo에서 ROS로 전달하는 `/clock` 갱신의 상한을
+벽시계 기준 50 Hz로 설정한다. 센서 갱신율과 Gazebo 시각 진행 속도는 이 옵션에서
+설정하지 않는다. Gazebo가 보낸 시각만 전달하며 역행은 즉시 보낸다. 옵션이 없으면
+기존 ROS–Gazebo 브리지가 `/clock`을 전달한다.
+
+2026-12-07 RTX 4060 Ti의 4대 대기 부하 60초 측정에서 기본 센서·1 ms 물리의
+RTF는 0.162에서 0.233, 최대 LiDAR 수신 간격은 0.846초에서 0.607초로
+달라졌다. 후자는 50 Hz 시계 옵션을 사용했다. 2 ms 물리, 50 Hz 시계,
+구독 시에만 카메라를 중계하는 브리지, B1의 미구독 출력 변환 생략을 함께 쓴
+측정은 기본 센서에서 RTF 0.288, LiDAR 최대 간격 0.521초였다. 세 측정 모두
+계약의 RTF 하한 0.5 및 B4 LiDAR 수신 간격 0.25초를 충족하지 못했다.
+
+최신 A4·B4의 4대 대기 부하에서는 320×240·5 Hz 카메라와 25 Hz LiDAR에서
+20초 RTF 0.241, 최대 수신 간격 0.310초를 기록했다. 같은 카메라로 LiDAR를
+30 Hz로 올린 60초 시험은 RTF 0.250, 최대 수신 간격 0.323초였다.
+두 측정 모두 B4의 0.25초 기준을 초과했다. 30 Hz 시험 중 robot_3의 B2는
+`ESTIMATE_INVALID`를 보고했다.
+
+물리 계산 간격을 2 ms로 늘린 개발 조건은 320×240·5 Hz 카메라 및 25 Hz LiDAR에서
+60초 RTF 0.341, 최대 수신 간격 0.241초였다. 앞·뒤 LiDAR 8개 모두 B4에서 무효
+판정이 0회였다. 이 시험은 대기 부하이고, B3 통로 입력과 robot_3 위치 유효성,
+계약 D-09의 RTF 감시 하한 0.5, 물리 정차 및 하중 검증은 별도 판정 항목이다.
+
+```bash
+GALLIUM_DRIVER=d3d12 MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA \
+  AX_SIM_PHYSICS_STEP_MS=2 AX_SIM_CAMERA_WIDTH=320 AX_SIM_CAMERA_RATE_HZ=5 \
+  AX_SIM_LIDAR_RATE_HZ=25 ros2 launch ax_control simulation.launch.py \
+  robot_ids:=robot_1,robot_2,robot_3,robot_4 gui:=false safety:=true
+```
+
+`AX_SIM_PHYSICS_STEP_MS=2`는 실행별 임시 월드에만 적용한다. 일반 실행과 G1 기본
+센서 검증에서는 1 ms와 원래 센서 설정을 사용한다.
+
+옵션으로 다시 실행한 시험에서 Nav2 네 대를 활성화했고, 20초 대기 측정 중
+RGB-D 여섯 개 모두 동기화와 깊이 유효를 보고했다. 최대 LiDAR 수신 간격은
+0.215초였다. `robot_2`의 B1 입력을 끊자 D1 보류와 Nav2 취소가 기록됐으며,
+입력이 돌아온 뒤 새 A4 STOPPED 증거와 재시도 차단을 확인했다.
+
+같은 센서 구성의 5 ms 비교에서는 60초 RTF 0.428과 최대 LiDAR 수신 간격
+0.217초를 기록했다. 이 조건은 비교용으로 측정했다.
+최신 B2를 설치한 10 ms 비교는 60초 RTF 0.473, 5초 구간 RTF 0.468~0.482,
+최대 LiDAR 수신 간격 0.185초를 기록했다. 네 대의 LiDAR 및 위치 무효 판정은
+0회였고, 계약 D-09의 RTF 감시 하한에는 미달했다. 10 ms에서 주행과 하중 조건의
+물리 검증은 수행하지 않아 실행 옵션은 2 ms를 사용한다.
+
+RTX 4060 Ti를 사용하는 WSL2에서 기본 카메라 640×480·15 Hz, LiDAR 10 Hz,
+물리 1 ms를 고정한 단계별 대기 부하의 RTF는 다음과 같았다.
+
+| 실행 구성 | 측정 시간 | RTF |
+|---|---:|---:|
+| Gazebo·A2·A4·B4 | 30초 | 0.236 |
+| B1 추가 | 30초 | 0.194 |
+| B2 추가 | 30초 | 0.185 |
+| Nav2 4대 추가 | 30초 | 0.177 |
+| 대기 D2와 계측 구독 추가 | 60초 | 0.162 |
+
+같은 전체 구성에서 `AX_SIM_LAZY_CAMERAS=true`로 카메라 브리지만 연결 시점을
+바꾼 60초 재시험은 RTF 0.174였다. 최대 LiDAR 간격은 두 시험에서 각각
+0.846초, 0.810초였다. 두 조건에서 RGB-D 6개 모두 동기화 및 유효 깊이를
+보고했다. 단계별 재현에는 `check_w4_gazebo_recovery.py`의
+`--all-nav2 --measure-idle-d2 --benchmark-only --measure-stages`를 사용한다.
+
+10 ms에서 카메라 주기만 바꾼 결과, 3 Hz에서는 RTF 0.503(5초 구간
+0.487~0.518)·최대 LiDAR 간격 0.184초였으며 2 Hz에서는 RTF 0.474
+(5초 구간 0.432~0.514)·최대 LiDAR 간격 0.223초였다. LiDAR와 위치 입력의
+무효 판정은 두 시험 모두 0회였고, RTF는 두 시험 모두 일부 구간에서 0.5에 미달했다.
+
+현재 B2 채택 지도 revision 3은 도착 충전소 주변 4번 선반을 제거한 질감 월드로 만들었다. 두 월드에 대한 지도 적용 상태는 [B2 적용 월드 목록](../../../ax_localization/maps/ax_warehouse/applicable_worlds.yaml)에 기록한다.
 
 ## 질감과 단색 보존 월드
 
@@ -51,8 +225,8 @@ ros2 launch ax_control simulation.launch.py
 
 | 파일 | 내용 | sha256 |
 |---|---|---|
-| `ax_warehouse.world` | 기준(기본). 단색 월드의 재질 91개에 `<pbr><metal><albedo_map>`만 더한 생성 파일 | `ed592550…` |
-| `ax_warehouse_plain.world` | 단색 보존본. 같은 두 상자 배치의 단색 원본 | `3feeba92…` |
+| `ax_warehouse.world` | 기준(기본). 단색 월드의 재질 91개에 `<pbr><metal><albedo_map>`만 더한 생성 파일 | `c887753c…` |
+| `ax_warehouse_plain.world` | 단색 보존본. 같은 두 상자 배치의 단색 원본 | `16ee0b22…` |
 
 - **구조:** 대상 재질은 바닥 5·벽 22·랙 기둥 36·선반판 27·운반 상자 0·샘플 1개다. 갈색 상자는 C1 학습에 사용한 재질을 쓴다.
   geometry·pose·collision·inertial·plugin과 월드 이름 `ax_test`는 두 파일이 같다.

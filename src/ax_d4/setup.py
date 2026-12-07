@@ -20,5 +20,8 @@ setup(
     maintainer_email="freem@todo.todo",
     description="D4 RobotTaskStatus validation and durable ledger.",
     license="Apache-2.0",
-    entry_points={"console_scripts": ["d4_main = ax_d4.d4_main:main"]},
+    entry_points={"console_scripts": [
+        "d4_main = ax_d4.d4_main:main",
+        "d4_assignment_checks = ax_d4.assignment_checks:main",
+    ]},
 )

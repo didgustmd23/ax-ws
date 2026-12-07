@@ -4,6 +4,11 @@
     <!-- EPick is the design baseline; suction keeps the virtual four-cup comparison model. -->
     <xacro:arg name="gripper_model" default="epick"/>
     <xacro:arg name="sensors_enabled" default="true"/>
+    <xacro:arg name="camera_update_rate_hz" default="15"/>
+    <xacro:arg name="lidar_update_rate_hz" default="10"/>
+    <xacro:arg name="camera_width" default="640"/>
+    <xacro:arg name="wheel_slip1" default="0.05"/>
+    <xacro:arg name="speed_wheel_slip" default="false"/>
     <xacro:arg name="test_payload_mass" default="0.0"/>
     <xacro:arg name="robot_name" default="ax"/>
     <xacro:arg name="frame_prefix" default=""/>
@@ -648,10 +653,31 @@
             <xacro:ax_position_joint name="right_finger_joint"/>
         </xacro:if>
     </ros2_control>
-    <xacro:ax_wheel_contact link="front_left_wheel"/>
-    <xacro:ax_wheel_contact link="front_right_wheel"/>
-    <xacro:ax_wheel_contact link="rear_left_wheel"/>
-    <xacro:ax_wheel_contact link="rear_right_wheel"/>
+    <xacro:property name="use_speed_wheel_slip" value="${'$(arg speed_wheel_slip)' == 'true'}"/>
+    <xacro:property name="static_wheel_slip" value="${0 if use_speed_wheel_slip else float('$(arg wheel_slip1)')}"/>
+    <xacro:ax_wheel_contact link="front_left_wheel" lateral_slip="${static_wheel_slip}"/>
+    <xacro:ax_wheel_contact link="front_right_wheel" lateral_slip="${static_wheel_slip}"/>
+    <xacro:ax_wheel_contact link="rear_left_wheel" lateral_slip="${static_wheel_slip}"/>
+    <xacro:ax_wheel_contact link="rear_right_wheel" lateral_slip="${static_wheel_slip}"/>
+    <xacro:if value="${use_speed_wheel_slip}">
+        <xacro:macro name="ax1_speed_slip_contact" params="link">
+            <wheel link_name="${link}">
+                <!-- This ratio approximates slip1=0.05 at the reference turn speed. -->
+                <slip_compliance_lateral>31.3</slip_compliance_lateral>
+                <slip_compliance_longitudinal>0</slip_compliance_longitudinal>
+                <wheel_normal_force>120</wheel_normal_force>
+                <wheel_radius>${wheel_radius}</wheel_radius>
+            </wheel>
+        </xacro:macro>
+        <gazebo>
+            <plugin filename="gz-sim-wheel-slip-system" name="gz::sim::systems::WheelSlip">
+                <xacro:ax1_speed_slip_contact link="front_left_wheel"/>
+                <xacro:ax1_speed_slip_contact link="front_right_wheel"/>
+                <xacro:ax1_speed_slip_contact link="rear_left_wheel"/>
+                <xacro:ax1_speed_slip_contact link="rear_right_wheel"/>
+            </plugin>
+        </gazebo>
+    </xacro:if>
     <xacro:ax_gz_ros2_control namespace="$(arg ros_namespace)" params_file="$(arg ros2_control_params)"
                               common_params_file="$(arg ros2_control_common_params)"/>
 

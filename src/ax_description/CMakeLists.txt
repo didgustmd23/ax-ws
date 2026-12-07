@@ -6,6 +6,18 @@ project(ax_description)
 
 # ROS 2의 CMake 기반 패키지 등록·설치 기능.
 find_package(ament_cmake REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(rosgraph_msgs REQUIRED)
+find_package(gz_transport_vendor REQUIRED)
+find_package(gz-transport REQUIRED)
+find_package(gz_msgs_vendor REQUIRED)
+find_package(gz-msgs REQUIRED)
+
+add_executable(sim_clock_bridge src/sim_clock_bridge.cpp)
+target_compile_features(sim_clock_bridge PRIVATE cxx_std_17)
+target_link_libraries(sim_clock_bridge gz-transport::gz-transport gz-msgs::gz-msgs)
+ament_target_dependencies(sim_clock_bridge rclcpp rosgraph_msgs)
+install(TARGETS sim_clock_bridge DESTINATION lib/${PROJECT_NAME})
 
 # OBJ/MTL 메시와 URDF/Xacro를 패키지 공유 경로에 설치한다.
 # package://ax_description/... 참조는 이 설치 결과에서 파일을 찾는다.

@@ -102,10 +102,6 @@ def test_parse_live_kinds_ok(mode, kinds, expected):
 
 
 @pytest.mark.parametrize('mode, kinds, code', [
-    (MIXED, ['LOAD'], 'LIVE_KIND_NOT_OPENABLE'),
-    (MIXED, ['PLACEMENT'], 'LIVE_KIND_NOT_OPENABLE'),
-    (MIXED, ['ARM_RETRACTED'], 'LIVE_KIND_NOT_OPENABLE'),
-    (MIXED, ['LOCAL_TASK'], 'LIVE_KIND_NOT_OPENABLE'),
     (MIXED, ['actuation'], 'LIVE_KIND_NOT_OPENABLE'),
     (MIXED, ['ACTUATION', 'ACTUATION'], 'DUPLICATE_LIVE_KIND'),
     (MIXED, 'ACTUATION', 'INVALID_LIVE_KINDS'),

@@ -10,6 +10,7 @@
 허가 플래그는 파일 값과 무관하게 launch 인자(기본 false)가 마지막에 덮는다.
 """
 from pathlib import Path
+import re
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
@@ -35,6 +36,11 @@ def parameter_files(context):
 def launch_nodes(context):
     files = parameter_files(context)
     robot_id = LaunchConfiguration('robot_id')
+    tasks = LaunchConfiguration('fleet_tasks_topic').perform(context)
+    if tasks != '/ax/fleet/tasks' and (not re.fullmatch(r'/ax/dev/[a-z0-9_]+(?:/[a-z0-9_]+)*', tasks)
+                                       or '/ax/fleet' in tasks or '/ax/robot_' in tasks):
+        raise ValueError('fleet_tasks_topic must be the operational topic or an explicit /ax/dev/ topic')
+    task_remap = [('/ax/fleet/tasks', tasks)] if tasks != '/ax/fleet/tasks' else []
     flag = lambda name: ParameterValue(LaunchConfiguration(name), value_type=bool)  # noqa: E731
 
     return [
@@ -53,6 +59,7 @@ def launch_nodes(context):
         # A4 주행 게이트는 SafetyState·odom·joint state·D2/D3 허가를 모두 확인한다.
         # 공통 파일(정지 판정 값 등)과 로봇별 파일(주행 자세)을 받고, 허가 플래그는 launch 인자가 마지막에 정한다.
         Node(package='ax_safety', executable='a4_safety_gate', namespace=['/ax/', robot_id], output='screen',
+             remappings=task_remap,
              parameters=files + [{'robot_id': robot_id,
                                   'use_sim_time': True,
                                   'enable_simulation_drive': flag('enable_simulation_drive'),
@@ -72,6 +79,7 @@ def launch_nodes(context):
         # 감독기는 Schema 2를 다시 발행하지 않으며, 주행·팔 허가는 기존
         # safety_gate가 계속 최종 결정한다.
         Node(package='ax_safety', executable='a4_supervisor_node', namespace=['/ax/', robot_id], output='screen',
+             remappings=task_remap,
              parameters=[{'robot_id': robot_id,
                           'use_sim_time': True,
                           # 비어 있으면 기존처럼 필수 heartbeat를 정하지 않는다.
@@ -90,6 +98,7 @@ def generate_launch_description():
 
     return LaunchDescription([
         DeclareLaunchArgument('robot_id', default_value='robot_1'),
+        DeclareLaunchArgument('fleet_tasks_topic', default_value='/ax/fleet/tasks'),
         DeclareLaunchArgument('params_file', default_value=default_config,
                               description='로봇 공통 A4/B4 매개변수 파일(/**/<노드> 키)'),
         DeclareLaunchArgument('stop_evidence_file', default_value='',

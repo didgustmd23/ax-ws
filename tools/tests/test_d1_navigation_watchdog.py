@@ -16,8 +16,8 @@ execution = load('navigation_execution')
 
 
 class WatchdogTest(unittest.TestCase):
-    def ready(self):
-        guard = watchdog.InputWatchdog()
+    def ready(self, **kwargs):
+        guard = watchdog.InputWatchdog(**kwargs)
         for source in guard.LIMITS:
             guard.observe(source, 10., 100.)
         return guard
@@ -34,6 +34,18 @@ class WatchdogTest(unittest.TestCase):
 
     def test_receive_timeout_even_when_sim_clock_paused(self):
         self.assertEqual(self.ready().reason(10, 101.1), 'LOCALIZATION_STALE')
+
+    def test_scan_receive_timeout_can_be_calibrated_without_relaxing_stamp_age(self):
+        self.assertEqual(self.ready().reason(10.1, 100.842), 'FRONT_STALE')
+        self.assertEqual(self.ready(scan_receive_timeout_s=.9).reason(10.1, 100.842), '')
+        self.assertEqual(self.ready(scan_receive_timeout_s=.9).reason(10.51, 100.842), 'FRONT_STALE')
+        self.assertEqual(self.ready(scan_receive_timeout_s=.9).reason(10.1, 100.91), 'FRONT_STALE')
+
+    def test_repeated_scan_stamp_does_not_extend_receive_timeout(self):
+        guard = self.ready(scan_receive_timeout_s=.9)
+        guard.observe('front', 10., 100.75)
+        guard.observe('rear', 10.15, 100.75)
+        self.assertEqual(guard.reason(10.2, 100.91), 'FRONT_STALE')
 
     def test_replayed_old_stamp_does_not_refresh(self):
         guard = self.ready()
@@ -73,6 +85,31 @@ class WatchdogTest(unittest.TestCase):
             try:
                 self.assertEqual(ledger.held('robot_1')['reason'], 'FRONT_STALE')
                 with self.assertRaises(ValueError):
+                    ledger.reserve(**(request | dict(execution_id='e2')))
+            finally:
+                ledger.close()
+
+    def test_terminal_result_after_safety_cancel_rejection_preserves_hold(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = execution.ExecutionLedger(Path(directory) / 'ledger.sqlite')
+            try:
+                manager = execution.NavigationExecution(ledger)
+                request = dict(execution_id='e1', robot='robot_1', assignment_id='a1',
+                               assignment_generation=1, x=1., y=0., yaw=0.)
+                original = manager.submit(lambda row: None, **request)
+                manager.accepted('e1', True)
+                ledger.hold('robot_1', 'e1', 'FRONT_STALE')
+                manager.cancel('e1', lambda row: None)
+                manager.cancel_response('e1', accepted=False)
+                ledger.transition('e1', 'ACTIVE', 'UNKNOWN', 'INPUT_CANCEL_REJECTED')
+                with self.assertRaisesRegex(ValueError, 'conflicts'):
+                    manager.result('e1', 0)
+                manager.result('e1', 4)
+                terminal = ledger.get('e1')
+                self.assertEqual(terminal['state'], 'ARRIVED')
+                self.assertEqual(terminal['goal_uuid'], original['goal_uuid'])
+                self.assertEqual(ledger.held('robot_1')['reason'], 'FRONT_STALE')
+                with self.assertRaisesRegex(ValueError, 'Robot held'):
                     ledger.reserve(**(request | dict(execution_id='e2')))
             finally:
                 ledger.close()

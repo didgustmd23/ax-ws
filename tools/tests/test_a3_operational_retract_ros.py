@@ -11,9 +11,11 @@ import time
 import unittest
 from uuid import uuid4
 
-from ax_interfaces.action import ExecuteLocalTask, ProtectedArmTrajectory
+from ax_interfaces.action import ExecuteLocalTask, ManipulateObject, ProtectedArmTrajectory
 from ax_interfaces.msg import ActuationState, AssignmentCheckRequest, AssignmentCheckResponse
-from ax_interfaces.msg import GroupTaskList, ResultStatus, RobotTaskStatus
+from ax_interfaces.msg import AttemptUsage, BudgetGrant, GroupTaskList, GroupTaskStatus
+from ax_interfaces.msg import ExecutionLeaseGrant, ExecutionLeaseRequest
+from ax_interfaces.msg import LoadState, ResultStatus, RobotTaskStatus, ToolHoldState
 from ax_interfaces.srv import CheckCommandLease
 import rclpy
 from rclpy.action import ActionClient, ActionServer, CancelResponse, GoalResponse
@@ -23,6 +25,7 @@ from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
+from rosidl_runtime_py.convert import message_to_ordereddict
 from std_msgs.msg import Header
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -31,7 +34,9 @@ for relative in ('src/ax_task_executor', 'src/ax_d4', 'tools/tests'):
 from a3_operational_helpers import retract_goal, stamp_meta, tasks_for
 import ros_test_domain
 from ax_task_executor.local_task_executor import LocalTaskExecutor
-from ax_task_executor.operational_retract import checked_request
+from ax_task_executor.operational_retract import checked_request, execution_id
+from ax_fleet_manager.a3_port import A3ActionPort
+from ax_fleet_manager.group_events import CommandIntent, GoalResponse as D2GoalResponse, StepResult
 
 STATE = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                    durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -62,6 +67,7 @@ class Counterparts(Node):
         self.statuses = []
         self.sequence = 0
         self.revision = 1
+        self.handoff_locked = False
         self.tasks = tasks_for(goal)
         self.task_pub = self.create_publisher(GroupTaskList, '/ax/fleet/tasks', STATE)
         self.joint_pub = self.create_publisher(JointState, '/ax/robot_1/joint_states', 10)
@@ -97,8 +103,10 @@ class Counterparts(Node):
             self.joint_pub.publish(JointState(
                 header=Header(stamp=self.get_clock().now().to_msg()),
                 name=['test_arm_joint'], position=[self.position], velocity=[0.0]))
-        state = ActuationState(robot_id='robot_1', state=ActuationState.STOPPED)
+        state = ActuationState(robot_id='robot_1', state=ActuationState.STOPPED,
+                               block_reasons=['HANDOFF_LOCK'] if self.handoff_locked else [])
         stamp_meta(state.meta, stamp, schema=2)
+        state.meta.source_id = 'a4_safety_gate'
         self.stop_pub.publish(state)
 
     def accept_arm(self, request):
@@ -173,6 +181,9 @@ class OperationalRetractTests(unittest.TestCase):
                          '-p', f'lease_db:={self.folder.name}/lease.db',
                          '-p', f'operational_db:={self.folder.name}/actual.db',
                          '-p', 'enable_retract_arm:=true', '-p', 'retraction_pose_approved:=true',
+                         '-p', 'enable_pick_and_place:=true',
+                         '-p', 'enable_handoff_checks:=true',
+                         '-p', 'pick_and_place_timeout_s:=2.0',
                          '-p', 'retraction_joint_names:=[test_arm_joint]',
                          '-p', 'retraction_joint_positions:=[0.5]',
                          '-p', 'retraction_duration_s:=0.1', '-p', 'retraction_timeout_s:=3.0',
@@ -244,6 +255,199 @@ class OperationalRetractTests(unittest.TestCase):
         self.peer.mode = 'false_success'
         result = self.result(self.send())
         self.assertNotEqual(result.status.outcome, ResultStatus.SUCCEEDED)
+
+    def test_pick_and_stow_calls_c4_twice_and_requires_hold_evidence(self):
+        self.check_manipulation(ExecuteLocalTask.Goal.PICK_AND_STOW, True)
+
+    def test_unload_calls_c4_with_cargo_as_the_pick_frame(self):
+        self.check_manipulation(ExecuteLocalTask.Goal.UNLOAD_AND_PLACE, True)
+
+    def test_c4_success_without_valid_hold_never_sends_place(self):
+        self.check_manipulation(ExecuteLocalTask.Goal.PICK_AND_STOW, False)
+
+    def handoff_request(self, operation, on_transporter=False):
+        goal = deepcopy(self.goal)
+        goal.task_kind = getattr(ExecuteLocalTask.Goal, operation)
+        ref = goal.execution
+        ref.operation, ref.transfer_id = operation, 'xfer-' + str(uuid4())
+        ref.execution_id = execution_id(ref, operation)
+        goal.object_id = 'handoff-box'
+        tasks = tasks_for(goal)
+        task = tasks.tasks[0]
+        task.object_id, task.transfer_id = goal.object_id, ref.transfer_id
+        task.transfer_state = (GroupTaskStatus.TRANSFER_LOCKED
+                               if on_transporter or operation == 'UNLOCK_HANDOFF'
+                               else GroupTaskStatus.TRANSFER_UNKNOWN)
+        if on_transporter:
+            task.manipulator_robot_id, task.transporter_robot_id = 'robot_2', 'robot_1'
+        self.peer.tasks = tasks
+        self.peer.revision += 1
+        self.wait(lambda: self.a3.operational.inputs.matches(goal))
+        return goal
+
+    def test_lock_requires_actual_a4_handoff_block(self):
+        goal = self.handoff_request('LOCK_HANDOFF')
+        handle = self.send(goal)
+        self.assertTrue(handle.accepted)
+        self.assertEqual(self.result(handle).status.outcome, ResultStatus.UNCERTAIN)
+        self.assertFalse(self.peer.child_goals)
+
+    def test_lock_confirmed_with_fresh_a4_stop_and_drive_block(self):
+        self.peer.handoff_locked = True
+        goal = self.handoff_request('LOCK_HANDOFF')
+        handle = self.send(goal)
+        self.assertTrue(handle.accepted)
+        self.assertEqual(self.result(handle).status.outcome, ResultStatus.SUCCEEDED)
+        self.assertFalse(self.peer.child_goals)
+
+    def test_confirm_load_accepts_only_observed_cargo(self):
+        self.peer.handoff_locked = True
+        goal = self.handoff_request('CONFIRM_LOAD', on_transporter=True)
+        publisher = self.peer.create_publisher(LoadState, '/ax/robot_1/load/state', STATE)
+        self.wait(lambda: publisher.get_subscription_count() > 0)
+        handle = self.send(goal)
+        self.assertTrue(handle.accepted)
+        message = LoadState(robot_id='robot_1', object_id=goal.object_id,
+                            state=LoadState.STOWED, source=LoadState.SOURCE_GROUND_TRUTH,
+                            in_zone=True)
+
+        def publish_load():
+            stamp_meta(message.meta, self.peer.get_clock().now().nanoseconds)
+            publisher.publish(message)
+
+        timer = self.peer.create_timer(0.025, publish_load)
+        self.addCleanup(timer.cancel)
+        result = self.result(handle)
+        self.assertEqual((result.status.outcome, result.load_state),
+                         (ResultStatus.SUCCEEDED, LoadState.STOWED))
+        unlock = deepcopy(goal)
+        unlock.task_kind, unlock.execution.operation = ExecuteLocalTask.Goal.UNLOCK_HANDOFF, 'UNLOCK_HANDOFF'
+        unlock.execution.execution_id = execution_id(unlock.execution, unlock.execution.operation)
+        unlocked = self.send(unlock)
+        self.assertTrue(unlocked.accepted)
+        self.assertEqual(self.result(unlocked).status.outcome, ResultStatus.SUCCEEDED)
+
+    def test_unlock_manipulator_requires_released_tool_and_retracted_arm(self):
+        self.peer.handoff_locked = True
+        self.peer.position = 0.5
+        goal = self.handoff_request('UNLOCK_HANDOFF')
+        self.peer.tasks.tasks[0].transfer_state = GroupTaskStatus.TRANSFER_LOCKED
+        self.peer.revision += 1
+        self.wait(lambda: self.a3.arm_retraction_evidence().state == 'RETRACTED'
+                  and self.a3.operational.inputs.matches(goal))
+        publisher = self.peer.create_publisher(ToolHoldState,
+                                               '/ax/robot_1/manipulation/hold_state', STATE)
+        handle = self.send(goal)
+        self.assertTrue(handle.accepted)
+        message = ToolHoldState(robot_id='robot_1', object_id=goal.object_id,
+                                state=ToolHoldState.RELEASED, evidence='TEST_RELEASE')
+
+        def publish_hold():
+            stamp_meta(message.meta, self.peer.get_clock().now().nanoseconds)
+            message.meta.source_id = 'c4_manipulate_object_server'
+            publisher.publish(message)
+
+        timer = self.peer.create_timer(0.025, publish_hold)
+        self.addCleanup(timer.cancel)
+        self.assertEqual(self.result(handle).status.outcome, ResultStatus.SUCCEEDED)
+
+    def check_manipulation(self, kind, publish_valid):
+        goal = deepcopy(self.goal)
+        goal.task_kind = kind
+        ref = goal.execution
+        stowing = kind == ExecuteLocalTask.Goal.PICK_AND_STOW
+        ref.operation = 'PICK_AND_STOW' if stowing else 'UNLOAD_AND_PLACE'
+        ref.transfer_id = 'xfer-' + str(uuid4())
+        ref.execution_id = execution_id(ref, ref.operation)
+        goal.object_id = 'box-1'
+        goal.source_location_id, goal.destination_location_id = 'station_src', 'station_dst'
+        goal.inventory_revision = goal.source_location_revision = goal.destination_location_revision = 1
+        frames = ('map', 'robot_2/cargo_link') if stowing else ('robot_2/cargo_link', 'map')
+        goal.pick_pose.header.frame_id, goal.place_pose.header.frame_id = frames
+        goal.pick_pose.pose.orientation.w = goal.place_pose.pose.orientation.w = 1.
+        goal.budgets = [BudgetGrant(budget_grant_id='budget-' + operation.lower(),
+                                    kind='GRASP_ATTEMPT', granted_attempts=1, time_budget_s=3.,
+                                    allowed_execution_ids=[execution_id(ref, operation)])
+                        for operation in ('PICK', 'PLACE')]
+        tasks = tasks_for(goal)
+        tasks.tasks[0].transfer_id = ref.transfer_id
+        tasks.tasks[0].object_id = goal.object_id
+        tasks.tasks[0].transfer_state = GroupTaskStatus.TRANSFER_LOCKED
+        self.peer.tasks = tasks
+        self.peer.revision += 1
+        observed = []
+        publisher = self.peer.create_publisher(ToolHoldState,
+                                               '/ax/robot_1/manipulation/hold_state', STATE)
+        lease_root = '/ax/robot_1/manipulation/lease'
+        lease_requests = self.peer.create_publisher(ExecutionLeaseRequest, lease_root + '/request', 50)
+        grants = {}
+        self.peer.create_subscription(ExecutionLeaseGrant, lease_root + '/grant',
+                                      lambda event: grants.update({event.request_id: event}), 50)
+
+        def execute_c4(handle):
+            request = handle.request
+            lease_id = uuid4().hex
+            lease_requests.publish(ExecutionLeaseRequest(
+                request_id=lease_id, kind=ExecutionLeaseRequest.FIRST,
+                goal_id=bytes(handle.goal_id.uuid).hex(), c_session_id='test-c4',
+                execution_id=request.execution.execution_id,
+                budget_grant_id=request.budgets[0].budget_grant_id))
+            deadline = time.monotonic() + 0.5
+            while lease_id not in grants and time.monotonic() < deadline:
+                time.sleep(0.005)
+            if lease_id not in grants or not grants[lease_id].granted:
+                handle.abort()
+                return ManipulateObject.Result(status=ResultStatus(outcome=ResultStatus.FAILED))
+            observed.append((request.execution.operation, request.execution.execution_id,
+                             request.target_pose.header.frame_id))
+            state = (ToolHoldState.HELD if request.operation == ManipulateObject.Goal.PICK
+                     else ToolHoldState.RELEASED)
+            message = ToolHoldState(robot_id='robot_1', object_id=request.object_id,
+                                    state=state, evidence='TEST_ATTACH_TRANSITION')
+            stamp_meta(message.meta, self.peer.get_clock().now().nanoseconds,
+                       revision=len(observed))
+            message.meta.source_id = 'c4_manipulate_object_server'
+            message.meta.valid = publish_valid
+            publisher.publish(message)
+            handle.succeed()
+            return ManipulateObject.Result(status=ResultStatus(outcome=ResultStatus.SUCCEEDED),
+                                           object_hold_state=state, attempt_count=1,
+                                           usage=[AttemptUsage(
+                                               budget_grant_id=request.budgets[0].budget_grant_id,
+                                               execution_id=request.execution.execution_id,
+                                               kind='GRASP_ATTEMPT', state=AttemptUsage.FINISHED)])
+
+        server = ActionServer(self.peer, ManipulateObject, '/ax/robot_1/manipulation/execute',
+                              execute_callback=execute_c4, callback_group=ReentrantCallbackGroup())
+        self.addCleanup(server.destroy)
+        self.wait(lambda: self.a3.operational.inputs.matches(goal)
+                  and self.a3.operational.manipulation.server_is_ready()
+                  and lease_requests.get_subscription_count() > 0
+                  and publisher.get_subscription_count() > 0)
+        fields = message_to_ordereddict(goal)
+        execution = fields.pop('execution')
+        inputs = {key: fields.pop(key) for key in ('pick_pose', 'place_pose', 'budgets')}
+        events = []
+        port = A3ActionPort(self.peer, ['robot_1'], {ref.execution_id: inputs},
+                            lambda _, event: events.append(event))
+        self.addCleanup(port.close)
+        intent = CommandIntent('LOCAL_TASK', ref.task_id, ref.step_key, ref.operation,
+                               'robot_1', goal.peer_robot_id, execution, fields, '')
+        self.wait(port.clients['robot_1'].server_is_ready)
+        reserved_uuid = uuid4().hex
+        port.dispatch(intent, reserved_uuid)
+        self.wait(lambda: any(isinstance(event, StepResult) for event in events))
+        self.assertEqual(events[0], D2GoalResponse(reserved_uuid, True, 'LIVE'))
+        self.assertEqual(events[-1].goal_uuid, reserved_uuid)
+        self.assertEqual(events[-1].outcome,
+                         ResultStatus.SUCCEEDED if publish_valid else ResultStatus.UNCERTAIN)
+        replay = self.send(goal)
+        self.assertTrue(replay.accepted)
+        self.assertEqual(self.result(replay).status.outcome,
+                         ResultStatus.SUCCEEDED if publish_valid else ResultStatus.UNCERTAIN)
+        operations = ('PICK', 'PLACE') if publish_valid else ('PICK',)
+        self.assertEqual(observed, [(operation, execution_id(ref, operation), frame)
+                                    for operation, frame in zip(operations, frames)])
 
     def test_missing_d4_confirmation_sends_no_arm_goal(self):
         self.peer.respond = False

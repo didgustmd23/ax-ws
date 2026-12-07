@@ -2,6 +2,7 @@
 """D1 Nav2 adapter. Caller supplies approved IDs; no D2/A4 policy is implemented here."""
 import json
 import math
+import os
 import time
 
 from action_msgs.msg import GoalStatus
@@ -10,16 +11,18 @@ from rclpy.action import ActionClient
 from unique_identifier_msgs.msg import UUID
 from ax_interfaces.msg import ActuationState, LocalizationHealth
 from sensor_msgs.msg import LaserScan
-from rclpy.qos import qos_profile_sensor_data, QoSProfile, DurabilityPolicy
+from rclpy.qos import QoSProfile, DurabilityPolicy, ReliabilityPolicy
 from rclpy.clock import Clock, ClockType
 from rclpy.task import Future
 
 if __package__:
     from .navigation_execution import ExecutionLedger, NavigationExecution, RetryApproval
     from .navigation_watchdog import InputWatchdog
+    from .waiting_location import waiting_goal
 else:
     from navigation_execution import ExecutionLedger, NavigationExecution, RetryApproval
     from navigation_watchdog import InputWatchdog
+    from waiting_location import waiting_goal
 
 
 class NavigationClient:
@@ -31,8 +34,14 @@ class NavigationClient:
 
     STOP_STATE_MAX_AGE_NS = 300_000_000
 
-    def __init__(self, node, robot, database):
+    def __init__(self, node, robot, database, *, scan_receive_timeout_s=None):
         self.node, self.robot = node, robot
+        if scan_receive_timeout_s is None:
+            scan_receive_timeout_s = .5
+            trial_timeout = os.environ.get('AX_D1_SCAN_RECEIVE_TIMEOUT_S')
+            if trial_timeout is not None and node.get_parameter('use_sim_time').value:
+                scan_receive_timeout_s = float(trial_timeout)
+        self.watchdog = InputWatchdog(scan_receive_timeout_s=scan_receive_timeout_s)
         self.ledger = ExecutionLedger(database)
         self.manager = NavigationExecution(self.ledger)
         self.client = ActionClient(node, NavigateToPose, '/ax/' + robot + '/navigate_to_pose')
@@ -42,7 +51,6 @@ class NavigationClient:
         self.handles = {}
         self.current = None
         self.retry_deadline = None
-        self.watchdog = InputWatchdog()
         self.arrival = None
         self.terminal_anchor = None
         self.actuation = None
@@ -55,10 +63,12 @@ class NavigationClient:
             root + '/localization/health', self._health, state_qos),
             node.create_subscription(ActuationState, root + '/safety/actuation_state',
                                      self._actuation, state_qos)]
+        # Freshness needs the newest scan; queued historical scans cannot make a delayed callback current.
+        scan_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         for source in ('front', 'rear'):
             self.subscriptions.append(node.create_subscription(LaserScan,
                 root + '/sensors/' + source + '_lidar/scan_filtered',
-                lambda message, source=source: self._scan(source, message), qos_profile_sensor_data))
+                lambda message, source=source: self._scan(source, message), scan_qos))
         self.timer = node.create_timer(.05, self._supervise,
             clock=Clock(clock_type=ClockType.STEADY_TIME))
 
@@ -170,6 +180,15 @@ class NavigationClient:
         return self.manager.submit(self._send, execution_id=execution_id, robot=self.robot,
             assignment_id=assignment_id, assignment_generation=assignment_generation,
             x=x, y=y, yaw=yaw, check_ready=self._check_ready)
+
+    def submit_waiting(self, location, *, map_revision, location_revision, role, regions, footprint,
+                       execution_id, assignment_id, assignment_generation):
+        """Validate the current registered wait before reserving or sending a Nav2 goal."""
+        x, y, yaw = waiting_goal(location, map_revision=map_revision,
+                                location_revision=location_revision, role=role,
+                                regions=regions, footprint=footprint)
+        return self.submit(execution_id=execution_id, assignment_id=assignment_id,
+                           assignment_generation=assignment_generation, x=x, y=y, yaw=yaw)
 
     def _check_ready(self):
         reason = self._input_reason()

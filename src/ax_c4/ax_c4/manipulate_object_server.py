@@ -47,6 +47,12 @@ from .c4_state_machine import (
 )
 
 
+def _boot_now() -> float:
+    """계약의 수신 TTL·lease·예산 감시에 사용하는 CLOCK_BOOTTIME."""
+
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
 @dataclass
 class _AttachCache:
     """A2 원시 AttachState의 최신 안전 검증 캐시."""
@@ -256,7 +262,7 @@ class ManipulateObjectServer(Node):
 
         if message.robot_id != self.robot_id:
             return
-        self.attach = _AttachCache(message=message, received_at=time.monotonic())
+        self.attach = _AttachCache(message=message, received_at=_boot_now())
 
     def _on_fleet_tasks(self, message):
         """D2 작업 목록을 세션·revision 순서대로 보관한다."""
@@ -266,14 +272,14 @@ class ManipulateObjectServer(Node):
         revision = int(meta.revision)
         with self._fleet_tasks_lock:
             if not meta.valid or not session_id or revision <= 0:
-                self.fleet_tasks = _FleetTaskCache(received_at=time.monotonic())
+                self.fleet_tasks = _FleetTaskCache(received_at=_boot_now())
                 return
             if (session_id == self.fleet_tasks.source_session_id
                     and revision < self.fleet_tasks.revision):
                 return
             self.fleet_tasks = _FleetTaskCache(
                 message=message,
-                received_at=time.monotonic(),
+                received_at=_boot_now(),
                 source_session_id=session_id,
                 revision=revision,
             )
@@ -286,7 +292,7 @@ class ManipulateObjectServer(Node):
         with self._fleet_tasks_lock:
             cache = self.fleet_tasks
             message = cache.message
-            if message is None or time.monotonic() - cache.received_at > 3.0:
+            if message is None or _boot_now() - cache.received_at > 3.0:
                 return None
             meta = message.meta
             stamp_s = meta.header.stamp.sec + meta.header.stamp.nanosec / 1e9
@@ -364,7 +370,7 @@ class ManipulateObjectServer(Node):
 
         with self._hold_lock:
             snapshot = self.hold_states.update(
-                goal.object_id, state, evidence, time.monotonic(),
+                goal.object_id, state, evidence, _boot_now(),
                 evidence_valid=evidence_valid)
             self._publish_hold_snapshot(snapshot)
 
@@ -372,7 +378,7 @@ class ManipulateObjectServer(Node):
         """마지막 상태를 10 Hz로 재발행하되, 만료 상태는 UNKNOWN으로 보낸다."""
 
         with self._hold_lock:
-            snapshot = self.hold_states.current(time.monotonic())
+            snapshot = self.hold_states.current(_boot_now())
             if snapshot is not None:
                 self._publish_hold_snapshot(snapshot)
 
@@ -421,8 +427,8 @@ class ManipulateObjectServer(Node):
                 if kind == ExecutionLeaseRequest.RENEW else 0
             )
             self.lease_request_pub.publish(request)
-            deadline = time.monotonic() + 1.0
-            while time.monotonic() < deadline and rclpy.ok():
+            deadline = _boot_now() + 1.0
+            while _boot_now() < deadline and rclpy.ok():
                 message = self.grants.pop(request_id, None)
                 if message is not None:
                     return LeaseGrant(
@@ -441,7 +447,7 @@ class ManipulateObjectServer(Node):
     def _ensure_runtime(self, goal: GoalSnapshot, execution):
         """물리 명령 직전에 lease와 실행 시간 예산을 다시 확인한다."""
 
-        now = time.monotonic()
+        now = _boot_now()
         check = self.machine.check_runtime(goal.execution_id, now)
         if not check.ok:
             return check
@@ -456,16 +462,16 @@ class ManipulateObjectServer(Node):
                     "A3 lease renewal response was not received",
                 )
             renewed = self.machine.renew_lease(
-                goal.execution_id, grant, time.monotonic())
+                goal.execution_id, grant, _boot_now())
             if not renewed.ok:
                 return renewed
-        return self.machine.check_runtime(goal.execution_id, time.monotonic())
+        return self.machine.check_runtime(goal.execution_id, _boot_now())
 
     def _wait_future(self, future, timeout_s: float, goal_handle=None):
         """ROS Future를 제한 시간 안에서 기다린다. 무한 대기는 안전하지 않다."""
 
-        deadline = time.monotonic() + timeout_s
-        while not future.done() and time.monotonic() < deadline and rclpy.ok():
+        deadline = _boot_now() + timeout_s
+        while not future.done() and _boot_now() < deadline and rclpy.ok():
             if goal_handle is not None and goal_handle.is_cancel_requested:
                 return None
             time.sleep(0.01)
@@ -524,7 +530,7 @@ class ManipulateObjectServer(Node):
         result = self._wait_future(
             handle.get_result_async(),
             min(5.0, execution.lease.lease_s,
-                max(0.0, execution.budget_deadline_s - time.monotonic())),
+                max(0.0, execution.budget_deadline_s - _boot_now())),
             goal_handle,
         )
         self.active_arm_goal = None
@@ -573,7 +579,7 @@ class ManipulateObjectServer(Node):
         if self.mock_execution:
             return True, "MOCK_ATTACH_STATE"
         message = self.attach.message
-        if message is None or time.monotonic() - self.attach.received_at > self.state_ttl_s:
+        if message is None or _boot_now() - self.attach.received_at > self.state_ttl_s:
             return False, "ATTACH_STATE_STALE"
         stamp = message.meta.header.stamp.sec + message.meta.header.stamp.nanosec / 1e9
         now = self.get_clock().now().nanoseconds / 1e9
@@ -642,7 +648,7 @@ class ManipulateObjectServer(Node):
             self.machine.finish_attempt(
                 execution.goal.execution_id,
                 attempt_state,
-                time.monotonic(),
+                _boot_now(),
                 result.error_code,
             )
         final = self.machine.finish(execution.goal.execution_id, result)
@@ -769,7 +775,7 @@ class ManipulateObjectServer(Node):
             return self._finish(goal_handle, execution, ExecutionResult(
                 "UNCERTAIN", "LEASE_RESYNC_UNCERTAIN", "A3 lease response was not received"))
         lease_check = self.machine.set_lease(
-            goal.execution_id, grant, time.monotonic())
+            goal.execution_id, grant, _boot_now())
         if not lease_check.ok:
             return self._finish(goal_handle, execution, ExecutionResult(
                 "FAILED", lease_check.reason_code, lease_check.detail))
@@ -790,7 +796,7 @@ class ManipulateObjectServer(Node):
                     "UNCERTAIN" if runtime.reason_code == "LEASE_RESYNC_UNCERTAIN" else "FAILED",
                     runtime.reason_code, runtime.detail))
             attempt_check = self.machine.start_attempt(
-                goal.execution_id, time.monotonic())
+                goal.execution_id, _boot_now())
             if not attempt_check.ok:
                 return self._finish(goal_handle, execution, ExecutionResult(
                     "FAILED", attempt_check.reason_code, attempt_check.detail))

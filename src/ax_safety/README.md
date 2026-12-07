@@ -116,6 +116,16 @@ D-06 정지 판정(STOPPED)은 수신한 피드백 표본의 stamp(시뮬레이�
 A2 시뮬레이션에서 함께 시작하려면 `simulation.launch.py safety:=true`를 사용한다.
 시뮬레이션이나 실제 입력 없이 기본 잠금 상태인 것은 정상이다.
 
+## A4/B4 G1·P2 개발용 기준 및 증거
+
+Issue #96·#97·#111·#112·#113의 A4/B4 기준 초안은
+[`config/g1_p2_criteria_dev.yaml`](config/g1_p2_criteria_dev.yaml)에 둔다.
+계약에서 확정된 D-05/D-06/D-09 값과, 실측·팀 승인 전이라 `null`·`not_judged`·`recorded`로
+남긴 제안값을 파일 안에서 구분한다. 4대 P2 RTF·자원·지연과 차체 미끄러짐은
+[`G1/P2 증거 문서`](../../docs/evidence/g1_p2/README.md)에 환경, 명령, 결과, 제한을 기록한다.
+이 기준 파일은 공통 계약을 변경하지 않으며, 낮은 RTF나 입력 불확실성을 이유로
+`SENSOR_STALE`, `SAFETY_STOP`, `TIME_INVALID` 같은 fail-closed 조건을 완화하지 않는다.
+
 ## 검사
 
 ```bash

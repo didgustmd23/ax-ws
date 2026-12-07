@@ -207,7 +207,13 @@ class ExecutionLedger:
             allowed = {'ACTIVE', 'CANCEL_REQUESTED'}
             if reconciled:
                 allowed.update(('SENDING', 'UNKNOWN'))
-            if row['state'] not in allowed:
+            # Cancel acknowledgement can arrive after Nav2 finishes the same goal.
+            # The live result callback still belongs to that original goal handle.
+            late_result_after_cancel_rejection = (
+                row['state'] == 'UNKNOWN' and row['detail'] == 'INPUT_CANCEL_REJECTED'
+                and state != 'UNKNOWN'
+            )
+            if row['state'] not in allowed and not late_result_after_cancel_rejection:
                 raise ValueError('Result conflicts with local execution state')
             if state in ('CANCELED', 'ABORTED', 'UNKNOWN'):
                 self.hold(row['robot'], execution_id, 'NAV2_' + state)

@@ -285,6 +285,33 @@ ros2 run ax_fleet_manager group_dev_publisher --ros-args -p store_path:=/tmp/<�
 
 ## 개발 live 연결 노드(`d2_dev_live`)
 
+파일을 사용하는 개발 실행에서는 D2 원장과 로봇별 D1 원장의 SQLite 저널을 기본적으로
+WAL로 연다. 원장 연결의 `synchronous=FULL` 설정은 유지한다. SQLite WAL은 같은
+호스트의 로컬 파일시스템을 사용한다. `sqlite_wal:=false`를 지정하면 파일의 기존
+저널 모드를 유지한다.
+
+`waiting_regions_file:=<B3 구역 JSON>`을 지정하면 혼합 개발 모드에서 `WAIT` 지점으로
+향하는 주행 요청은 `/ax/dev/d2/inventory`의 최신 등록 정보와 함께 D1의
+`submit_waiting()`으로 보낸다. 카탈로그와 B3 파일의 지도 revision이 일치해야 한다.
+입고 설정의 각 역할별 `stop_poses`에는 `position_tolerance_m`과
+`yaw_tolerance_rad`를 함께 지정한다. D1은 지점 상태, 자세 허용오차, 로봇 외곽과
+B3 구역 승인을 확인한 뒤 주행을 예약한다.
+
+`a3_goal_inputs_file:=<JSON>`은 실제 A3 Action 연결을 시험할 때 사용한다. 입력은
+실행 ID별로 `pick_pose`, `place_pose`, `budgets`를 제공한다. D2의 원장에 예약된
+Goal UUID를 A3에 사용하며 수락·종료 응답을 동일 UUID로 대조한다. 실제 A3 선택 시
+모의 상대의 응답과 관측은 발행하지 않는다. 집기·하역·팔 후퇴·인계 잠금 확인 및
+적재 확인 요청을 보내며, 지정 운송 로봇의 `a3_sim_cargo_load` 관측을 함께 사용한다.
+팔 후퇴는 `arm_retraction_profiles_file:=<JSON>`의 승인 자세와 실제 `joint_states`로
+관측한다. `sim_placement_file:=<JSON>`은 시험용 Gazebo 월드의 배치 범위를 정의한다.
+파일에는 `approved: true`, `world`, `map_revision`과 지점별 `location_revision`,
+월드 좌표 `bounds_xyz`를 넣는다. 배치 확인은 해당 물체의 최신 위치가 범위 안에서
+0.5초 동안 이동하지 않았을 때 발생한다. 목적지에 도착했다는 Nav2 결과만으로
+배치 관측을 만들지 않는다. 이 실행 경로의 작업 목록은 개발 토픽에 발행된다.
+
+실행 예시는 `ros2 launch ax_fleet_manager d2_live_dev.launch.py
+store_path:=/tmp/ax-d2-check/d2.sqlite d1_store_dir:=/tmp/ax-d2-check/d1`이다.
+
 ```bash
 source /opt/ros/jazzy/setup.bash && source <격리 install>/setup.bash   # ax_navigation·ax_fleet_manager
 ros2 launch ax_fleet_manager d2_live_dev.launch.py store_path:=/tmp/<폴더>/d2.sqlite d1_store_dir:=/tmp/<폴더>/d1

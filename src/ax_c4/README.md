@@ -45,7 +45,28 @@ C4는 `/ax/fleet/tasks`의 `GroupTaskList` 계약을 받아 작업 ID·인계 �
 ## 구현 상태
 
 - 구현: Goal 검증, PICK/PLACE 상태 흐름, 중복·lease·예산·취소 처리,
-  A4 Action/A2 Service 연결 골격, AttachState 검증, ToolHoldState 발행,
+  A4 Action과 A2 Service 호출, AttachState 검증, ToolHoldState 발행,
   D2 작업 상태의 계약 기반 상대 로봇 검증
-- 미연동 또는 미검증: C2/C3 후보 검증·IK·충돌 회피, 실제 A3 lease 서버,
-  실제 A2/A4 종단 실행, 실제 운영 D2 publisher와의 종단 연결, D4 예산 원장
+- 운영 통합 검증 항목: C2/C3 후보 검증·IK·충돌 회피, 운영 D2 작업과
+  A3 권한·D4 예산 원장의 연동, 승인된 작업 궤적을 사용하는 전체 이송
+
+## 검증된 팔 궤적 입력
+
+`verified_trajectories_file`을 지정하면 실제 모드의 C4가 상위 작업에서 생성한 실행 ID별로
+검증된 궤적을 찾는다. `team_handoff.launch.py`에서는 `c4_verified_trajectories_file`로
+같은 파일을 지정한다. JSON 최상위에는 `approved: true`와 `executions`를 둔다.
+각 실행에는 `object_id`, `operation`(`PICK` 또는 `PLACE`), `target`
+(`frame_id`, `position`, `orientation`), `joint_names`, `start_positions`,
+`points`(`time_ms`, `positions`, 선택 `velocities`)를 설정한다.
+
+대상 좌표·물체·작업 종류가 정확히 일치하고, 새 관절 표본이 검증된 시작 자세에
+가까우며 정지했을 때 기존 A3 lease와 A4 보호 Action 경로로 전달한다. 궤적 파일에는
+해당 작업 환경에서 별도로 검증된 경로를 넣는다. C4는 파일의 관절값으로 IK나
+충돌 경로를 새로 계산하지 않는다.
+실행 중에는 상위 시간 예산과 A3 lease를 계속 확인하고 필요할 때 lease를 갱신한다.
+A3 응답의 유효 시간은 해당 요청을 보낸 단조 시각부터 계산한다.
+A2 명령 전에는 빈 공구 또는 대상 물체의 보유 상태를 확인하고, 명령 뒤에는
+같은 소스 세션의 새 AttachState revision으로 결과를 확인한다. 관절 상태와
+AttachState의 물리 시각이 /clock을 앞서 도착하면 확인 가능한 표본을 기다린다.
+A2의 같은 세션에서 새 증거가 이어질 때만 보유 상태를 갱신한다. 새 증거가
+끊기면 보유 상태는 기존 TTL에 따라 UNKNOWN이 된다.

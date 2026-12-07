@@ -8,6 +8,7 @@ Nav2·ROS는 쓰지 않는다. 조작·적재·배치·팔 후퇴·로컬 작업
 import importlib.util
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -26,7 +27,7 @@ from ax_fleet_manager.group_events import (  # noqa: E402
 from ax_fleet_manager.group_machine import EngineLimits  # noqa: E402
 from ax_fleet_manager.inventory import parse_catalog  # noqa: E402
 from ax_fleet_manager.live_adapters import (  # noqa: E402
-    D1NavigationPort, actuation_fields, actuation_rejection,
+    D1NavigationPort, WaitingInput, actuation_fields, actuation_rejection,
 )
 from ax_fleet_manager.live_bridge import (  # noqa: E402
     LiveBridge, admit_fixture_once, d1_events,
@@ -62,6 +63,56 @@ def load_d1_execution():
 
 
 D1 = load_d1_execution()
+
+
+def test_wait_destination_uses_d1_wait_validation_and_current_inventory():
+    wait_catalog = parse_catalog(catalog_dict({'wait_src': 'WAIT'}, map_revision=3))
+    intent = SimpleNamespace(
+        robot_id='robot_2', step_key='src_nav_transporter',
+        args=dict(location_id='wait_src', map_revision=3, location_revision=1),
+        execution=dict(execution_id='wait-execution', assignment_id='assignment',
+                       assignment_generation=1))
+    footprint = [[-0.2, -0.2], [0.2, -0.2], [0.2, 0.2], [-0.2, 0.2]]
+    ros_now = SimpleNamespace(nanoseconds=10**9)
+    regions = {'map_revision': 3}
+    waiting = WaitingInput(lambda: ros_now, regions, {'robot_2': {'footprint_xy_m': footprint}})
+    calls = []
+
+    def submit_waiting(location, **kwargs):
+        calls.append((location, kwargs))
+        return {'goal_uuid': 'd1-wait-uuid'}
+
+    client = SimpleNamespace(submit_waiting=submit_waiting)
+    port = D1NavigationPort({'robot_2': client}, wait_catalog, enabled=True, waiting_input=waiting)
+    location = SimpleNamespace(location_id='wait_src')
+    meta = SimpleNamespace(source_id='d2_dev_intake', schema_version=1, source_session_id='intake',
+                           revision=2, valid=True,
+                           header=SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=0)))
+    message = SimpleNamespace(meta=meta, map_revision=3, locations=[location])
+    with pytest.raises(PortError, match='WAIT_INVENTORY_UNAVAILABLE'):
+        port.dispatch(intent)
+    waiting.observe(message)
+    waiting.observe(SimpleNamespace(meta=SimpleNamespace(**(vars(meta) | {'revision': 1})),
+                                    map_revision=2, locations=[]))
+    assert port.dispatch(intent) == 'd1-wait-uuid'
+    assert calls == [(location, dict(**intent.execution, map_revision=3, location_revision=1,
+                                    role='TRANSPORTER', regions=regions, footprint=footprint))]
+    ros_now.nanoseconds = 5 * 10**9
+    with pytest.raises(PortError, match='WAIT_INVENTORY_STALE'):
+        port.dispatch(intent)
+    assert len(calls) == 1
+
+
+def test_catalog_keeps_both_wait_pose_tolerances():
+    raw = catalog_dict({'wait_src': 'WAIT'})
+    pose = raw['locations']['wait_src']['stop_poses']['TRANSPORTER']
+    pose.update(position_tolerance_m=0.02, yaw_tolerance_rad=0.1)
+    catalog = parse_catalog(raw)
+    assert catalog.get('wait_src')['stop_poses']['TRANSPORTER'] == pose
+
+    pose.pop('yaw_tolerance_rad')
+    with pytest.raises(gm.SpecError, match='yaw_tolerance_rad'):
+        parse_catalog(raw)
 
 
 class FakeFuture:

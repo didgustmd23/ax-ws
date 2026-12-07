@@ -3,8 +3,9 @@
 인자: store_path(D2 원장, 필수), d1_store_dir(D1 로봇별 원장 폴더, 필수), live_file(기본 패키지
 config/dev_live.json, 정차 자세는 미검증 가정값), robot_ids(쉼표 구분, 기본 robot_1~robot_4),
 map_revision(기본 2), use_sim_time(기본 true: Gazebo·Nav2와 같이 띄움),
-output_topic(기본 /ax/dev/d2_live/fleet_tasks).
-모드는 DEVELOPMENT_MIXED, live_kinds는 ACTUATION·NAVIGATION 고정이다(노드가 그 밖을 시작 거부).
+output_topic(기본 /ax/dev/d2_live/fleet_tasks), sqlite_wal(기본 true),
+waiting_regions_file(선택, B3 구역 JSON), a3_goal_inputs_file(선택, 실제 A3 시험 요청 입력).
+DEVELOPMENT_MIXED에서 A3 입력 파일을 지정하면 LOCAL_TASK를 live로 추가한다.
 """
 from pathlib import Path
 
@@ -22,21 +23,32 @@ LIVE_KINDS = ['ACTUATION', 'NAVIGATION']
 def launch_nodes(context):
     value = {name: LaunchConfiguration(name).perform(context) for name in (
         'store_path', 'd1_store_dir', 'live_file', 'robot_ids', 'map_revision', 'use_sim_time',
-        'output_topic')}
+        'output_topic', 'sqlite_wal', 'waiting_regions_file', 'a3_goal_inputs_file',
+        'arm_retraction_profiles_file', 'sim_placement_file')}
     sim = value['use_sim_time'].lower() == 'true'
     robots = [robot.strip() for robot in value['robot_ids'].split(',') if robot.strip()]
+    live_kinds = LIVE_KINDS + (['LOCAL_TASK', 'HOLD', 'LOAD'] if value['a3_goal_inputs_file'] else [])
+    if value['arm_retraction_profiles_file']:
+        live_kinds += ['ARM_RETRACTED']
+    if value['sim_placement_file']:
+        live_kinds += ['PLACEMENT']
 
     live = Node(package='ax_fleet_manager', executable='d2_dev_live', name='d2_dev_live',
                 output='screen',
-                parameters=[{'mode': MIXED, 'live_kinds': LIVE_KINDS, 'robot_ids': robots,
+                parameters=[{'mode': MIXED, 'live_kinds': live_kinds, 'robot_ids': robots,
                              'store_path': value['store_path'],
                              'd1_store_dir': value['d1_store_dir'],
                              'live_file': value['live_file'],
+                             'sqlite_wal': value['sqlite_wal'].lower() == 'true',
+                             'waiting_regions_file': value['waiting_regions_file'],
+                             'a3_goal_inputs_file': value['a3_goal_inputs_file'],
+                             'arm_retraction_profiles_file': value['arm_retraction_profiles_file'],
+                             'sim_placement_file': value['sim_placement_file'],
                              'map_revision': int(value['map_revision']),
                              'use_sim_time': sim}])
     publisher = Node(package='ax_fleet_manager', executable='group_dev_publisher',
                      name='d2_group_dev_publisher', output='screen',
-                     parameters=[{'mode': MIXED, 'live_kinds': LIVE_KINDS,
+                     parameters=[{'mode': MIXED, 'live_kinds': live_kinds,
                                   'store_path': value['store_path'],
                                   'output_topic': value['output_topic'],
                                   'use_sim_time': sim}])
@@ -51,6 +63,11 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('store_path'),
         DeclareLaunchArgument('d1_store_dir'),
+        DeclareLaunchArgument('sqlite_wal', default_value='true', choices=['false', 'true']),
+        DeclareLaunchArgument('waiting_regions_file', default_value=''),
+        DeclareLaunchArgument('a3_goal_inputs_file', default_value=''),
+        DeclareLaunchArgument('arm_retraction_profiles_file', default_value=''),
+        DeclareLaunchArgument('sim_placement_file', default_value=''),
         DeclareLaunchArgument('live_file', default_value=str(share / 'config' / 'dev_live.json')),
         DeclareLaunchArgument('robot_ids', default_value='robot_1,robot_2,robot_3,robot_4'),
         DeclareLaunchArgument('map_revision', default_value='2'),

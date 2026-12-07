@@ -69,6 +69,7 @@ class GoalSnapshot:
     peer_verified: bool
     budgets: tuple[Budget, ...]
     has_candidate_preference: bool = False
+    target_pose_values: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -82,6 +83,13 @@ class LeaseGrant:
     granted: bool
     lease_s: float
     reason_code: str = ""
+    requested_at_s: float | None = None
+
+    def start_at(self, received_at_s: float) -> float | None:
+        started_at = received_at_s if self.requested_at_s is None else self.requested_at_s
+        if not 0 <= received_at_s - started_at < self.lease_s < math.inf:
+            return None
+        return started_at
 
 
 @dataclass(frozen=True)
@@ -249,6 +257,7 @@ class C4StateMachine:
                 str(goal.operation),
                 goal.peer_robot_id,
                 goal.target_frame,
+                repr(goal.target_pose_values),
             )
         )
         return sha256(value.encode("utf-8")).hexdigest()
@@ -352,7 +361,8 @@ class C4StateMachine:
         PICK/PLACE 성공을 발행하지 않는다.
         """
 
-        if message_robot_id != robot_id or message_object_id != object_id:
+        allowed_objects = (object_id,) if want_attached else (object_id, "")
+        if message_robot_id != robot_id or message_object_id not in allowed_objects:
             return Validation(False, "ATTACH_STATE_MISMATCH", "robot or object does not match")
         if not meta_valid or revision <= 0 or not source_session_id:
             return Validation(False, "ATTACH_STATE_INVALID", "AttachState metadata is invalid")
@@ -402,12 +412,11 @@ class C4StateMachine:
             return Validation(False, grant.reason_code or "LEASE_EXPIRED", "A3 did not grant the lease")
         if grant.goal_id != execution.goal.goal_id or grant.execution_id != execution.goal.execution_id:
             return Validation(False, "GOAL_MISMATCH", "lease does not belong to this Goal")
-        # lease_s는 grant를 받은 시점부터의 지속시간이며 elapsed_s는
-        # monotonic 기준의 절대 시각이다. 두 값을 직접 비교하지 않는다.
-        if grant.lease_generation <= 0 or not math.isfinite(grant.lease_s) or grant.lease_s <= 0:
+        started_at = grant.start_at(elapsed_s)
+        if grant.lease_generation <= 0 or started_at is None:
             return Validation(False, "LEASE_EXPIRED", "lease is empty or already expired")
         execution.lease = grant
-        execution.lease_started_at = elapsed_s
+        execution.lease_started_at = started_at
         return Validation(True)
 
     def renew_lease(self, execution_id: str, grant: LeaseGrant, elapsed_s: float) -> Validation:
@@ -420,15 +429,19 @@ class C4StateMachine:
         execution = self.active.get(execution_id)
         if execution is None or execution.lease is None:
             return Validation(False, "GOAL_MISMATCH", "execution has no active lease")
+        if execution.revoke_reason:
+            return Validation(False, execution.revoke_reason, "lease was revoked")
+        if elapsed_s - execution.lease_started_at >= execution.lease.lease_s:
+            return Validation(False, "LEASE_EXPIRED", "previous lease expired before renewal")
         if grant.goal_id != execution.goal.goal_id or grant.execution_id != execution_id:
             return Validation(False, "GOAL_MISMATCH", "renewed lease does not belong to this Goal")
         if grant.lease_generation != execution.lease.lease_generation:
             return Validation(False, "LEASE_REVOKED", "lease generation changed unexpectedly")
-        if (not grant.granted or not math.isfinite(grant.lease_s)
-                or grant.lease_s <= 0):
+        started_at = grant.start_at(elapsed_s)
+        if not grant.granted or started_at is None:
             return Validation(False, grant.reason_code or "LEASE_EXPIRED", "renewal was not granted")
         execution.lease = grant
-        execution.lease_started_at = elapsed_s
+        execution.lease_started_at = started_at
         return Validation(True)
 
     def check_runtime(self, execution_id: str, now_s: float) -> Validation:

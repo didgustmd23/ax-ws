@@ -33,19 +33,20 @@
   <!-- Python ROS 노드 API와 깊이 영상·카메라 보정·거리 메시지. -->
   <exec_depend>rclpy</exec_depend>
   <exec_depend>sensor_msgs</exec_depend>
-  <exec_depend>gz_transport_vendor</exec_depend>
-  <exec_depend>gz_msgs_vendor</exec_depend>
+  <depend>gz_transport_vendor</depend>
+  <depend>gz_msgs_vendor</depend>
+  <depend>rclcpp</depend>
+  <depend>rosgraph_msgs</depend>
   <!-- 과거 높이 감시 코드·ROS 회귀 검사에 사용하는 메시지와 서비스 타입. -->
   <exec_depend>std_msgs</exec_depend>
   <test_depend>std_srvs</test_depend>
   <!-- 깊이 영상 배열 변환과 높이 계산에 쓰는 NumPy. -->
   <exec_depend>python3-numpy</exec_depend>
 
-  <!-- 시험·검증에 필요한 제어기, 관절 궤적, 시계 메시지와 수치 계산 라이브러리. -->
+  <!-- 시험·검증에 필요한 제어기, 관절 궤적과 수치 계산 라이브러리. -->
   <test_depend>controller_manager_msgs</test_depend>
   <test_depend>control_msgs</test_depend>
   <test_depend>trajectory_msgs</test_depend>
-  <test_depend>rosgraph_msgs</test_depend>
   <test_depend>python3-numpy</test_depend>
   <test_depend>python3-scipy</test_depend>
 

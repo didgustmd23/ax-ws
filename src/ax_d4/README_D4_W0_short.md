@@ -104,3 +104,14 @@ A3 mock publisher의 상태는 `meta.valid=false`, `MOCK_ONLY`이므로 D4가
 
 실제 Ubuntu ROS2 시험을 통과하기 전까지는 D4 W0를 “코드·오프라인 시험 완료,
 ROS2 종단 검증 대기” 상태로 봅니다.
+
+## A3 배정 확인 응답
+
+`d4_assignment_checks`는 A3의 배정 확인 요청을 처리한다. D2 원장을 읽기
+전용으로 열고, 최신 작업 목록과 원장의 작업 revision·배정 세대·역할·인계 상태가
+일치할 때 현재 배정을 확인한다. 원장 오류, 보류, 취소 또는 입력 만료 시 거절한다.
+
+격리 Gazebo 시험에서는 `team_handoff.launch.py`에
+`assignment_d2_store_path`, `assignment_fleet_source`, `fleet_tasks_topic`을 지정한다.
+예를 들어 D2 기본 개발 발행자의 출처는 `d2_dev_mixed:store`, 토픽은
+`/ax/dev/d2_live/fleet_tasks`다. 개발 경로는 시뮬레이션 시계가 필요하다.

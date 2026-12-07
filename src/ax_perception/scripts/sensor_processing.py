@@ -5,6 +5,7 @@
 실물 보정 추정이나 위험/적재 판정을 수행하지 않는다.
 """
 from collections import deque
+from array import array
 from copy import deepcopy
 import math
 import time
@@ -143,15 +144,14 @@ def checked_image(message, depth=False):
 
 def cleaned_depth(message, minimum, maximum):
     checked_image(message, depth=True)
-    result = deepcopy(message)
     endian = '>' if message.is_bigendian else '<'
+    data = array('B', message.data)
     values = np.ndarray((message.height, message.width), dtype=endian + 'f4',
-                        buffer=message.data, strides=(message.step, 4))
-    data = bytearray(message.data)
-    output = np.ndarray(values.shape, dtype=endian + 'f4', buffer=data, strides=(message.step, 4))
-    output[~np.isfinite(values) | (values < minimum) | (values > maximum)] = np.nan
-    result.data = bytes(data)
-    return result
+                        buffer=data, strides=(message.step, 4))
+    values[~np.isfinite(values) | (values < minimum) | (values > maximum)] = np.nan
+    return Image(header=deepcopy(message.header), height=message.height, width=message.width,
+                 encoding=message.encoding, is_bigendian=message.is_bigendian,
+                 step=message.step, data=data)
 
 
 def checked_camera_info(message):
@@ -202,6 +202,7 @@ class SensorProcessing(Node):
     def __init__(self):
         super().__init__('sensor_processing')
         defaults = {'robot_id': 'robot_1', 'manipulator': True, 'tool_tof': True,
+                    'process_cameras': True,
                     'max_age_s': 0.5, 'future_tolerance_s': 0.05,
                     'sync_slop_s': 0.03, 'missing_timeout_s': 2.0,
                     'depth_min_m': 0.05, 'depth_max_m': 5.0,
@@ -238,6 +239,12 @@ class SensorProcessing(Node):
             self.tof_pending = deque()
             self.subscribe(Range, 'tool_tof/raw', 'tool_tof_link', self.queue_tof)
             self.create_timer(.01, self.drain_tof, clock=Clock(clock_type=ClockType.STEADY_TIME))
+        if self.cfg['process_cameras']:
+            self.setup_cameras()
+        # 시뮬레이션 일시정지/센서 단절 중에도 진단은 벽시계로 계속 발행한다.
+        self.create_timer(0.5, self.report, clock=Clock(clock_type=ClockType.STEADY_TIME))
+
+    def setup_cameras(self):
         for name in (('front_rgb', 'arm_rgb') if self.cfg['manipulator'] else ('front_rgb',)):
             pub = self.create_publisher(Image, f'sensors/{name}/processed/image_raw', SENSOR)
             self.subscribe(Image, name + '/image_raw', name + '_optical_frame',
@@ -251,8 +258,6 @@ class SensorProcessing(Node):
                 self.outputs[name, part] = self.create_publisher(cls, f'sensors/{name}/processed/{part}', SENSOR)
                 self.subscribe(cls, f'{name}/{part}', name + '_optical_frame',
                                lambda msg, name=name, part=part: self.rgbd(name, part, msg))
-        # 시뮬레이션 일시정지/센서 단절 중에도 진단은 벽시계로 계속 발행한다.
-        self.create_timer(0.5, self.report, clock=Clock(clock_type=ClockType.STEADY_TIME))
 
     def observe_clock(self, now):
         if now < self.clock_previous:
@@ -368,7 +373,8 @@ class SensorProcessing(Node):
 
     def rgb(self, message, publisher):
         checked_image(message)
-        publisher.publish(message)
+        if publisher.get_subscription_count():
+            publisher.publish(message)
 
     def rgbd(self, name, part, message):
         if part == 'camera_info':
@@ -388,14 +394,24 @@ class SensorProcessing(Node):
             return
         if len({(m.width, m.height) for m in chosen.values()}) != 1:
             raise ValueError('RGB/depth/CameraInfo size mismatch')
-        chosen['depth_image'] = cleaned_depth(chosen['depth_image'], self.cfg['depth_min_m'], self.cfg['depth_max_m'])
+        points = self.outputs[name, 'points']
+        points_requested = bool(points.get_subscription_count())
+        depth_requested = bool(self.outputs[name, 'depth_image'].get_subscription_count())
         depth = chosen['depth_image']
         values = np.ndarray((depth.height, depth.width), dtype=('>' if depth.is_bigendian else '<') + 'f4',
                             buffer=depth.data, strides=(depth.step, 4))
-        valid_ratio = float(np.count_nonzero(np.isfinite(values))) / values.size
-        cloud = optical_cloud(depth, chosen['camera_info'], chosen['image'])
+        minimum, maximum = self.cfg['depth_min_m'], self.cfg['depth_max_m']
+        valid = np.isfinite(values) & (values >= minimum) & (values <= maximum)
+        valid_ratio = float(np.count_nonzero(valid)) / values.size
+        if depth_requested or points_requested:
+            depth = cleaned_depth(depth, minimum, maximum)
+            chosen['depth_image'] = depth
+        cloud = optical_cloud(depth, chosen['camera_info'], chosen['image']) if points_requested else None
         for key, msg in chosen.items():
-            self.outputs[name, key].publish(msg)
+            publisher = self.outputs[name, key]
+            requested = depth_requested if key == 'depth_image' else publisher.get_subscription_count()
+            if requested:
+                publisher.publish(msg)
             # 일치한 프레임과 그 이전은 버려 중복 쌍 발행·무한 적체를 막는다.
             while queues[key] and stamp(queues[key][0]) <= stamp(msg):
                 queues[key].popleft()
@@ -409,7 +425,8 @@ class SensorProcessing(Node):
             reason=f'RGB-D synchronized; skew {max(times)-min(times):.6f} s')
         self.health[name + '/depth_valid'] = dict(received=received, ok=valid_ratio > 0,
             reason=reason, valid_depth_fraction=valid_ratio)
-        self.outputs[name, 'points'].publish(cloud)
+        if cloud is not None:
+            points.publish(cloud)
 
     def report(self):
         self.observe_clock(self.get_clock().now().nanoseconds * 1e-9)

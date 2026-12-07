@@ -32,6 +32,7 @@ setup(
             'gazebo_mock_display = ax_task_executor.gazebo_mock_display:main',
             'lease_check = ax_task_executor.lease_check:main',
             'local_task_executor = ax_task_executor.local_task_executor:main',
+            'sim_cargo_load = ax_task_executor.sim_cargo_load:main',
         ],
     },
 )

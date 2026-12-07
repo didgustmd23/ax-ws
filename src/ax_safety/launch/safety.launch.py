@@ -74,6 +74,11 @@ def launch_nodes(context):
         Node(package='ax_safety', executable='a4_supervisor_node', namespace=['/ax/', robot_id], output='screen',
              parameters=[{'robot_id': robot_id,
                           'use_sim_time': True,
+                          # 비어 있으면 기존처럼 필수 heartbeat를 정하지 않는다.
+                          # 예: "b4_risk_node,a3_executor"를 주면 A4가 두 프로세스의
+                          # heartbeat 누락·만료를 PEER_STATE_STALE로 차단한다.
+                          'required_supervised_components': LaunchConfiguration(
+                              'required_supervised_components'),
                           # D4가 전역 SAFE_STOP을 소유하므로 기본값은 false다.
                           # 팀 합의 후에만 D4 서비스 자동 요청을 활성화한다.
                           'request_system_safe_stop': False}]),
@@ -97,5 +102,10 @@ def generate_launch_description():
         DeclareLaunchArgument('operational_permits_verified', default_value='false'),
         DeclareLaunchArgument('travel_envelope_verified', default_value='false'),
         DeclareLaunchArgument('arm_operation_verified', default_value='false'),
+        DeclareLaunchArgument(
+            'required_supervised_components',
+            default_value='',
+            description='A4가 heartbeat를 감독할 쉼표 구분 노드 식별자 목록',
+        ),
         OpaqueFunction(function=launch_nodes),
     ])

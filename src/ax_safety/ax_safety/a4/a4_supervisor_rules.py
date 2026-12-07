@@ -12,9 +12,10 @@ from enum import Enum
 import json
 import math
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Iterable, Optional
 
 
+# ROS 시계 검증 결과. UNKNOWN은 아직 판단에 필요한 관찰 창이 채워지지 않은 상태다.
 class TimeState(str, Enum):
     UNKNOWN = "UNKNOWN"
     RUNNING = "RUNNING"
@@ -23,6 +24,7 @@ class TimeState(str, Enum):
     RTF_OUT_OF_RANGE = "RTF_OUT_OF_RANGE"
 
 
+# A4 감독기의 고장 감지, 정지 확인, 복구 검사를 표현하는 상태.
 class SupervisorState(str, Enum):
     CLEAR = "CLEAR"
     SAFE_STOP_PENDING = "SAFE_STOP_PENDING"
@@ -33,6 +35,7 @@ class SupervisorState(str, Enum):
 
 @dataclass(frozen=True)
 class ClockVerdict:
+    # ClockMonitor가 계산한 상태와 사람이 읽을 수 있는 원인 코드.
     state: TimeState
     measured_rtf: float = 0.0
     reason: str = ""
@@ -99,16 +102,19 @@ class ClockMonitor:
 
 @dataclass
 class StreamStatus:
+    # D2/D3/B3/B4 등 입력 스트림별 최신 수신 상태와 시각.
     last_time: Optional[float] = None
     valid: bool = False
     detail: str = ""
 
     def fresh(self, now: float, ttl_s: float) -> bool:
+        # 마지막 유효 표본이 TTL 안에 있을 때만 신선한 입력으로 인정한다.
         return self.valid and self.last_time is not None and now - self.last_time <= ttl_s
 
 
 @dataclass
 class FaultRecord:
+    # 래치된 고장의 원인, 발생 시각, 정지 확인 및 복구 시도 정보.
     code: str
     detail: str
     first_time: float
@@ -136,9 +142,11 @@ class RestartLedger:
                 self.counts = {}
 
     def count(self, key: str) -> int:
+        # 저장된 재시작 횟수를 읽는다. 기록이 없으면 0회로 취급한다.
         return self.counts.get(key, 0)
 
     def record(self, key: str) -> int:
+        # 한 번의 재시작 시도를 원자적으로 저장하고 새 횟수를 반환한다.
         value = self.count(key) + 1
         self.counts[key] = value
         if self.path:
@@ -151,6 +159,7 @@ class RestartLedger:
 
 @dataclass
 class SupervisorDecision:
+    # 한 번의 A4 판단을 노드가 진단·차단 출력으로 변환할 수 있는 결과 묶음.
     state: SupervisorState
     fault_code: str = ""
     stop_confirmed: bool = False
@@ -162,7 +171,8 @@ class SafetySupervisorRules:
     """A4가 독립적으로 유지해야 하는 고장·복구 상태 머신."""
 
     def __init__(self, robot_id: str, max_restart_attempts: int = 0,
-                 ledger: Optional[RestartLedger] = None, stream_ttl_s: float = 0.5) -> None:
+                 ledger: Optional[RestartLedger] = None, stream_ttl_s: float = 0.5,
+                 required_components: Optional[Iterable[str]] = None) -> None:
         self.robot_id = robot_id
         self.max_restart_attempts = max(0, int(max_restart_attempts))
         self.ledger = ledger or RestartLedger()
@@ -175,6 +185,41 @@ class SafetySupervisorRules:
         self._actuation_valid = False
         self._safety_valid = False
         self._local_task_active = False
+        # 빈 목록은 아직 감독 대상이 설정되지 않았다는 뜻이다. 기본값으로
+        # 특정 팀원의 노드 이름을 추측하지 않아 기존 개발 구성을 막지 않는다.
+        self.required_components = self._normalize_components(required_components or ())
+
+    @staticmethod
+    def _normalize_components(components: Iterable[str]) -> tuple[str, ...]:
+        """설정에서 받은 감독 대상 노드 이름을 중복 없이 고정한다.
+
+        A4는 SROS2 keystore를 발급하거나 권한을 대신 검증하지 않는다.
+        여기서 저장하는 이름은 외부 서비스 매니저가 heartbeat로 알려 줄
+        프로세스의 식별자이며, 이름이 비어 있으면 감독 대상이 될 수 없다.
+        """
+        normalized = tuple(sorted({str(component).strip() for component in components}))
+        if any(not component for component in normalized):
+            raise ValueError("required component names must be non-empty")
+        return normalized
+
+    def set_required_components(self, components: Iterable[str]) -> None:
+        """A4가 heartbeat를 기다릴 프로세스 목록을 설정한다.
+
+        목록을 비우면 필수 프로세스 만료 검사를 하지 않는다. 목록에 이름이
+        있는데 아직 heartbeat가 없거나 TTL을 넘기면 ``missing_required_components``
+        가 그 이름을 반환하고, ROS 노드는 기존 ``PEER_STATE_STALE`` fault로
+        차단한다.
+        """
+        self.required_components = self._normalize_components(components)
+
+    def missing_required_components(self, now: float) -> tuple[str, ...]:
+        """필수 heartbeat가 없거나 유효하지 않은 프로세스를 반환한다."""
+        missing = []
+        for component in self.required_components:
+            stream = self.streams.get(f"process:{component}")
+            if stream is None or not stream.fresh(now, self.stream_ttl_s):
+                missing.append(component)
+        return tuple(missing)
 
     def update_stream(self, name: str, now: float, valid: bool, detail: str = "") -> None:
         """노드/상태 스트림의 최신 수신 시각과 유효성을 저장한다."""
@@ -190,18 +235,22 @@ class SafetySupervisorRules:
         self.update_stream(f"process:{component}", now, healthy)
 
     def update_actuation(self, now: float, valid: bool, stopped: bool) -> None:
+        # ActuationState가 유효할 때만 실제 정지 확인값을 신뢰한다.
         self.update_stream("actuation_state", now, valid)
         self._actuation_valid = valid
         self._actuation_stopped = stopped if valid else False
 
     def update_safety(self, now: float, valid: bool, stop_required: bool = False) -> None:
+        # B4 안전 상태의 유효성과 정지 요구 여부를 별도로 저장한다.
         self.update_stream("safety_state", now, valid, "STOP_REQUIRED" if stop_required else "")
         self._safety_valid = valid and not stop_required
 
     def set_local_task_active(self, active: bool) -> None:
+        # 로컬 작업 중에는 원인이 해소돼 보여도 fault 해제를 허용하지 않는다.
         self._local_task_active = active
 
     def update_clock(self, verdict: ClockVerdict) -> None:
+        # ClockMonitor의 최신 판정을 복구 조건과 주행 안전 판단에 사용한다.
         self.time_verdict = verdict
 
     def observe_fault(self, code: str, detail: str, now: float) -> SupervisorDecision:

@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import call, patch
 
 import rclpy
 from ax_interfaces.msg import ActuationState, SafetyState
@@ -24,6 +25,8 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import JointState
+
+from ax_safety.a4.a4_supervisor_node import A4SupervisorNode
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ros_test_domain  # noqa: E402
@@ -679,6 +682,37 @@ class LaunchParameterTest(unittest.TestCase):
         self.assertIs(c_stop['enable_simulation_drive'], False)
         for process in self.processes:
             self.assertIsNone(process.poll())                            # 타입 오류로 종료되지 않음
+
+
+class SupervisorEventTest(unittest.TestCase):
+    def test_interleaved_faults_report_again_only_after_recovery(self):
+        rclpy.init()
+        self.addCleanup(rclpy.shutdown)
+        node = A4SupervisorNode()
+        self.addCleanup(node.destroy_node)
+        invalid = SafetyState(robot_id=node.robot_id, level=SafetyState.STOP_REQUIRED)
+        valid = SafetyState(robot_id=node.robot_id, level=SafetyState.CLEAR)
+        valid.meta.valid = True
+
+        safety_invalid = call('SENSOR_INVALID', 'B4 SafetyState invalid or stop-required')
+        safety_stale = call('SENSOR_STALE', 'safety_state stream stale')
+        with patch.object(node, '_publish_failure') as publish:
+            for _ in range(4):
+                node._on_safety(invalid)
+                node._on_tick()
+            self.assertEqual(publish.call_args_list, [
+                safety_invalid,
+                call('TIME_INVALID', 'CLOCK_WARMUP'),
+                safety_stale,
+                call('SENSOR_STALE', 'actuation_state stream stale'),
+            ])
+            self.assertIsNotNone(node.rules.fault)
+
+            node._on_safety(valid)
+            node._on_tick()
+            node._on_safety(invalid)
+            node._on_tick()
+            self.assertEqual(publish.call_args_list[4:], [safety_invalid, safety_stale])
 
 
 if __name__ == '__main__':

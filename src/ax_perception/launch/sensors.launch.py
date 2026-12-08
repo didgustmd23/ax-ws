@@ -32,6 +32,8 @@ def setup(context):
         raise ValueError('robot_ids: unique robot_1 through robot_4 required')
     tool = LaunchConfiguration('tool').perform(context)
     process_cameras = LaunchConfiguration('process_cameras').perform(context) == 'true'
+    lazy_rgb = LaunchConfiguration('lazy_rgb').perform(context) == 'true'
+    lazy_arm_rgbd = LaunchConfiguration('lazy_arm_rgbd').perform(context) == 'true'
     if tool not in ('epick', 'suction', 'robotiq', 'primitive', 'parallel_wide'):
         raise ValueError('Unsupported tool')
     # sensor_processing은 처리 영상·깊이·점군(약 1~5 MB)을 발행하므로 큰 메시지 프로필을 준다.
@@ -40,6 +42,8 @@ def setup(context):
                  namespace='/ax/' + robot, output='screen',
                  parameters=[{'use_sim_time': True, 'robot_id': robot,
                               'process_cameras': process_cameras,
+                              'lazy_rgb': lazy_rgb,
+                              'lazy_arm_rgbd': lazy_arm_rgbd,
                               'manipulator': robot in ('robot_1', 'robot_3'),
                               'tool_tof': robot in ('robot_1', 'robot_3') and tool in ('epick', 'suction')}],
                  additional_env=env)
@@ -51,4 +55,8 @@ def generate_launch_description():
                               DeclareLaunchArgument('tool', default_value='epick'),
                               DeclareLaunchArgument('process_cameras', default_value='true',
                                                     choices=['true', 'false']),
+        DeclareLaunchArgument('lazy_rgb', default_value='false', choices=['true', 'false'],
+                              description='Subscribe to standalone RGB on demand'),
+        DeclareLaunchArgument('lazy_arm_rgbd', default_value='false', choices=['true', 'false'],
+                              description='Subscribe to arm RGB-D on demand'),
                               OpaqueFunction(function=setup)])

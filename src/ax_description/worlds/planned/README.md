@@ -192,7 +192,82 @@ RGB-D 여섯 개 모두 동기화와 깊이 유효를 보고했다. 최대 LiDAR
 최신 B2를 설치한 10 ms 비교는 60초 RTF 0.473, 5초 구간 RTF 0.468~0.482,
 최대 LiDAR 수신 간격 0.185초를 기록했다. 네 대의 LiDAR 및 위치 무효 판정은
 0회였고, 계약 D-09의 RTF 감시 하한에는 미달했다. 10 ms에서 주행과 하중 조건의
-물리 검증은 수행하지 않아 실행 옵션은 2 ms를 사용한다.
+물리 검증은 별도 시험 범위다.
+
+### 기본 센서와 1 ms 물리에서 Gazebo 후처리 비교
+
+`AX_SIM_SERIAL_POSTUPDATES=true`는 실행별 임시 월드에 Gazebo의 순차 후처리
+정책을 적용한다. 센서 해상도와 갱신율, 물리 시간 간격, 충돌 검출기와 솔버는
+기존 설정을 그대로 사용한다.
+
+```bash
+GALLIUM_DRIVER=d3d12 MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA \
+  AX_SIM_CLOCK_MAX_HZ=50 AX_SIM_LAZY_CAMERAS=true \
+  AX_SIM_SERIAL_POSTUPDATES=true ros2 launch ax_control simulation.launch.py \
+  robot_ids:=robot_1,robot_2,robot_3,robot_4 gui:=false safety:=true
+```
+
+RTX 4060 Ti·WSL2에서 Nav2 네 대와 대기 D2까지 포함한 90초 비교에서는
+카메라 640×480·15 Hz, LiDAR 10 Hz, 물리 1 ms를 사용했다. 두 실행 모두
+`/clock` 상한 50 Hz, 구독 시 카메라 중계, 로봇별 배터리 자세 발행을 사용했다.
+
+| Gazebo 후처리 | 평균 RTF | 최저 5초 RTF | 최대 LiDAR 수신 간격 |
+|---|---:|---:|---:|
+| 병렬 | 0.335 | 0.316 | 0.447초 |
+| 순차 | 0.374 | 0.359 | 0.409초 |
+
+순차 설정에서도 RGB-D 여섯 개가 모두 동기화와 깊이 유효를 보고했다.
+안전 및 주행·정차·하중 판정에는 별도의 통합 검증이 필요하다.
+
+위 옵션을 일반 launch에 적용하고 기본 배터리 경로로 실행한 60초 검증에서는
+평균 RTF 0.385, 최저 5초 RTF 0.367, 최대 LiDAR 수신 간격 0.380초였다.
+
+같은 PC에서 별도로 수행한 45초 격리 시험은 Gazebo·A2·A4·B4로 네 대를
+실행했다. 기본 센서를 켜고 카메라 입력 24개와 LiDAR 8개를 받아 본 경우
+평균 RTF는 0.412였고, 센서를 끈 경우에는 0.730이었다. 이 비교는 센서
+처리 부하를 추정하는 용도다. 1 ms를 유지하고 충돌 검출기만 FCL로 바꾼
+전체 부하 비교에서는 평균 RTF 0.266을 기록했다.
+
+### 기본 카메라를 사용하는 4대 대기 개발 실행
+
+WSL2 Ubuntu 24.04에서 워크스페이스를 불러온 뒤 저장소 루트에서 실행한다.
+
+```bash
+bash tools/run_four_robot_simulation_dev.sh
+```
+
+Gazebo와 안전 노드를 네 대 띄운다. 물리 스텝은 2 ms, LiDAR는 16 Hz,
+카메라는 640×480·15 Hz, `/clock` 중계 상한은 50 Hz다. 통합 대기 측정은
+Fast DDS 수정 빌드와 구독 기반 B1 카메라 처리(`lazy_rgb:=true`), Nav2 네 대,
+CPU 모드의 C1과 실행 가능한 A~D 노드를 함께 사용했다.
+
+55초씩 두 차례 측정한 평균 RTF는 0.425와 0.431이었다. 같은 구성의 20 Hz
+LiDAR 시험은 0.398이었다. 두 차례의 최대 LiDAR 수신 간격은 각각 0.208초와
+0.210초였으며 앞·뒤 LiDAR 무효 판정은 0회였다. 계약 D-09의 RTF 하한은
+0.5다. 이 수치의 검증 범위는 네 대가 켜진 대기 상태다.
+
+### 저부하 개발 프로필
+
+RTX 렌더러를 사용하는 WSL2에서 4대 대기 부하용 저부하 개발 프로필은
+다음과 같이 실행한다.
+
+```bash
+GALLIUM_DRIVER=d3d12 MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA \
+  AX_SIM_LOW_LOAD_PROFILE=true ros2 launch ax_control simulation.launch.py \
+  robot_ids:=robot_1,robot_2,robot_3,robot_4 gui:=false safety:=true
+```
+
+이 프로필은 카메라 320×240·3 Hz, LiDAR 25 Hz, 물리 10 ms 및 DART의
+Bullet 충돌 검출과 PGS 솔버를 사용한다. 카메라 중계는 구독자가 있을 때
+시작하고, 배터리 노드는 로봇별 Gazebo 자세에서 시뮬레이션 시각과 이동량을
+읽는다. 프로필의 센서·물리 설정은 `AX_SIM_CAMERA_*`,
+`AX_SIM_LIDAR_RATE_HZ`, `AX_SIM_LAZY_CAMERAS`, `AX_SIM_PHYSICS_STEP_MS`보다
+우선한다. G1 기본 부하는 카메라 640×480·15 Hz, LiDAR 10 Hz와 물리 1 ms로
+검증한다. 실제 구동과 하중에 대한 물리 검증은 별도 시험 항목이다.
+
+Nav2 네 대와 대기 중인 D2를 포함한 180초 측정에서 평균 RTF는 0.514였고,
+앞·뒤 LiDAR 8개의 최대 수신 간격은 0.231초였다. 5초 구간 RTF 최저값은
+0.462였으며, 측정한 35개 구간 중 9개가 계약 D-09 하한 0.5에 미달했다.
 
 RTX 4060 Ti를 사용하는 WSL2에서 기본 카메라 640×480·15 Hz, LiDAR 10 Hz,
 물리 1 ms를 고정한 단계별 대기 부하의 RTF는 다음과 같았다.
@@ -217,6 +292,48 @@ RTX 4060 Ti를 사용하는 WSL2에서 기본 카메라 640×480·15 Hz, LiDAR 1
 무효 판정은 두 시험 모두 0회였고, RTF는 두 시험 모두 일부 구간에서 0.5에 미달했다.
 
 현재 B2 채택 지도 revision 3은 도착 충전소 주변 4번 선반을 제거한 질감 월드로 만들었다. 두 월드에 대한 지도 적용 상태는 [B2 적용 월드 목록](../../../ax_localization/maps/ax_warehouse/applicable_worlds.yaml)에 기록한다.
+
+### 4대 실시간 개발 모드
+
+`ax_description`·`ax_perception`·`ax_safety`를 빌드하고 워크스페이스를 불러온 뒤
+저장소 루트에서 아래 오버레이를 각각 한 번 빌드한다. 제어기 오버레이는 Jazzy
+4.48.1용이며, 성능 시험에서는 Fast DDS 수정 빌드도 함께 사용했다.
+
+```bash
+bash tools/build_jazzy_sim_control_overlay.sh "$HOME/.cache/ax-jazzy-sim-control"
+bash tools/build_jazzy_fastdds_overlay.sh "$HOME/.cache/ax-jazzy-fastdds"
+```
+
+ROS 도메인과 발견 설정은 위의 4대 격리 시험과 같이 맞춘다. Gazebo·B1·Nav2 등
+모든 시험 터미널에서 프로젝트 환경을 불러온 뒤 Fast DDS 오버레이를 적용한다.
+
+```bash
+source "$HOME/.cache/ax-jazzy-fastdds/install/local_setup.bash"
+```
+
+Gazebo 터미널에서 다음 명령으로 4대 Gazebo와 안전 노드를 실행한다.
+
+```bash
+AX_SIM_CONTROL_OVERLAY="$HOME/.cache/ax-jazzy-sim-control" \
+  bash tools/run_four_robot_simulation_dev.sh --rtf1
+```
+
+이 개발 프로필은 카메라 320×240·3Hz, LiDAR 10Hz, 물리 25ms와 제어기 40Hz를
+사용한다. Gazebo 실행 속도 상한은 해제한다.
+제어기 오버레이는 물리 스텝 시각을 관절 표본에 전달하며 이 구성에서는
+`/clock` 상한이 50Hz다. 오버레이 환경 변수를 생략한 실행에는 100Hz 상한을 사용한다.
+시뮬레이터 시각 전달 문제는 ros2_control 공개 이슈에 기록되어 있다. [ros2_control 이슈](https://github.com/ros-controls/ros2_control/issues/3683)
+
+별도 터미널에서 동일한 ROS 설정을 불러온 뒤 B1을 실행한다. 성능 시험에 사용한
+B1 옵션은 다음과 같다.
+
+```bash
+ros2 launch ax_perception sensors.launch.py \
+  robot_ids:=robot_1,robot_2,robot_3,robot_4 lazy_rgb:=true lazy_arm_rgbd:=true
+```
+
+전방 RGB-D는 계속 처리된다. 팔 RGB-D는 처리 영상·깊이·카메라 보정·점군을
+요청하는 구독자가 연결되면 처리한다. 각 입력의 해상도와 갱신율은 그대로 사용한다.
 
 ## 질감과 단색 보존 월드
 

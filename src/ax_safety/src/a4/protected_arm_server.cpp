@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cctype>
 #include <unordered_set>
+#include <utility>
 #include <time.h>
 
 using namespace std::chrono_literals;
@@ -47,6 +48,10 @@ bool is_goal_id(const std::string &value) {
     return std::isdigit(c) || (c >= 'a' && c <= 'f');
   });
 }
+constexpr double kRenewalLeadS = 0.25;
+constexpr double kMinRenewalIntervalS = 0.05;
+constexpr double kStopFeedbackTtlS = 0.3;
+constexpr std::size_t kMaxStopObservations = 64;
 }
 
 ProtectedArmServer::ProtectedArmServer() : Node("a4_protected_arm_server") {
@@ -134,7 +139,22 @@ void ProtectedArmServer::on_actuation(ax_interfaces::msg::ActuationState::Shared
   actuation_received_=boot_now(); got_actuation_=true;
 }
 void ProtectedArmServer::on_joint_state(sensor_msgs::msg::JointState::SharedPtr m) {
-  joints_=*m; joints_received_=boot_now(); got_joints_=true;
+  if (phase_ != Phase::WAIT_STOP_CONFIRM) return;
+  const auto &header_stamp = m->header.stamp;
+  const double stamp = header_stamp.sec + header_stamp.nanosec * 1e-9;
+  const double sim_now = now().seconds();
+  const double previous_stamp = stop_observations_.empty() ?
+    stop_sample_stamp_ : stop_observations_.back().stamp;
+  if (stamp <= 0.0 || header_stamp.nanosec >= 1000000000u || stamp <= previous_stamp ||
+      std::abs(stamp - sim_now) > kStopFeedbackTtlS ||
+      stop_observations_.size() >= kMaxStopObservations) {
+    stable_stop_since_sim_.reset();
+    stop_observations_.clear();
+    return;
+  }
+  // A physical sample can arrive before its Gazebo clock tick. It cannot
+  // establish a stop until the ROS clock reaches the sample's own stamp.
+  stop_observations_.push_back({std::move(m), stamp, boot_now()});
 }
 bool ProtectedArmServer::safety_ready(std::string *why) const {
   // 안전·구동 상태는 메시지 내용뿐 아니라 robot id, schema, revision, session,
@@ -183,26 +203,51 @@ bool ProtectedArmServer::safety_ready(std::string *why) const {
   if (why != nullptr) why->clear();
   return true;
 }
-bool ProtectedArmServer::actual_stop_confirmed() const {
-  if (!got_joints_ || seconds(joints_received_) > 0.3 ||
-      (joints_.header.stamp.sec == 0 && joints_.header.stamp.nanosec == 0)) return false;
-  const double age = (now() - rclcpp::Time(joints_.header.stamp, RCL_ROS_TIME)).seconds();
-  if (!std::isfinite(age) || age < 0 || age > 0.3 ||
-      joints_.name.empty() || joints_.position.size() != joints_.name.size() ||
-      joints_.velocity.size() != joints_.name.size() || target_positions_.size() != joint_names_.size() ||
+bool ProtectedArmServer::joints_at_target(const sensor_msgs::msg::JointState &joints) const {
+  if (joints.name.empty() || joints.position.size() != joints.name.size() ||
+      joints.velocity.size() != joints.name.size() || target_positions_.size() != joint_names_.size() ||
       !std::isfinite(pose_tolerance_) || pose_tolerance_ <= 0 ||
       !std::isfinite(stop_joint_threshold_) || stop_joint_threshold_ < 0) return false;
 
   for (std::size_t i = 0; i < joint_names_.size(); ++i) {
-    const auto it = std::find(joints_.name.begin(), joints_.name.end(), joint_names_[i]);
-    if (it == joints_.name.end()) return false;
-    const auto index = static_cast<std::size_t>(it - joints_.name.begin());
-    if (!std::isfinite(joints_.position[index]) || !std::isfinite(joints_.velocity[index]) ||
+    const auto it = std::find(joints.name.begin(), joints.name.end(), joint_names_[i]);
+    if (it == joints.name.end()) return false;
+    const auto index = static_cast<std::size_t>(it - joints.name.begin());
+    if (!std::isfinite(joints.position[index]) || !std::isfinite(joints.velocity[index]) ||
         !std::isfinite(target_positions_[i]) ||
-        std::abs(joints_.position[index] - target_positions_[i]) > pose_tolerance_ ||
-        std::abs(joints_.velocity[index]) > stop_joint_threshold_) return false;
+        std::abs(joints.position[index] - target_positions_[i]) > pose_tolerance_ ||
+        std::abs(joints.velocity[index]) > stop_joint_threshold_) return false;
   }
   return true;
+}
+bool ProtectedArmServer::actual_stop_confirmed(double sim_now) {
+  const double now_boot = boot_now();
+  while (!stop_observations_.empty() && stop_observations_.front().stamp <= sim_now) {
+    const auto sample = std::move(stop_observations_.front());
+    stop_observations_.pop_front();
+    const bool evidence_gap = sample.stamp - stop_sample_stamp_ > kStopFeedbackTtlS ||
+      sample.received - stop_sample_received_ > kStopFeedbackTtlS;
+    stop_sample_stamp_ = sample.stamp;
+    stop_sample_received_ = sample.received;
+    if (sample.stamp < stop_confirm_sim_start_ || sim_now - sample.stamp > kStopFeedbackTtlS ||
+        now_boot - sample.received > kStopFeedbackTtlS || !joints_at_target(*sample.joints)) {
+      stable_stop_since_sim_.reset();
+      continue;
+    }
+    if (!stable_stop_since_sim_ || evidence_gap) {
+      stable_stop_since_sim_ = sample.stamp;
+    }
+  }
+
+  // A pending sample cannot advance the stop interval. If it already reports
+  // movement, invalidate the interval immediately.
+  if (sim_now < stop_sample_stamp_ || sim_now - stop_sample_stamp_ > kStopFeedbackTtlS ||
+      now_boot - stop_sample_received_ > kStopFeedbackTtlS ||
+      std::any_of(stop_observations_.begin(), stop_observations_.end(),
+                  [this](const auto &sample) { return !joints_at_target(*sample.joints); })) {
+    stable_stop_since_sim_.reset();
+  }
+  return stable_stop_since_sim_ && stop_sample_stamp_ - *stable_stop_since_sim_ >= stop_hold_s_;
 }
 bool ProtectedArmServer::verify_trajectory(const Action::Goal &g, std::string &why) const {
   // 입력 vector 길이와 관절 계약을 먼저 맞춘 뒤 authority별 식별자 규칙을 검사한다.
@@ -382,6 +427,8 @@ void ProtectedArmServer::finish(bool success,const std::string& reason,bool canc
   controller_goal_terminal_ = false;
   phase_=Phase::IDLE; lease_pending_=false; cancel_requested_=false;
   stable_stop_since_sim_.reset();
+  stop_observations_.clear();
+  stop_sample_stamp_=0.0; stop_sample_received_=0.0;
   stop_confirm_sim_start_=0.0;
   target_positions_.clear();
 }
@@ -460,9 +507,16 @@ void ProtectedArmServer::tick() {
         permission_deadline_=request_start_ + r->valid_for_s;
         last_renew_=boot_now();
       }
-    } else if (seconds(last_renew_)>=renewal_period_) {
-      ask_lease(Lease::Request::CONTINUE);
-      continue_start_=request_start_;
+    } else {
+      const double now_boot = boot_now();
+      const double since_renewal = now_boot - last_renew_;
+      // The A3 grant can be shorter than the normal renewal period.
+      const bool expires_soon = permission_deadline_ - now_boot <= kRenewalLeadS;
+      if (since_renewal >= renewal_period_ ||
+          (expires_soon && since_renewal >= kMinRenewalIntervalS)) {
+        ask_lease(Lease::Request::CONTINUE);
+        continue_start_ = request_start_;
+      }
     }
   }
   if (phase_==Phase::WAIT_STOP_CONFIRM) {
@@ -481,14 +535,7 @@ void ProtectedArmServer::tick() {
     if (seconds(stop_confirm_start_) > stop_confirm_timeout_) {
       finish(false,"ACTUATION_STOP_UNCONFIRMED");return;
     }
-    if (actual_stop_confirmed()) {
-      if (!stable_stop_since_sim_) stable_stop_since_sim_=sim_now;
-      if (sim_now - *stable_stop_since_sim_ >= stop_hold_s_) {
-        finish(true,"");
-      }
-    } else {
-      stable_stop_since_sim_.reset();
-    }
+    if (actual_stop_confirmed(sim_now)) finish(true,"");
   }
 }
 int main(int argc,char **argv) {

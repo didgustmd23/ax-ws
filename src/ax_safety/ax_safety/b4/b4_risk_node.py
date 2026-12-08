@@ -100,6 +100,9 @@ class B4RiskNode(Node):
         # 값 자체와 수신 시각을 함께 저장해 메시지 내용과 wall-clock 신선도를 모두 확인한다.
         self.front_time = self.rear_time = self.loc_time = self.corridor_time = None
         self.battery_time = None
+        self._sensor_clock = None
+        self._distance_stamps = {}
+        self._pending_scans = {}
         self.session = str(uuid.uuid4())
         self.revision = 0
         base = f'/ax/{self.robot_id}'
@@ -130,7 +133,7 @@ class B4RiskNode(Node):
                                      sensor_qos)
         self.create_timer(
             0.1,
-            self.publish_state,
+            self._tick,
             clock=Clock(clock_type=ClockType.STEADY_TIME),
         )
         self.get_logger().info('B4 initialized: sensor subscriptions only on explicitly configured topics')
@@ -149,44 +152,81 @@ class B4RiskNode(Node):
 
 
     def on_scan(self, msg):
-        # 하나의 LaserScan에서 전방(0 rad)과 후방(pi rad)의 최소 유효거리를 함께 계산한다.
-        if not self.recent_stamp(msg.header.stamp, self.sensor_ttl):
-            return
-        self.front = minimum_sector(msg, 0.0, self.sector_width)
-        self.rear = minimum_sector(msg, math.pi, self.sector_width)
-        self.front_time = self.rear_time = boottime_seconds()
-
+        self._receive_scan(msg, (('front', 0.0), ('rear', math.pi)))
 
     def on_front_scan(self, msg):
-        # 분리된 전방 LaserScan은 전방 거리만 갱신한다.
-        if not self.recent_stamp(msg.header.stamp, self.sensor_ttl):
-            return
-        self.front = minimum_sector(msg, 0.0, self.sector_width)
-        self.front_time = boottime_seconds()
-
+        self._receive_scan(msg, (('front', 0.0),))
 
     def on_rear_scan(self, msg):
-        # 분리된 후방 LaserScan은 후방 거리만 갱신한다.
-        if not self.recent_stamp(msg.header.stamp, self.sensor_ttl):
-            return
-        self.rear = minimum_sector(msg, 0.0, self.sector_width)
-        self.rear_time = boottime_seconds()
-
+        # A dedicated rear scan is already expressed in the rear sensor frame.
+        self._receive_scan(msg, (('rear', 0.0),))
 
     def on_front(self, msg):
-        # Range 센서는 유한하고 min/max 범위 안에 있는 값만 안전 입력으로 저장한다.
-        if not self.recent_stamp(msg.header.stamp, self.sensor_ttl):
-            return
-        self.front = float(msg.range) if math.isfinite(msg.range) and msg.min_range <= msg.range <= msg.max_range else None
-        self.front_time = boottime_seconds()
-
+        self._receive_range(msg, 'front')
 
     def on_rear(self, msg):
-        # 후방 Range도 같은 유효성 규칙을 적용해 잘못된 값으로 후진을 허용하지 않는다.
-        if not self.recent_stamp(msg.header.stamp, self.sensor_ttl):
+        self._receive_range(msg, 'rear')
+
+    def _sensor_now(self):
+        now = self.get_clock().now().nanoseconds / 1e9
+        if self._sensor_clock is not None and now < self._sensor_clock:
+            self._pending_scans.clear()
+            self._distance_stamps.clear()
+            self.front = self.rear = self.front_time = self.rear_time = None
+        self._sensor_clock = now
+        return now
+
+    def _store_distance(self, side, distance, stamp, received):
+        if stamp <= self._distance_stamps.get(side, 0.0):
             return
-        self.rear = float(msg.range) if math.isfinite(msg.range) and msg.min_range <= msg.range <= msg.max_range else None
-        self.rear_time = boottime_seconds()
+        self._distance_stamps[side] = stamp
+        setattr(self, side, distance)
+        setattr(self, side + '_time', received)
+
+    def _accept_scan(self, msg, sides, stamp, received, now):
+        if stamp <= 0.0 or not 0.0 <= now - stamp <= self.sensor_ttl:
+            return
+        for side, target in sides:
+            distance = minimum_sector(msg, target, self.sector_width)
+            self._store_distance(side, distance, stamp, received)
+
+    def _flush_pending_scans(self, now, wall):
+        for sides, (msg, stamp, received) in tuple(self._pending_scans.items()):
+            if not 0.0 <= wall - received <= self.sensor_ttl:
+                del self._pending_scans[sides]
+            elif stamp <= now:
+                del self._pending_scans[sides]
+                self._accept_scan(msg, sides, stamp, received, now)
+
+    def _receive_scan(self, msg, sides):
+        now, received = self._sensor_now(), boottime_seconds()
+        self._flush_pending_scans(now, received)
+        stamp = stamp_seconds(msg.header.stamp)
+        if now > 0.0 and 0.0 < stamp - now <= self.sensor_ttl:
+            # A scan may arrive before the ROS clock tick for the same Gazebo step.
+            # Hold one scan per input and keep its original receive deadline.
+            pending = self._pending_scans.get(sides)
+            if pending is None or stamp > pending[1]:
+                self._pending_scans[sides] = (msg, stamp, received)
+        else:
+            self._accept_scan(msg, sides, stamp, received, now)
+
+    def _receive_range(self, msg, side):
+        now = self._sensor_now()
+        stamp = stamp_seconds(msg.header.stamp)
+        if stamp > 0.0 and 0.0 <= now - stamp <= self.sensor_ttl:
+            distance = msg.range if math.isfinite(msg.range) and msg.min_range <= msg.range <= msg.max_range else None
+            self._store_distance(side, distance, stamp, boottime_seconds())
+
+    def _tick(self):
+        now = self._sensor_now()
+        self._flush_pending_scans(now, boottime_seconds())
+        for side, stamp in self._distance_stamps.items():
+            if not 0.0 <= now - stamp <= self.sensor_ttl:
+                # Keep the last stamp so delayed older input cannot refresh this side.
+                setattr(self, side, None)
+                setattr(self, side + '_time', None)
+        self.publish_state()
 
 
     def on_loc(self, msg):

@@ -28,12 +28,12 @@ def bgr_image(message):
     checked_image(message)
     channels = {'rgb8': 3, 'bgr8': 3, 'rgba8': 4, 'bgra8': 4, 'mono8': 1}[message.encoding]
     data = np.ndarray((message.height, message.width, channels), dtype='u1', buffer=message.data,
-                      strides=(message.step, channels, 1)).copy()
+                      strides=(message.step, channels, 1))
     code = {'rgb8': cv2.COLOR_RGB2BGR, 'rgba8': cv2.COLOR_RGBA2BGR,
             'bgra8': cv2.COLOR_BGRA2BGR, 'mono8': cv2.COLOR_GRAY2BGR}
     if message.encoding == 'mono8':
         data = data[:, :, 0]
-    return cv2.cvtColor(data, code[message.encoding]) if message.encoding in code else data
+    return cv2.cvtColor(data, code[message.encoding]) if message.encoding in code else data.copy()
 
 
 def detection_message(header, boxes, scores, classes, names):
@@ -62,16 +62,24 @@ class ObjectDetection(Node):
         robot = self.get_namespace().rstrip('/').split('/')[-1]
         defaults = {'input_topic': 'sensors/front_rgb/processed/image_raw',
                     'camera_frame': robot + '/front_rgb_optical_frame',
-                    'confidence': .25, 'max_age_s': .5, 'max_rate_hz': 2., 'imgsz': 320}
+                    'confidence': .25, 'max_age_s': .5, 'max_rate_hz': 2., 'imgsz': 320,
+                    'device': 'cpu'}
         for name, value in defaults.items():
             self.declare_parameter(name, value)
         self.cfg = {key: self.get_parameter(key).value for key in defaults}
         if not (0 < self.cfg['confidence'] <= 1 and self.cfg['max_age_s'] > 0 and self.cfg['max_rate_hz'] > 0 and self.cfg['imgsz'] >= 32):
             raise ValueError('Invalid detector parameters')
+        device = torch.device(self.cfg['device'])
+        if device.type not in ('cpu', 'cuda'):
+            raise ValueError('C1 device must be cpu or a CUDA device')
+        if device.type == 'cuda' and (not torch.cuda.is_available()
+                                      or (device.index or 0) >= torch.cuda.device_count()):
+            raise ValueError(f'C1 CUDA device {device} is unavailable in this Python environment')
+        self.device = str(device)
         # 수신 시작 전에 predictor 생성·모델 복사·워밍업을 끝낸다.
         # 첫 영상 처리 중 초기화가 길어져 결과가 만료되는 일을 피한다.
         self.model.predict(source=np.zeros((self.cfg['imgsz'], self.cfg['imgsz'], 3), dtype=np.uint8),
-                           imgsz=self.cfg['imgsz'], conf=self.cfg['confidence'], device='cpu', verbose=False)
+                           imgsz=self.cfg['imgsz'], conf=self.cfg['confidence'], device=self.device, verbose=False)
         self.lock, self.stop_event = threading.Lock(), threading.Event()
         self.latest, self.last_stamp, self.clock_previous = None, -1., 0.
         self.received, self.inferred, self.reason, self.latency_ms = 0., 0., 'No input', 0.
@@ -114,12 +122,12 @@ class ObjectDetection(Node):
             if message is not None:
                 try:
                     results = self.model.predict(source=bgr_image(message), imgsz=self.cfg['imgsz'],
-                        conf=self.cfg['confidence'], device='cpu', verbose=False)[0]
+                        conf=self.cfg['confidence'], device=self.device, verbose=False)[0]
                     age = self.get_clock().now().nanoseconds * 1e-9 - stamp(message)
                     if -.05 <= age <= self.cfg['max_age_s'] and not self.stop_event.is_set():
-                        boxes = results.boxes
-                        self.output.publish(detection_message(message.header, boxes.xywh.cpu().numpy(),
-                            boxes.conf.cpu().numpy(), boxes.cls.cpu().numpy(), results.names))
+                        boxes = results.boxes.cpu()
+                        self.output.publish(detection_message(message.header, boxes.xywh.numpy(),
+                            boxes.conf.numpy(), boxes.cls.numpy(), results.names))
                         with self.lock:
                             self.inferred, self.reason = time.monotonic(), 'Inference ready'
                             self.latency_ms = (time.monotonic() - start) * 1000
@@ -137,7 +145,8 @@ class ObjectDetection(Node):
             stale = now - self.received > 2 or now - self.inferred > 2
             status = DiagnosticStatus(name=self.get_namespace() + '/C1', hardware_id=self.get_namespace(),
                 level=DiagnosticStatus.STALE if stale else DiagnosticStatus.OK if reason == 'Inference ready' else DiagnosticStatus.ERROR,
-                message=reason, values=[KeyValue(key='inference_wall_ms', value=str(self.latency_ms))])
+                message=reason, values=[KeyValue(key='inference_wall_ms', value=str(self.latency_ms)),
+                                        KeyValue(key='device', value=self.device)])
         message = DiagnosticArray(status=[status]);message.header.stamp = self.get_clock().now().to_msg()
         self.health.publish(message)
 
@@ -155,13 +164,15 @@ def main():
         parser.error('Trained weights not found; run tools/train_box_detector.py first')
     os.environ['YOLO_CONFIG_DIR'] = str(args.weights.resolve().parent / '.config')
     rclpy.init()
-    node = ObjectDetection(args.weights)
+    node = None
     try:
+        node = ObjectDetection(args.weights)
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
-        node.close()
+        if node is not None:
+            node.close()
         if rclpy.ok():
             rclpy.shutdown()
 

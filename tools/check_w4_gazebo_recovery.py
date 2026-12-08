@@ -55,7 +55,8 @@ def stop_group(process):
 
 def verify(output, domain, outage, report, stack, *, four_robots=False, all_nav2=False,
            navigation_only=False, measure_idle_d2=False, waiting_fixture=None, dds_profile=None,
-           benchmark_only=False, measure_stages=False, benchmark_seconds=60, waiting_map=None):
+           benchmark_only=False, measure_stages=False, benchmark_seconds=60, waiting_map=None,
+           lazy_arm_rgbd=False):
     launch_files = {
         'ax_control': 'simulation.launch.py',
         'ax_perception': 'sensors.launch.py',
@@ -87,16 +88,27 @@ def verify(output, domain, outage, report, stack, *, four_robots=False, all_nav2
     if navigation_only:
         os.environ['AX_SIM_LAZY_CAMERAS'] = 'true'
     report['navigation_only'] = navigation_only
-    if os.environ.get('AX_SIM_PHYSICS_STEP_MS'):
+    profile = {}
+    profile_mode = os.environ.get('AX_SIM_LOW_LOAD_PROFILE', 'false').lower()
+    profile_files = {'true': 'low_load_profile.yaml', 'standby': 'rtf1_standby_profile.yaml'}
+    if profile_mode in profile_files:
+        profile_path = Path(get_package_share_directory('ax_description')) / 'config' / profile_files[profile_mode]
+        profile = yaml.safe_load(profile_path.read_text(encoding='utf-8'))
+        report['low_load_profile'] = profile
+        report['requested_physics_step_ms'] = profile['physics_step_ms']
+    elif os.environ.get('AX_SIM_PHYSICS_STEP_MS'):
         report['requested_physics_step_ms'] = int(os.environ['AX_SIM_PHYSICS_STEP_MS'])
     report['sensor_configuration'] = {
-        'camera_width': int(os.environ.get('AX_SIM_CAMERA_WIDTH', '640')),
-        'camera_rate_hz': float(os.environ.get('AX_SIM_CAMERA_RATE_HZ', '15')),
-        'lidar_rate_hz': float(os.environ.get('AX_SIM_LIDAR_RATE_HZ', '10')),
-        'lazy_camera_bridges': os.environ.get('AX_SIM_LAZY_CAMERAS', 'false').lower() == 'true',
+        'camera_width': int(profile.get('camera_width', os.environ.get('AX_SIM_CAMERA_WIDTH', '640'))),
+        'camera_rate_hz': float(profile.get('camera_rate_hz', os.environ.get('AX_SIM_CAMERA_RATE_HZ', '15'))),
+        'lidar_rate_hz': float(profile.get('lidar_rate_hz', os.environ.get('AX_SIM_LIDAR_RATE_HZ', '10'))),
+        'lazy_camera_bridges': bool(profile) or os.environ.get('AX_SIM_LAZY_CAMERAS', 'false').lower() == 'true',
+        'lazy_arm_rgbd': lazy_arm_rgbd and not navigation_only,
     }
     if os.environ.get('AX_SIM_CLOCK_MAX_HZ'):
         report['clock_max_publish_hz'] = float(os.environ['AX_SIM_CLOCK_MAX_HZ'])
+    if os.environ.get('AX_SIM_SERIAL_POSTUPDATES', 'false').lower() == 'true':
+        report['gazebo_parallel_postupdates'] = False
 
     def launch(package, filename, *args, label=None):
         log = stack.enter_context((output / ((label or package) + '.log')).open('w'))
@@ -227,6 +239,10 @@ def verify(output, domain, outage, report, stack, *, four_robots=False, all_nav2
     sensor_args = ['robot_ids:=' + robot_ids]
     if navigation_only:
         sensor_args.append('process_cameras:=false')
+    elif profile_mode == 'standby':
+        sensor_args.append('lazy_rgb:=true')
+    if lazy_arm_rgbd and not navigation_only:
+        sensor_args.append('lazy_arm_rgbd:=true')
     sensors = launch('ax_perception', 'sensors.launch.py', *sensor_args)
     if measure_stages:
         wait('b1_filtered_scans_ready',
@@ -663,6 +679,8 @@ def main():
                         help='Start B2 and Nav2 for all four robots, then exercise robot_2')
     parser.add_argument('--navigation-only', action='store_true',
                         help='Disable B1 camera processing and use lazy camera bridges')
+    parser.add_argument('--lazy-arm-rgbd', action='store_true',
+                        help='Connect arm RGB-D inputs when B1 has a consumer')
     parser.add_argument('--measure-idle-d2', action='store_true',
                         help='Measure scans and B4 for 20 seconds with four robots and idle D2')
     parser.add_argument('--benchmark-only', action='store_true',
@@ -697,6 +715,7 @@ def main():
             verify(output, args.domain, args.outage, report, stack,
                    four_robots=args.four_robots or args.all_nav2, all_nav2=args.all_nav2,
                    navigation_only=args.navigation_only,
+                   lazy_arm_rgbd=args.lazy_arm_rgbd,
                    measure_idle_d2=args.measure_idle_d2,
                    waiting_fixture=args.waiting_fixture,
                    dds_profile=args.dds_profile, benchmark_only=args.benchmark_only,

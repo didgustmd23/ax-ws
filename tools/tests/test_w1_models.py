@@ -198,6 +198,73 @@ class Models(unittest.TestCase):
                          ET.tostring(ET.fromstring(original)))
         self.assertEqual(source.read_bytes(), original)
 
+    def test_low_load_profile_keeps_the_world_and_publishes_only_robot_poses(self):
+        launch = module(PKG / 'launch/robot_test.launch.py', 'w1_low_load_launch')
+        profile = launch.yaml.safe_load((PKG / 'config/low_load_profile.yaml').read_text(encoding='utf-8'))
+        source = PKG / 'worlds/planned/ax_warehouse.world'
+        original = source.read_bytes()
+        with tempfile.TemporaryDirectory() as directory:
+            target = launch.performance_world(
+                source, Path(directory), step_ms=profile['physics_step_ms'], profile=profile)
+            configured = ET.parse(target).getroot()
+        physics = configured.find('./world/physics')
+        self.assertEqual(physics.findtext('max_step_size'), '0.01')
+        self.assertEqual(physics.findtext('real_time_update_rate'), '100')
+        self.assertEqual(physics.findtext('dart/collision_detector'), 'bullet')
+        self.assertEqual(physics.findtext('dart/solver/solver_type'), 'pgs')
+        physics.find('max_step_size').text = '0.001'
+        physics.find('real_time_update_rate').text = '1000'
+        physics.remove(physics.find('dart'))
+        self.assertEqual(ET.tostring(configured), ET.tostring(ET.fromstring(original)))
+        self.assertEqual(source.read_bytes(), original)
+
+        robot = model('ax.urdf.xacro', 'robot_1')
+        description = launch.add_battery_pose_publisher(
+            ET.tostring(robot, encoding='unicode'), '/ax/robot_1/sim/battery_pose', profile['battery_pose_hz'])
+        plugin = ET.fromstring(description).find("gazebo/plugin[@name='gz::sim::systems::PosePublisher']")
+        self.assertEqual(plugin.findtext('topic'), '/ax/robot_1/sim/battery_pose')
+        self.assertEqual(plugin.findtext('publish_link_pose'), 'false')
+        self.assertEqual(plugin.findtext('publish_model_pose'), 'true')
+        self.assertEqual(plugin.findtext('use_pose_vector_msg'), 'true')
+
+    def test_serial_postupdates_preserves_the_installed_world_and_physics(self):
+        launch = module(PKG / 'launch/robot_test.launch.py', 'w1_serial_postupdate_launch')
+        source = PKG / 'worlds/planned/ax_warehouse.world'
+        original = source.read_bytes()
+        with tempfile.TemporaryDirectory() as directory:
+            target = launch.performance_world(source, Path(directory), step_ms=1, serial_postupdates=True)
+            self.assertIn(b'<gz:policies>', target.read_bytes())
+            configured = ET.parse(target).getroot()
+        world = configured.find('world')
+        policies = world.find(f'{{{launch.GZ_SDF_NAMESPACE}}}policies')
+        self.assertEqual(policies.findtext('parallel_postupdates'), 'false')
+        world.remove(policies)
+        self.assertEqual(ET.tostring(configured), ET.tostring(ET.fromstring(original)))
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_battery_uses_last_pose_at_or_before_ros_clock(self):
+        sim_battery = module(PKG / 'scripts/sim_battery.py', 'w1_sim_battery')
+        battery = sim_battery.Battery([])
+        orientation = (0.0, 0.0, 0.0, 1.0)
+        battery.update(10.0, 0.0, 0.0, orientation)
+        battery.update(10.25, 1.0, 0.0, orientation)
+
+        self.assertIsNone(battery.reading_at(9.75))
+        self.assertEqual(battery.reading_at(10.125), (10.0, 1.0, False))
+        self.assertEqual(battery.reading_at(10.25), (10.25, battery.remaining, False))
+        self.assertIsNone(battery.reading_at(10.751))
+        self.assertIsNone(battery.reading_at(10.125))
+
+    def test_battery_discards_pose_history_after_gazebo_rewind(self):
+        sim_battery = module(PKG / 'scripts/sim_battery.py', 'w1_sim_battery_reset')
+        battery = sim_battery.Battery([])
+        orientation = (0.0, 0.0, 0.0, 1.0)
+        battery.update(10.0, 0.0, 0.0, orientation)
+        battery.update(10.25, 0.0, 0.0, orientation)
+        battery.update(9.875, 0.0, 0.0, orientation)
+
+        self.assertEqual(battery.reading_at(10.125), (9.875, battery.remaining, False))
+
     def test_sensor_topic_isolation_and_controller_joints(self):
         launch = module(PKG / 'launch/robot_test.launch.py', 'w1_launch')
         topics = []

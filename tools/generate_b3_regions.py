@@ -3,6 +3,7 @@
 
 사용: python3 tools/generate_b3_regions.py [--check]
 - 출력: src/ax_environment/config/ax_warehouse_regions.json. --check는 쓰지 않고 현재 파일과 같은지만 확인한다(다르면 종료 코드 1).
+- --gazebo-output 경로는 별도 폴더에 중앙 통로 B3 영역과 대응하는 D3 정책을 만든다.
 - 통로: corridor_<n>_wall_north·south의 안쪽 면(y)과 문 벽(wall_*_door_section)의 바깥 면(x) 사이.
 - 접근 구역: 각 통로 양 입구 바깥에 통로 폭과 같은 폭, 깊이 APPROACH_DEPTH_M(개발값)으로 둔다.
 - 작업대: source_pickup_zone·destination_unload_zone 모델의 바닥 표시 상자.
@@ -23,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORLD = ROOT / 'src/ax_description/worlds/planned/ax_warehouse.world'
 OUTPUT = ROOT / 'src/ax_environment/config/ax_warehouse_regions.json'
 MAP_README = 'src/ax_localization/maps/ax_warehouse/README.md'
+TRAFFIC_RULES = ROOT / 'src/ax_corridor_manager/config/ax_warehouse_traffic.json'
 
 # revision 3의 초기 변환은 같지만 최적 정합과 약 5.7cm 차이가 있어 실제 TF 검증은 별도다.
 # 번호만 자동 추종하거나 최적 정합값/지도 이미지 원점을 영역 좌표로 대신 사용하지 않는다.
@@ -194,11 +196,58 @@ def build(world=None):
     }
 
 
-# 파일을 쓰거나(--check면) 현재 파일과 비교한다.
+def write_gazebo_bundle(directory, *, traffic_plan=False):
+    """격리 시험에 사용할 Gazebo 영역·정책을 저장한다."""
+    directory.mkdir(parents=True, exist_ok=True)
+    catalog = build()
+    coverage = '통로별 진입 규칙' if traffic_plan else '중앙 통로와 대기 지점'
+    catalog.update(approved=True, simulation_only=True,
+                   reason=f'GAZEBO_INTEGRATION; 창고 rev3 {coverage}')
+    regions = directory / 'gazebo_regions.json'
+    regions_data = (json.dumps(catalog, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
+    regions.write_bytes(regions_data)
+    policy = directory / 'gazebo_grant_policy.json'
+    record = dict(schema_version=1, scope='gazebo', policy='single_owner_fifo_v1', approved=True, corridors=['corridor_2'],
+                  map_revision=catalog['map_revision'], regions_sha256=hashlib.sha256(regions_data).hexdigest())
+    if traffic_plan:
+        record.update(json.loads(TRAFFIC_RULES.read_text(encoding='utf-8')))
+    policy.write_text(json.dumps(record, indent=2) + '\n', encoding='utf-8')
+    return regions, policy
+
+
+def write_operational_review(path):
+    content = OUTPUT.read_bytes()
+    approved_regions = json.loads(content)
+    if approved_regions['map_revision'] != MAP_REVISION:
+        raise ValueError('D3 정책은 채택 B3 영역의 현재 지도 revision이 필요합니다.')
+    record = dict(schema_version=1, scope='operational', approved=False, map_revision=MAP_REVISION,
+                  regions_sha256=hashlib.sha256(content).hexdigest())
+    record.update(json.loads(TRAFFIC_RULES.read_text(encoding='utf-8')))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record, indent=2) + '\n', encoding='utf-8')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--check', action='store_true', help='현재 파일과 같은지만 확인')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--check', action='store_true', help='현재 파일과 같은지만 확인')
+    mode.add_argument('--gazebo-output', type=Path, help='Gazebo 중앙 통로 영역과 정책을 저장할 폴더')
+    mode.add_argument('--operational-policy-review', type=Path, help='운영 통행 정책 검토본 저장 경로')
+    parser.add_argument('--traffic-plan', action='store_true', help='Gazebo에 일방통행과 비상 통로 정책 적용')
     arguments = parser.parse_args()
+
+    if arguments.traffic_plan and not arguments.gazebo_output:
+        parser.error('--traffic-plan은 --gazebo-output과 함께 사용합니다.')
+
+    if arguments.gazebo_output:
+        for path in write_gazebo_bundle(arguments.gazebo_output, traffic_plan=arguments.traffic_plan):
+            print(f'작성: {path}')
+        return
+
+    if arguments.operational_policy_review:
+        write_operational_review(arguments.operational_policy_review)
+        print(f'작성: {arguments.operational_policy_review}')
+        return
 
     text = json.dumps(build(), indent=2, ensure_ascii=False) + '\n'
 

@@ -24,10 +24,16 @@ def checked_bounds(value):
 
 # 영역 파일을 읽어 버전·좌표계·승인·영역 종류·접근 구역 참조를 검사하고 내용을 돌려준다.
 def load_regions(path):
+    return parse_regions(Path(path).read_text(encoding='utf-8'))
+
+
+def parse_regions(content):
+    """Validate a region catalog from the same contents used to check its approval."""
     # 파일이 존재해도 운영 승인된 것은 아닙니다. 좌표·버전·경계 형식을 먼저 검사합니다.
     # 역할: 영역 파일을 읽고 좌표계와 영역 식별자 및 형상을 검사합니다.
-    data = json.loads(Path(path).read_text(encoding='utf-8'))
-    if (data.get('schema_version') != 1 or not isinstance(data.get('approved'), bool)
+    data = json.loads(content)
+    if (not isinstance(data, dict) or data.get('schema_version') != 1 or not isinstance(data.get('approved'), bool)
+            or type(data.get('simulation_only', False)) is not bool
             or not data.get('frame_id') or not data.get('world')
             or type(data.get('map_revision')) is not int or data['map_revision'] < 0):
         raise ValueError('영역 파일의 버전·좌표계·지도 revision·승인 표시를 확인하세요.')

@@ -92,11 +92,13 @@ def setup_nodes(context):
                 namespace=f'/ax/{robot}', name='candidate_publisher', output='screen',
                 parameters=[common]))
     if with_w3 == 'true':
-        # D3는 전체 로봇을 받는 단일 원장이다. 두 번 시작하거나 미합의 정책을 켜지 않는다.
+        # D3는 전체 로봇을 받는 단일 원장이다.
         database = LaunchConfiguration('corridor_database', default='').perform(context)
-        parameters = {'use_sim_time': True, 'robot_ids': robot_ids, 'regions_file': regions}
-        # D2 개발 발행자를 고치지 않고 내 D3 수신 경로만 선택한다. 허가 정책은 계속 보류다.
-        parameters['fleet_tasks_topic'] = task_topic
+        policy = LaunchConfiguration('grant_policy_file', default='').perform(context)
+        parameters = {'use_sim_time': True, 'robot_ids': robot_ids, 'regions_file': regions,
+                      'fleet_tasks_topic': task_topic}
+        if policy:
+            parameters['grant_policy_file'] = policy
         # B3와 D3는 같은 영역 파일을 읽는다. 관측 경계와 허가 대상이 서로 달라지지 않게 한다.
         if database:
             parameters['database'] = database
@@ -134,6 +136,7 @@ def generate_launch_description():
         DeclareLaunchArgument('sim_world_name', default_value='ax_test'),
         DeclareLaunchArgument('arm_retraction_profiles_file', default_value=''),
         DeclareLaunchArgument('corridor_database', default_value=''),
+        DeclareLaunchArgument('grant_policy_file', default_value=''),
         DeclareLaunchArgument('fleet_tasks_topic', default_value=OPERATIONAL_TASK_TOPIC),
         # B2 채택 지도와 B3 영역의 번호를 맞춘다. 운영 영역 승인이나 배정을 대신 허용하지 않는다.
         DeclareLaunchArgument('map_revision', default_value='3'),

@@ -63,6 +63,21 @@ def _check_pose(name, pose):
     return {k: float(pose[k]) for k in POSE_KEYS}
 
 
+def _check_stop_pose(name, pose):
+    tolerances = {'position_tolerance_m', 'yaw_tolerance_rad'}
+    if not isinstance(pose, dict) or not (pose.keys() & tolerances):
+        return _check_pose(name, pose)
+    values = _check_pose(name, {k: v for k, v in pose.items() if k not in tolerances})
+    for key in sorted(tolerances):
+        value = pose.get(key)
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise gm.SpecError('INVALID_NUMBER', f'{name}.{key}')
+        values[key] = float(value)
+    if values['yaw_tolerance_rad'] > math.pi:
+        raise gm.SpecError('INVALID_NUMBER', f'{name}.yaw_tolerance_rad')
+    return values
+
+
 # 지점 사전 하나 검증
 def _parse_location(location_id, data):
     gm._check_id('location_id', location_id)
@@ -100,7 +115,7 @@ def _parse_location(location_id, data):
     parsed['allowed_object_classes'] = list(classes)
     parsed['max_load_kg'] = float(load)
     parsed['pose'] = _check_pose(f'{location_id}.pose', data['pose'])
-    parsed['stop_poses'] = {role: _check_pose(f'{location_id}.stop_poses.{role}', pose)
+    parsed['stop_poses'] = {role: _check_stop_pose(f'{location_id}.stop_poses.{role}', pose)
                             for role, pose in stops.items()}
 
     return parsed

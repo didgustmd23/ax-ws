@@ -5,6 +5,7 @@
 실물 보정 추정이나 위험/적재 판정을 수행하지 않는다.
 """
 from collections import deque
+from array import array
 from copy import deepcopy
 import math
 import time
@@ -104,10 +105,17 @@ def body_triangles(description):
     return result
 
 
-def ray_body_distance(start, direction, triangles):
+def ray_body_distance(start, direction, triangles, *, bounds=None, maximum=math.inf):
     """센서 +X 광선과 차체 메시의 첫 교차 거리. 측정 최소거리 안쪽도 검사한다."""
     if not np.isfinite(start).all() or not np.isfinite(direction).all():
         raise ValueError('Invalid sensor transform')
+    if bounds is not None and math.isfinite(maximum):
+        end = start + maximum * direction
+        lower, upper = bounds
+        possible = ((lower <= np.maximum(start, end)) & (upper >= np.minimum(start, end))).all(axis=1)
+        triangles = triangles[possible]
+        if not len(triangles):
+            return math.inf
     a = triangles[:, 0]
     e1, e2 = triangles[:, 1]-a, triangles[:, 2]-a
     h = np.cross(np.broadcast_to(direction, e2.shape), e2)
@@ -120,7 +128,7 @@ def ray_body_distance(start, direction, triangles):
     q = np.cross(s, e1)
     v = inv*(q @ direction)
     distance = inv*np.einsum('ij,ij->i', e2, q)
-    valid &= (u >= -1e-8) & (v >= -1e-8) & (u+v <= 1+1e-8) & (distance > 1e-5)
+    valid &= (u >= -1e-8) & (v >= -1e-8) & (u+v <= 1+1e-8) & (distance > 1e-5) & (distance <= maximum)
     return float(distance[valid].min()) if valid.any() else math.inf
 
 
@@ -141,17 +149,22 @@ def checked_image(message, depth=False):
         raise ValueError('Invalid image buffer layout')
 
 
-def cleaned_depth(message, minimum, maximum):
-    checked_image(message, depth=True)
-    result = deepcopy(message)
+def depth_pixels(message, data):
     endian = '>' if message.is_bigendian else '<'
-    values = np.ndarray((message.height, message.width), dtype=endian + 'f4',
-                        buffer=message.data, strides=(message.step, 4))
-    data = bytearray(message.data)
-    output = np.ndarray(values.shape, dtype=endian + 'f4', buffer=data, strides=(message.step, 4))
-    output[~np.isfinite(values) | (values < minimum) | (values > maximum)] = np.nan
-    result.data = bytes(data)
-    return result
+    return np.ndarray((message.height, message.width), dtype=endian + 'f4',
+                      buffer=data, strides=(message.step, 4))
+
+
+def cleaned_depth(message, minimum, maximum, *, valid=None):
+    if valid is None:
+        checked_image(message, depth=True)
+        values = depth_pixels(message, message.data)
+        valid = np.isfinite(values) & ~(values < minimum) & ~(values > maximum)
+    data = array('B', message.data)
+    depth_pixels(message, data)[~valid] = np.nan
+    return Image(header=deepcopy(message.header), height=message.height, width=message.width,
+                 encoding=message.encoding, is_bigendian=message.is_bigendian,
+                 step=message.step, data=data)
 
 
 def checked_camera_info(message):
@@ -175,8 +188,7 @@ def optical_cloud(depth, info, rgb):
     if len({(m.width, m.height) for m in (depth, info, rgb)}) != 1:
         raise ValueError('RGB-D point cloud size mismatch')
     h, w = depth.height, depth.width
-    z = np.ndarray((h, w), dtype=('>' if depth.is_bigendian else '<') + 'f4',
-                   buffer=depth.data, strides=(depth.step, 4))
+    z = depth_pixels(depth, depth.data)
     points = np.empty((h, w), dtype=[('x', '<f4'), ('y', '<f4'), ('z', '<f4'), ('rgb', '<u4')])
     points['z'] = z
     points['x'] = (np.arange(w) - info.k[2])[None, :] * z / info.k[0]
@@ -202,6 +214,7 @@ class SensorProcessing(Node):
     def __init__(self):
         super().__init__('sensor_processing')
         defaults = {'robot_id': 'robot_1', 'manipulator': True, 'tool_tof': True,
+                    'process_cameras': True, 'lazy_rgb': False, 'lazy_arm_rgbd': False,
                     'max_age_s': 0.5, 'future_tolerance_s': 0.05,
                     'sync_slop_s': 0.03, 'missing_timeout_s': 2.0,
                     'depth_min_m': 0.05, 'depth_max_m': 5.0,
@@ -218,6 +231,7 @@ class SensorProcessing(Node):
         if not math.isfinite(self.cfg['tof_body_tolerance_m']) or self.cfg['tof_body_tolerance_m'] < 0:
             raise ValueError('tof_body_tolerance_m must be nonnegative')
         self.body_mesh = None
+        self.body_bounds = None
         self.body_error = 'Waiting for robot_description'
         if self.cfg['tool_tof'] and self.cfg['tof_body_filter']:
             # 시뮬레이션 시계 초기화 시 TF 캐시도 같은 시계로 초기화한다.
@@ -228,6 +242,9 @@ class SensorProcessing(Node):
         self.health, self.last_stamp, self.buffers, self.outputs = {}, {}, {}, {}
         self.clock_previous = 0.0
         self.owned_subs = []
+        self.rgb_demand = {}
+        self.rgb_subs = {}
+        self.arm_rgbd_subs = {}
         self.diagnostics = self.create_publisher(DiagnosticArray, 'sensors/health', 10)
         for name in ('front_lidar', 'rear_lidar'):
             pub = self.create_publisher(LaserScan, f'sensors/{name}/scan_filtered', SENSOR)
@@ -238,10 +255,22 @@ class SensorProcessing(Node):
             self.tof_pending = deque()
             self.subscribe(Range, 'tool_tof/raw', 'tool_tof_link', self.queue_tof)
             self.create_timer(.01, self.drain_tof, clock=Clock(clock_type=ClockType.STEADY_TIME))
+        if self.cfg['process_cameras']:
+            self.setup_cameras()
+        if self.rgb_demand:
+            self.create_timer(0.5, self.sync_rgb_demand, clock=Clock(clock_type=ClockType.STEADY_TIME))
+        if self.cfg['lazy_arm_rgbd'] and 'arm_rgbd' in self.buffers:
+            self.create_timer(0.5, self.sync_arm_rgbd_demand, clock=Clock(clock_type=ClockType.STEADY_TIME))
+        # 시뮬레이션 일시정지/센서 단절 중에도 진단은 벽시계로 계속 발행한다.
+        self.create_timer(0.5, self.report, clock=Clock(clock_type=ClockType.STEADY_TIME))
+
+    def setup_cameras(self):
         for name in (('front_rgb', 'arm_rgb') if self.cfg['manipulator'] else ('front_rgb',)):
             pub = self.create_publisher(Image, f'sensors/{name}/processed/image_raw', SENSOR)
-            self.subscribe(Image, name + '/image_raw', name + '_optical_frame',
-                           lambda msg, pub=pub: self.rgb(msg, pub))
+            if self.cfg['lazy_rgb']:
+                self.rgb_demand[name] = pub
+            else:
+                self.subscribe_rgb(name, pub)
         for name in (('front_rgbd', 'arm_rgbd') if self.cfg['manipulator'] else ('front_rgbd',)):
             self.buffers[name] = {part: deque(maxlen=10) for part in ('image', 'depth_image', 'camera_info')}
             self.health[name + '/synchronized'] = {'received': None, 'ok': False, 'reason': 'Waiting for synchronized RGB-D'}
@@ -249,10 +278,57 @@ class SensorProcessing(Node):
             self.outputs[name, 'points'] = self.create_publisher(PointCloud2, f'sensors/{name}/processed/points', SENSOR)
             for part, cls in (('image', Image), ('depth_image', Image), ('camera_info', CameraInfo)):
                 self.outputs[name, part] = self.create_publisher(cls, f'sensors/{name}/processed/{part}', SENSOR)
-                self.subscribe(cls, f'{name}/{part}', name + '_optical_frame',
-                               lambda msg, name=name, part=part: self.rgbd(name, part, msg))
-        # 시뮬레이션 일시정지/센서 단절 중에도 진단은 벽시계로 계속 발행한다.
-        self.create_timer(0.5, self.report, clock=Clock(clock_type=ClockType.STEADY_TIME))
+            if name == 'arm_rgbd' and self.cfg['lazy_arm_rgbd']:
+                self.health[name + '/synchronized']['idle'] = True
+                self.health[name + '/depth_valid']['idle'] = True
+            else:
+                self.subscribe_rgbd(name)
+
+    def subscribe_rgbd(self, name):
+        return {
+            part: self.subscribe(cls, f'{name}/{part}', name + '_optical_frame',
+                                 lambda msg, part=part: self.rgbd(name, part, msg))
+            for part, cls in (('image', Image), ('depth_image', Image), ('camera_info', CameraInfo))
+        }
+
+    def sync_arm_rgbd_demand(self):
+        name = 'arm_rgbd'
+        requested = any(self.outputs[name, part].get_subscription_count()
+                        for part in ('image', 'depth_image', 'camera_info', 'points'))
+        if requested and not self.arm_rgbd_subs:
+            self.arm_rgbd_subs = self.subscribe_rgbd(name)
+        elif not requested and self.arm_rgbd_subs:
+            for part, subscription in self.arm_rgbd_subs.items():
+                self.destroy_subscription(subscription)
+                self.owned_subs.remove(subscription)
+                self.health.pop(f'{name}/{part}', None)
+                self.last_stamp.pop(f'{name}/{part}', None)
+                self.buffers[name][part].clear()
+            self.arm_rgbd_subs.clear()
+        for suffix in ('synchronized', 'depth_valid'):
+            if not requested:
+                self.health[f'{name}/{suffix}'] = {'received': None, 'ok': False, 'idle': True}
+            else:
+                self.health[f'{name}/{suffix}'].pop('idle', None)
+
+    def subscribe_rgb(self, name, publisher):
+        return self.subscribe(Image, name + '/image_raw', name + '_optical_frame',
+                              lambda msg: self.rgb(msg, publisher))
+
+    def sync_rgb_demand(self):
+        # Standalone RGB is independent of the RGB-D streams used for detection and depth.
+        for name, publisher in self.rgb_demand.items():
+            subscription = self.rgb_subs.get(name)
+            requested = publisher.get_subscription_count() > 0
+            if requested and subscription is None:
+                self.rgb_subs[name] = self.subscribe_rgb(name, publisher)
+            elif not requested and subscription is not None:
+                self.destroy_subscription(subscription)
+                self.owned_subs.remove(subscription)
+                del self.rgb_subs[name]
+                suffix = name + '/image_raw'
+                self.last_stamp.pop(suffix, None)
+                self.health.pop(suffix, None)
 
     def observe_clock(self, now):
         if now < self.clock_previous:
@@ -290,7 +366,9 @@ class SensorProcessing(Node):
                     state.update(ok=True, reason='Valid input')
             except (ValueError, TypeError, OverflowError) as error:
                 state.update(ok=False, reason=str(error))
-        self.owned_subs.append(self.create_subscription(cls, 'sensors/' + suffix, receive, SENSOR))
+        subscription = self.create_subscription(cls, 'sensors/' + suffix, receive, SENSOR)
+        self.owned_subs.append(subscription)
+        return subscription
 
     def queue_tof(self, message):
         if len(self.tof_pending) >= 10:
@@ -326,9 +404,14 @@ class SensorProcessing(Node):
     def description(self, message):
         try:
             self.body_mesh = body_triangles(message.data)
+            lower, upper = self.body_mesh.min(axis=1), self.body_mesh.max(axis=1)
+            # Keep the same barycentric edge tolerance when pruning triangles outside the ray segment.
+            padding = (upper - lower) * 2e-8 + 1e-9
+            self.body_bounds = lower - padding, upper + padding
             self.body_error = ''
         except (ValueError, OSError, ET.ParseError, LookupError, IndexError, TypeError) as error:
             self.body_mesh = None
+            self.body_bounds = None
             self.body_error = 'Body model unavailable: ' + str(error)
 
     def tof(self, message):
@@ -344,7 +427,8 @@ class SensorProcessing(Node):
                     message.header.frame_id, Time.from_msg(message.header.stamp)).transform
                 q, t = transform.rotation, transform.translation
                 direction = rotation_matrix(q.x, q.y, q.z, q.w)[:, 0]
-                expected = ray_body_distance(np.array([t.x, t.y, t.z]), direction, self.body_mesh)
+                expected = ray_body_distance(np.array([t.x, t.y, t.z]), direction, self.body_mesh,
+                                             bounds=self.body_bounds, maximum=message.max_range)
                 if body_blocks_measurement(result.range, expected, message.max_range, self.cfg['tof_body_tolerance_m']):
                     reason = f'ToF ray blocked by robot body at {expected:.4f} m'
             except (TransformException, ValueError) as error:
@@ -360,15 +444,29 @@ class SensorProcessing(Node):
     def scan(self, message, publisher):
         if not message.ranges or not math.isfinite(message.angle_increment) or message.angle_increment <= 0:
             raise ValueError('Invalid scan layout')
-        result = deepcopy(message)
-        result.ranges = [checked_distance(v, message.range_min, message.range_max) for v in message.ranges]
+        minimum, maximum = message.range_min, message.range_max
+        if not (math.isfinite(minimum) and math.isfinite(maximum) and 0 < minimum < maximum):
+            raise ValueError('Invalid distance limits')
+        ranges = array('f', message.ranges)
+        output = np.frombuffer(ranges, dtype=np.float32)
+        # Compare with the same precision as the scalar check, including near the limits.
+        values = output.astype(np.float64)
+        finite = np.isfinite(values)
+        output[finite & (values < minimum)] = -np.inf
+        output[finite & (values > maximum)] = np.inf
+        result = LaserScan(header=deepcopy(message.header), angle_min=message.angle_min,
+                           angle_max=message.angle_max, angle_increment=message.angle_increment,
+                           time_increment=message.time_increment, scan_time=message.scan_time,
+                           range_min=minimum, range_max=maximum, ranges=ranges,
+                           intensities=array('f', message.intensities))
         publisher.publish(result)
-        if all(math.isnan(v) for v in result.ranges):
+        if np.isnan(output).all():
             raise ValueError('All scan measurements invalid')
 
     def rgb(self, message, publisher):
         checked_image(message)
-        publisher.publish(message)
+        if publisher.get_subscription_count():
+            publisher.publish(message)
 
     def rgbd(self, name, part, message):
         if part == 'camera_info':
@@ -380,24 +478,37 @@ class SensorProcessing(Node):
         if any(not q for q in queues.values()):
             return
         # 유한 큐에서 새 입력과 가장 가까운 측정 시각을 고른다. 임의 시각 재기록 금지.
-        chosen = {key: min(q, key=lambda m: abs(stamp(m) - stamp(message))) for key, q in queues.items()}
+        target_stamp = stamp(message)
+        chosen = {key: min(q, key=lambda m: abs(stamp(m) - target_stamp)) for key, q in queues.items()}
         times = [stamp(m) for m in chosen.values()]
-        if max(times) - min(times) > self.cfg['sync_slop_s']:
+        oldest = min(times)
+        skew = max(times) - oldest
+        if skew > self.cfg['sync_slop_s']:
             return
-        if self.get_clock().now().nanoseconds * 1e-9 - min(times) > self.cfg['max_age_s']:
+        if self.get_clock().now().nanoseconds * 1e-9 - oldest > self.cfg['max_age_s']:
             return
         if len({(m.width, m.height) for m in chosen.values()}) != 1:
             raise ValueError('RGB/depth/CameraInfo size mismatch')
-        chosen['depth_image'] = cleaned_depth(chosen['depth_image'], self.cfg['depth_min_m'], self.cfg['depth_max_m'])
+        points = self.outputs[name, 'points']
+        points_requested = bool(points.get_subscription_count())
+        depth_requested = bool(self.outputs[name, 'depth_image'].get_subscription_count())
         depth = chosen['depth_image']
-        values = np.ndarray((depth.height, depth.width), dtype=('>' if depth.is_bigendian else '<') + 'f4',
-                            buffer=depth.data, strides=(depth.step, 4))
-        valid_ratio = float(np.count_nonzero(np.isfinite(values))) / values.size
-        cloud = optical_cloud(depth, chosen['camera_info'], chosen['image'])
+        values = depth_pixels(depth, depth.data)
+        minimum, maximum = self.cfg['depth_min_m'], self.cfg['depth_max_m']
+        valid = (values >= minimum) & (values <= maximum)
+        valid_ratio = float(np.count_nonzero(valid)) / values.size
+        if depth_requested or points_requested:
+            depth = cleaned_depth(depth, minimum, maximum, valid=valid)
+            chosen['depth_image'] = depth
+        cloud = optical_cloud(depth, chosen['camera_info'], chosen['image']) if points_requested else None
         for key, msg in chosen.items():
-            self.outputs[name, key].publish(msg)
+            publisher = self.outputs[name, key]
+            requested = depth_requested if key == 'depth_image' else publisher.get_subscription_count()
+            if requested:
+                publisher.publish(msg)
             # 일치한 프레임과 그 이전은 버려 중복 쌍 발행·무한 적체를 막는다.
-            while queues[key] and stamp(queues[key][0]) <= stamp(msg):
+            selected_stamp = stamp(msg)
+            while queues[key] and stamp(queues[key][0]) <= selected_stamp:
                 queues[key].popleft()
         # 동기화 성공과 거리 정보의 유효성은 별개다. 전부 무효인 점군도
         # 그대로 발행해 이전 관측으로 대체하지 않되, 소비자에게 오류를 알린다.
@@ -406,10 +517,11 @@ class SensorProcessing(Node):
             reason = 'No valid depth measurements; ' + reason
         received = boottime()
         self.health[name + '/synchronized'].update(received=received, ok=True,
-            reason=f'RGB-D synchronized; skew {max(times)-min(times):.6f} s')
+            reason=f'RGB-D synchronized; skew {skew:.6f} s')
         self.health[name + '/depth_valid'] = dict(received=received, ok=valid_ratio > 0,
             reason=reason, valid_depth_fraction=valid_ratio)
-        self.outputs[name, 'points'].publish(cloud)
+        if cloud is not None:
+            points.publish(cloud)
 
     def report(self):
         self.observe_clock(self.get_clock().now().nanoseconds * 1e-9)
@@ -419,7 +531,10 @@ class SensorProcessing(Node):
             age = boottime() - state['received'] if state['received'] is not None else math.inf
             row = DiagnosticStatus(name=self.robot + '/' + name, hardware_id=self.robot)
             row.level = DiagnosticStatus.STALE if age > self.cfg['missing_timeout_s'] else DiagnosticStatus.OK if state['ok'] else DiagnosticStatus.ERROR
-            row.message = 'No recent input' if row.level == DiagnosticStatus.STALE else state['reason']
+            if state.get('idle'):
+                row.message = 'No arm RGB-D consumers'
+            else:
+                row.message = 'No recent input' if row.level == DiagnosticStatus.STALE else state['reason']
             row.values = [KeyValue(key='wall_receive_age_s', value=str(age))]
             if 'valid_depth_fraction' in state:
                 row.values.append(KeyValue(key='valid_depth_fraction', value=str(state['valid_depth_fraction'])))

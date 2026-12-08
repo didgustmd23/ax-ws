@@ -59,6 +59,13 @@ STOP_TRIGGER_AFTER_SECONDS = 1.5
 # 정지 뒤 Gazebo 정지 시각을 찾을 때까지 기다리는 sim 시간 상한(s)
 STOP_SEARCH_SECONDS = 5.0
 
+# 보호 팔 결과 코드. A4는 fail-closed 정지를 "SAFETY_STOP:<사유>"로 보낸다(protected_arm_server.cpp).
+# P가 SafetyState STOP_REQUIRED를 걸면 사유는 SAFETY_LEVEL_STOP_REQUIRED다. ""는 사유 없는 이전 형식이다
+SAFETY_STOP_CODE = "SAFETY_STOP"
+P_EXPECTED_SAFETY_STOP_REASONS = ("", "SAFETY_LEVEL_STOP_REQUIRED")
+# action_msgs/GoalStatus.STATUS_ABORTED 값(순수 함수에서 ROS 없이 쓰려고 둔다)
+GOAL_STATUS_ABORTED = 6
+
 # A4 상태 기다림(벽시계 s). 사전 조건과 P 복구 뒤 arm_allowed 재확인에 쓴다.
 ARM_ALLOWED_WAIT_SECONDS = 20.0
 
@@ -123,6 +130,39 @@ def make_authority(run_tag):
         "execution_id": f"a2_payload_a4_{run_tag}",
         "lease_generation": 1,
     }
+
+
+# 보호 팔 결과 error_code에서 SAFETY_STOP 사유를 분리한다.
+# A4(PR #129)는 "SAFETY_STOP:<사유>"를 보내고, 이전 형식은 사유 없는 "SAFETY_STOP"이다. SAFETY_STOP이 아니면 None
+def safety_stop_reason(error_code):
+    code = str(error_code or "")
+
+    if code == SAFETY_STOP_CODE:
+        return ""
+
+    if code.startswith(SAFETY_STOP_CODE + ":"):
+        return code[len(SAFETY_STOP_CODE) + 1:]
+
+    return None
+
+
+# P 시나리오의 Action 결과가 시험이 건 정지(SafetyState STOP_REQUIRED)와 맞는지 판정한다.
+# ABORTED이고 사유 없는 이전 형식 또는 STOP_REQUIRED 사유일 때만 참이다.
+# 다른 사유(SAFETY_STAMP_FUTURE·ARM_NOT_ALLOWED 등)의 중단은 시나리오 정지로 세지 않는다
+def p_result_as_expected(goal_status, error_code):
+    if int(goal_status) != GOAL_STATUS_ABORTED:
+        return False
+
+    return safety_stop_reason(error_code) in P_EXPECTED_SAFETY_STOP_REASONS
+
+
+# 이동 목표 관절각을 알려진 자세 이름으로 바꾼다(없으면 None). poses는 {이름: 관절각 목록}
+def pose_name_of(target, poses, tolerance=1e-6):
+    for name, values in poses.items():
+        if len(values) == len(target) and all(abs(a - b) <= tolerance for a, b in zip(values, target)):
+            return name
+
+    return None
 
 
 # 위치 표본 목록과 기준 관절각 사이의 최대 |차이|(rad). 표본이 없으면 inf
@@ -391,6 +431,9 @@ def build_runtime():
             self.attach_history = deque(maxlen=20000)
             self.odom_history = deque(maxlen=20000)
             self.last_result = {}
+            # 이동 단계마다 보호 팔 결과를 남기는 기록(run_stage가 단계마다 비우고 결과 JSON "moves"로 쓴다)
+            self.move_phase = ""
+            self.move_log = []
 
             self.protected_client = ActionClient(
                 self,
@@ -645,6 +688,7 @@ def build_runtime():
                 "goal_status": int(response.status),
                 "outcome": int(status.outcome),
                 "error_code": status.error_code,
+                "safety_stop_reason": safety_stop_reason(status.error_code) or "",
                 "detail": status.detail,
                 "block_reasons": list(response.result.block_reasons),
             }
@@ -666,8 +710,21 @@ def build_runtime():
             seconds = self.trajectory_seconds(self.current_positions(), target)
             handle = self.send_goal(target, seconds)
             response = self.wait_future(handle.get_result_async(), 60.0 + 10.0 * seconds)
+            result = self.record_result(response)
 
-            return self.record_result(response)
+            # 이동 단계·목표 자세와 결과 코드를 남긴다(집기·들어 올림·해제는 tracking 함수가 이 move를 부른다)
+            known = dict(tracking.POSES, pick=tracking.PICK_POSE, lift=tracking.LIFT_POSE)
+            self.move_log.append({
+                "phase": self.move_phase,
+                "pose": pose_name_of(list(target), known),
+                "end_sim": self.sim_now(),
+                "goal_status": self.last_result["goal_status"],
+                "error_code": self.last_result["error_code"],
+                "safety_stop_reason": self.last_result["safety_stop_reason"],
+                "detail": self.last_result["detail"],
+            })
+
+            return result
 
     # 유지 구간 관측을 모아 case 사전에 채운다. reference는 처짐 기준 관절각(rad)이며
     # reference_gazebo를 주면 Gazebo 경로는 그 값과 비교한다(C·P: 경로별 정지 시각 관절각)
@@ -827,9 +884,7 @@ def build_runtime():
         if kind == "C":
             case["action_as_expected"] = triggered and status == GoalStatus.STATUS_CANCELED and case["cancel_accepted"]
         else:
-            case["action_as_expected"] = (
-                triggered and status == GoalStatus.STATUS_ABORTED and node.last_result["error_code"] == "SAFETY_STOP"
-            )
+            case["action_as_expected"] = triggered and p_result_as_expected(status, node.last_result["error_code"])
 
         # Gazebo·joint_states 정지 시각을 찾는다(D-06 팔 기준 0.01 rad/s, 0.5 s 유지)
         stop_time = None
@@ -891,6 +946,10 @@ def build_runtime():
     def run_stage(node, mass, arguments, criteria, output):
         report = tracking.StageReport(mass)
         report.data["cases"] = []
+
+        # 이 단계의 이동 결과 기록(같은 목록을 결과 JSON에 그대로 쓴다)
+        node.move_log = []
+        report.data["moves"] = node.move_log
         suffix = uuid.uuid4().hex[:8]
         box_name = f"payload_box_{suffix}" if mass > 0 else ""
         stand_name = f"payload_stand_{suffix}"
@@ -914,25 +973,31 @@ def build_runtime():
             )
 
         try:
+            node.move_phase = "start"
             status, _ = node.move(tracking.POSES["neutral"])
             report.check("시작 자세", status == GoalStatus.STATUS_SUCCEEDED, f"{node.last_result}")
 
             if mass > 0:
+                node.move_phase = "attach"
                 reference = tracking.attach_box(node, report, mass, box_name, stand_name)
 
             if "H" in arguments.scenarios:
                 for repeat in range(1, arguments.repeats + 1):
                     for pose in arguments.poses:
+                        node.move_phase = f"H/{pose}/{repeat}"
                         add(hold_run(node, mass, pose, repeat, arguments.hold, box_name, reference))
 
             for kind in ("C", "P"):
                 if kind in arguments.scenarios:
                     for repeat in range(1, arguments.repeats + 1):
+                        node.move_phase = f"{kind}/{repeat}"
                         add(stop_run(node, kind, mass, repeat, arguments.hold, box_name, reference))
 
             if mass > 0:
+                node.move_phase = "release"
                 tracking.release_box(node, report, box_name)
 
+            node.move_phase = "return"
             status, _ = node.move(tracking.POSES["neutral"])
             report.check("복귀", status == GoalStatus.STATUS_SUCCEEDED, f"{node.last_result}")
 

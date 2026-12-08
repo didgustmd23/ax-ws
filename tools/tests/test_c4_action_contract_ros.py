@@ -7,22 +7,28 @@
 
 import time
 from dataclasses import replace
+import json
 
 import rclpy
-from ax_interfaces.action import ManipulateObject
+from ax_interfaces.action import ManipulateObject, ProtectedArmTrajectory
 from ax_interfaces.msg import (
     BudgetGrant,
+    AttachState,
     GroupTaskList,
     GroupTaskStatus,
     StateMeta,
     ToolHoldState,
 )
+from ax_interfaces.srv import ToolCommand
 from ax_c4.manipulate_object_server import ManipulateObjectServer
+from ax_c4.c4_state_machine import LeaseGrant
 from geometry_msgs.msg import PoseStamped
-from rclpy.action import ActionClient
+from rclpy.action import ActionClient, ActionServer
+from rclpy.duration import Duration
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import JointState
 
 
 STATE_QOS = QoSProfile(
@@ -119,6 +125,169 @@ def send(executor, harness, goal):
     if result is None:
         raise AssertionError("Action result was not received")
     return result.result
+
+
+def test_start_pose_uses_the_newest_joint_sample_covered_by_clock():
+    rclpy.init(args=[])
+    server = ManipulateObjectServer()
+    try:
+        now = server.get_clock().now()
+        recent = JointState(name=['test_joint'], position=[0.1], velocity=[0.0])
+        recent.header.stamp = (now - Duration(seconds=.05)).to_msg()
+        server._on_joints(recent)
+        future = JointState(name=['test_joint'], position=[0.2], velocity=[0.2])
+        future.header.stamp = (now + Duration(seconds=1.0)).to_msg()
+        server._on_joints(future)
+        assert server._arm_at_start(['test_joint'], [0.1])
+        future.header.stamp = server.get_clock().now().to_msg()
+        server._on_joints(future)
+        assert not server._arm_at_start(['test_joint'], [0.1])
+    finally:
+        server.destroy_node()
+        rclpy.try_shutdown()
+
+
+def test_attach_samples_wait_for_clock_without_crossing_a_state_revision():
+    rclpy.init(args=[])
+    server = ManipulateObjectServer()
+    try:
+        now = server.get_clock().now()
+        early = AttachState(robot_id='robot_1', attached=False)
+        early.meta = StateMeta(schema_version=1, source_id='a2_test', source_session_id='attach-test',
+                               revision=1, valid=True)
+        early.meta.header.stamp = (now - Duration(seconds=.05)).to_msg()
+        server._on_attach(early)
+        future = AttachState(robot_id='robot_1', attached=False)
+        future.meta = StateMeta(schema_version=1, source_id='a2_test', source_session_id='attach-test',
+                                revision=1, valid=True)
+        future.meta.header.stamp = (now + Duration(seconds=1.0)).to_msg()
+        server._on_attach(future)
+        assert server._verify_attach('box_dev_1', False)[0]
+        attached = AttachState(robot_id='robot_1', object_id='box_dev_1', attached=True)
+        attached.meta = StateMeta(schema_version=1, source_id='a2_test', source_session_id='attach-test',
+                                  revision=2, valid=True)
+        attached.meta.header.stamp = (now + Duration(seconds=1.1)).to_msg()
+        server._on_attach(attached)
+        assert not server._verify_attach('box_dev_1', False)[0]
+    finally:
+        server.destroy_node()
+        rclpy.try_shutdown()
+
+
+def test_verified_catalog_connects_non_mock_c4_to_a4_and_a2(tmp_path):
+    path = tmp_path / 'trajectories.json'
+    execution_id = 'verified-pick-test'
+    place_id = 'verified-place-test'
+    mismatch_id = 'verified-mismatch-test'
+    pick_entry = {
+        'object_id': 'box_dev_1', 'operation': 'PICK',
+        'target': {'frame_id': 'map', 'position': [0, 0, 0], 'orientation': [0, 0, 0, 1]},
+        'joint_names': ['test_joint'], 'start_positions': [0.1],
+        'points': [{'positions': [0.11], 'time_ms': 250}],
+    }
+    place_entry = dict(pick_entry, operation='PLACE', start_positions=[0.11],
+                       points=[{'positions': [0.12], 'time_ms': 250}])
+    path.write_text(json.dumps({'approved': True, 'executions': {
+        execution_id: pick_entry, place_id: place_entry, mismatch_id: pick_entry}}), encoding='utf-8')
+    rclpy.init(args=['--ros-args', '-p', f'verified_trajectories_file:={path}'])
+    server, harness = ManipulateObjectServer(), ContractHarness()
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(server)
+    executor.add_node(harness)
+    arm, tool, lease_requests = [], [], []
+    pending_state = [('', False)]
+    joint_position = [0.1]
+    joints = harness.create_publisher(JointState, '/ax/robot_1/joint_states',
+                                      rclpy.qos.qos_profile_sensor_data)
+    attach = harness.create_publisher(AttachState, '/ax/robot_1/manipulation/attach_state', STATE_QOS)
+    def grant_lease(goal, execution, kind=None):
+        lease_requests.append(kind)
+        return LeaseGrant('test-request', goal.goal_id, goal.execution_id, 1, True, 2.)
+
+    server._request_lease = grant_lease
+
+    def arm_execution(handle):
+        arm.append(handle.request)
+        if len(arm) == 1:
+            time.sleep(5.1)
+        joint_position[:] = handle.request.trajectory.points[-1].positions
+        response = ProtectedArmTrajectory.Result()
+        response.status.outcome = response.status.SUCCEEDED
+        handle.succeed()
+        return response
+
+    def tool_command(request, response):
+        tool.append(request.command)
+        pending_state.append((request.object_id, request.command == ToolCommand.Request.ATTACH))
+        response.accepted = True
+        return response
+
+    def publish_feedback():
+        msg = JointState(name=['test_joint'], position=joint_position, velocity=[0.])
+        msg.header.stamp = harness.get_clock().now().to_msg()
+        joints.publish(msg)
+        if pending_state:
+            object_id, attached = pending_state[-1]
+            state = AttachState(robot_id='robot_1', object_id=object_id if attached else '',
+                                attached=attached)
+            state.meta = StateMeta(schema_version=1, source_id='a2_test', source_session_id='attach-test',
+                                   revision=len(pending_state), valid=True)
+            state.meta.header.stamp = msg.header.stamp
+            attach.publish(state)
+
+    arm_server = ActionServer(harness, ProtectedArmTrajectory,
+                              '/ax/robot_1/arm/execute_trajectory', arm_execution)
+    harness.create_service(ToolCommand, '/ax/robot_1/manipulation/tool_command', tool_command)
+    feedback = harness.create_timer(.025, publish_feedback)
+    try:
+        assert harness.client.wait_for_server(timeout_sec=4.)
+        harness.publish_task()
+        spin_for(executor, harness, .4)
+        unavailable = send(executor, harness, harness.goal(execution_id='unknown'))
+        assert unavailable.status.error_code == 'TRAJECTORY_UNAVAILABLE'
+        assert not arm and not tool
+        mismatch = harness.goal(execution_id=mismatch_id)
+        mismatch.target_pose.pose.position.x = 0.1
+        assert send(executor, harness, mismatch).status.error_code == 'TRAJECTORY_UNAVAILABLE'
+        assert not arm and not tool
+        harness.publish_task()
+        spin_for(executor, harness, .1)
+        pick = harness.goal(execution_id=execution_id)
+        pick.budgets[0].time_budget_s = 7.0
+        result = send(executor, harness, pick)
+        assert result.status.outcome == result.status.SUCCEEDED, result.status
+        assert result.object_hold_state == ToolHoldState.HELD
+        assert len(arm) == 1 and list(arm[0].trajectory.points[0].positions) == [0.11]
+        assert tool == [ToolCommand.Request.ATTACH]
+        assert len(lease_requests) >= 4
+        harness.publish_task()
+        spin_for(executor, harness, .1)
+        pick.target_pose.pose.position.x = 0.1
+        duplicate = send(executor, harness, pick)
+        assert duplicate.status.error_code == 'DUPLICATE_REQUEST'
+        assert len(arm) == 1 and tool == [ToolCommand.Request.ATTACH]
+        harness.publish_task()
+        spin_for(executor, harness, .1)
+        place = harness.goal(execution_id=place_id)
+        place.operation = ManipulateObject.Goal.PLACE
+        place.execution.operation = 'PLACE'
+        result = send(executor, harness, place)
+        assert result.status.outcome == result.status.SUCCEEDED, result.status
+        assert result.object_hold_state == ToolHoldState.RELEASED
+        assert len(arm) == 2 and list(arm[-1].trajectory.points[-1].positions) == [0.12]
+        assert tool == [ToolCommand.Request.ATTACH, ToolCommand.Request.RELEASE]
+        spin_for(executor, harness, .7)
+        assert harness.hold_messages[-1].meta.valid
+        assert harness.hold_messages[-1].state == ToolHoldState.RELEASED
+        feedback.cancel()
+        spin_for(executor, harness, .7)
+        assert not harness.hold_messages[-1].meta.valid
+    finally:
+        executor.shutdown(timeout_sec=4.)
+        arm_server.destroy()
+        harness.destroy_node()
+        server.destroy_node()
+        rclpy.try_shutdown()
 
 
 def main():

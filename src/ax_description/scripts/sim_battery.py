@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Simulated battery state from Gazebo model motion and charging pads."""
 
+from collections import deque
 from math import cos, hypot
 from threading import Lock
 
@@ -10,6 +11,7 @@ IDLE_POWER_RATIO = 0.15
 ACTIVE_DRAIN_PER_SECOND = 1.0 / (18 * 3600)
 CHARGE_PER_SECOND = 1.0 / (4 * 3600)
 DOCK_RADIUS = 0.45
+POSE_TTL_SECONDS = 0.5
 
 
 class Battery:
@@ -19,15 +21,22 @@ class Battery:
         self.previous = None
         self.docked_since = None
         self.charging = False
+        self._readings = deque(maxlen=128)
+        self._last_read_time = None
 
     def update(self, stamp, x, y, orientation):
         previous = self.previous
         self.previous = (stamp, x, y, orientation)
-        if previous is None or not 0 < stamp - previous[0] <= 0.5:
+        if previous is None or not 0 < stamp - previous[0] <= POSE_TTL_SECONDS:
+            if previous is not None and stamp < previous[0]:
+                self._readings.clear()
             self.docked_since = None
             self.charging = False
-            return
+        else:
+            self._integrate(stamp, x, y, orientation, previous)
+        self._readings.append((stamp, self.remaining, self.charging))
 
+    def _integrate(self, stamp, x, y, orientation, previous):
         dt = stamp - previous[0]
         rotation_dot = abs(sum(a * b for a, b in zip(orientation, previous[3])))
         moving = (hypot(x - previous[1], y - previous[2]) > 0.02 * dt
@@ -45,6 +54,17 @@ class Battery:
             drain = ACTIVE_DRAIN_PER_SECOND * (1.0 if moving else IDLE_POWER_RATIO)
             self.remaining = max(0.0, self.remaining - drain * dt)
 
+    def reading_at(self, stamp):
+        # Gazebo poses can arrive before the corresponding rate-limited ROS clock tick.
+        if self._last_read_time is not None and stamp < self._last_read_time:
+            self._readings.clear()
+        self._last_read_time = stamp
+        for reading in reversed(self._readings):
+            age = stamp - reading[0]
+            if age >= 0:
+                return reading if age <= POSE_TTL_SECONDS else None
+        return None
+
 
 def main():
     from gz.msgs10.pose_v_pb2 import Pose_V
@@ -52,6 +72,7 @@ def main():
     import rclpy
     from rclpy.clock import Clock, ClockType
     from rclpy.node import Node
+    from rclpy.time import Time
     from sensor_msgs.msg import BatteryState
     from std_msgs.msg import Bool
 
@@ -65,17 +86,18 @@ def main():
             self.lock = Lock()
             self.publisher = self.create_publisher(BatteryState, 'battery_state', 10)
             self.low = self.create_publisher(Bool, 'battery_low', 10)
-            self.topic = f'/world/{world}/dynamic_pose/info'
+            pose_topic = self.declare_parameter('pose_topic', '').value
+            self.topic = pose_topic or f'/world/{world}/dynamic_pose/info'
             self.transport = GazeboNode()
 
             def receive(message):
                 for pose in message.pose:
                     if pose.name == robot:
-                        stamp = message.header.stamp
+                        stamp = (pose.header if pose_topic else message.header).stamp
+                        stamp_s = (stamp.sec * 1_000_000_000 + stamp.nsec) / 1e9
                         q = pose.orientation
                         with self.lock:
-                            self.battery.update(stamp.sec + stamp.nsec * 1e-9,
-                                                pose.position.x, pose.position.y,
+                            self.battery.update(stamp_s, pose.position.x, pose.position.y,
                                                 (q.x, q.y, q.z, q.w))
                         break
 
@@ -87,14 +109,13 @@ def main():
         def publish_state(self):
             now = self.get_clock().now()
             with self.lock:
-                sample = self.battery.previous
-                if sample is None or not 0 <= now.nanoseconds / 1e9 - sample[0] <= 0.5:
-                    return
-                remaining = self.battery.remaining
-                charging = self.battery.charging
+                reading = self.battery.reading_at(now.nanoseconds / 1e9)
+            if reading is None:
+                return
+            stamp, remaining, charging = reading
 
             msg = BatteryState()
-            msg.header.stamp = now.to_msg()
+            msg.header.stamp = Time(nanoseconds=round(stamp * 1e9), clock_type=now.clock_type).to_msg()
             msg.present = True
             msg.percentage = remaining
             for field in ('voltage', 'temperature', 'current', 'charge', 'capacity',

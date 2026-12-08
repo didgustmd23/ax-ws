@@ -134,6 +134,22 @@ class Models(unittest.TestCase):
         self.assertIn('gz::sim::systems::Imu', names)
         self.assertIn('gz::sim::systems::Contact', names)
 
+    def test_lidar_refresh_rate_keeps_geometry_and_default(self):
+        for filename in ('ax.urdf.xacro', 'ax_2.urdf.xacro'):
+            path = str(PKG / 'urdf' / filename)
+            roots = [ET.fromstring(xacro.process_file(path, mappings=mappings).toxml())
+                     for mappings in ({}, {'lidar_update_rate_hz': '15'})]
+            scans = [root.findall(".//sensor/lidar/..") for root in roots]
+            # ToF also uses a GPU lidar element; only the front/rear navigation scans change.
+            scans = [[s for s in sensors if s.get('name') in ('front_lidar', 'rear_lidar')]
+                     for sensors in scans]
+            self.assertEqual([len(sensors) for sensors in scans], [2, 2])
+            for default, trial in zip(*scans):
+                self.assertEqual(default.findtext('update_rate'), '10')
+                self.assertEqual(trial.findtext('update_rate'), '15')
+                trial.find('update_rate').text = '10'
+                self.assertEqual(ET.tostring(trial), ET.tostring(default))
+
     def test_cargo_contact_survives_sdf_conversion(self):
         robot = model('ax_2.urdf.xacro', 'robot_2')
         self.assertIsNotNone(robot.find("link[@name='cargo_link']"))
@@ -147,6 +163,108 @@ class Models(unittest.TestCase):
             collision_name = contact.findtext('collision')
             self.assertIsNotNone(sdf.find(f".//collision[@name='{collision_name}']"))
 
+    def test_half_resolution_preserves_field_of_view(self):
+        for filename in ('ax.urdf.xacro', 'ax_2.urdf.xacro'):
+            path = str(PKG / 'urdf' / filename)
+            default = ET.fromstring(xacro.process_file(path).toxml())
+            half = ET.fromstring(xacro.process_file(path, mappings={'camera_width': '320'}).toxml())
+            optics = dict((sensor.attrib['name'], sensor.find('camera'))
+                          for sensor in default.findall('gazebo/sensor') if sensor.find('camera') is not None)
+            self.assertTrue(optics)
+            for name, camera in optics.items():
+                scaled = half.find(f"gazebo/sensor[@name='{name}']/camera")
+                self.assertEqual(scaled.findtext('image/width'), '320')
+                self.assertEqual(scaled.findtext('image/height'), '240')
+                self.assertEqual(scaled.findtext('horizontal_fov'), camera.findtext('horizontal_fov'))
+                if camera.find('lens/intrinsics') is not None:
+                    for key in ('fx', 'fy', 'cx', 'cy'):
+                        field = 'lens/intrinsics/' + key
+                        self.assertAlmostEqual(float(camera.findtext(field)), 2 * float(scaled.findtext(field)))
+
+    def test_performance_world_changes_only_the_physics_rate(self):
+        launch = module(PKG / 'launch/robot_test.launch.py', 'w1_launch')
+        source = PKG / 'worlds/planned/ax_warehouse.world'
+        original = source.read_bytes()
+        with tempfile.TemporaryDirectory() as directory:
+            target = launch.performance_world(source, Path(directory))
+            configured = ET.parse(target)
+        step = configured.find('./world/physics/max_step_size')
+        rate = configured.find('./world/physics/real_time_update_rate')
+        self.assertEqual(step.text, '0.002')
+        self.assertEqual(rate.text, '500')
+        step.text = '0.001'
+        rate.text = '1000'
+        self.assertEqual(ET.tostring(configured.getroot()),
+                         ET.tostring(ET.fromstring(original)))
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_low_load_profile_keeps_the_world_and_publishes_only_robot_poses(self):
+        launch = module(PKG / 'launch/robot_test.launch.py', 'w1_low_load_launch')
+        profile = launch.yaml.safe_load((PKG / 'config/low_load_profile.yaml').read_text(encoding='utf-8'))
+        source = PKG / 'worlds/planned/ax_warehouse.world'
+        original = source.read_bytes()
+        with tempfile.TemporaryDirectory() as directory:
+            target = launch.performance_world(
+                source, Path(directory), step_ms=profile['physics_step_ms'], profile=profile)
+            configured = ET.parse(target).getroot()
+        physics = configured.find('./world/physics')
+        self.assertEqual(physics.findtext('max_step_size'), '0.01')
+        self.assertEqual(physics.findtext('real_time_update_rate'), '100')
+        self.assertEqual(physics.findtext('dart/collision_detector'), 'bullet')
+        self.assertEqual(physics.findtext('dart/solver/solver_type'), 'pgs')
+        physics.find('max_step_size').text = '0.001'
+        physics.find('real_time_update_rate').text = '1000'
+        physics.remove(physics.find('dart'))
+        self.assertEqual(ET.tostring(configured), ET.tostring(ET.fromstring(original)))
+        self.assertEqual(source.read_bytes(), original)
+
+        robot = model('ax.urdf.xacro', 'robot_1')
+        description = launch.add_battery_pose_publisher(
+            ET.tostring(robot, encoding='unicode'), '/ax/robot_1/sim/battery_pose', profile['battery_pose_hz'])
+        plugin = ET.fromstring(description).find("gazebo/plugin[@name='gz::sim::systems::PosePublisher']")
+        self.assertEqual(plugin.findtext('topic'), '/ax/robot_1/sim/battery_pose')
+        self.assertEqual(plugin.findtext('publish_link_pose'), 'false')
+        self.assertEqual(plugin.findtext('publish_model_pose'), 'true')
+        self.assertEqual(plugin.findtext('use_pose_vector_msg'), 'true')
+
+    def test_serial_postupdates_preserves_the_installed_world_and_physics(self):
+        launch = module(PKG / 'launch/robot_test.launch.py', 'w1_serial_postupdate_launch')
+        source = PKG / 'worlds/planned/ax_warehouse.world'
+        original = source.read_bytes()
+        with tempfile.TemporaryDirectory() as directory:
+            target = launch.performance_world(source, Path(directory), step_ms=1, serial_postupdates=True)
+            self.assertIn(b'<gz:policies>', target.read_bytes())
+            configured = ET.parse(target).getroot()
+        world = configured.find('world')
+        policies = world.find(f'{{{launch.GZ_SDF_NAMESPACE}}}policies')
+        self.assertEqual(policies.findtext('parallel_postupdates'), 'false')
+        world.remove(policies)
+        self.assertEqual(ET.tostring(configured), ET.tostring(ET.fromstring(original)))
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_battery_uses_last_pose_at_or_before_ros_clock(self):
+        sim_battery = module(PKG / 'scripts/sim_battery.py', 'w1_sim_battery')
+        battery = sim_battery.Battery([])
+        orientation = (0.0, 0.0, 0.0, 1.0)
+        battery.update(10.0, 0.0, 0.0, orientation)
+        battery.update(10.25, 1.0, 0.0, orientation)
+
+        self.assertIsNone(battery.reading_at(9.75))
+        self.assertEqual(battery.reading_at(10.125), (10.0, 1.0, False))
+        self.assertEqual(battery.reading_at(10.25), (10.25, battery.remaining, False))
+        self.assertIsNone(battery.reading_at(10.751))
+        self.assertIsNone(battery.reading_at(10.125))
+
+    def test_battery_discards_pose_history_after_gazebo_rewind(self):
+        sim_battery = module(PKG / 'scripts/sim_battery.py', 'w1_sim_battery_reset')
+        battery = sim_battery.Battery([])
+        orientation = (0.0, 0.0, 0.0, 1.0)
+        battery.update(10.0, 0.0, 0.0, orientation)
+        battery.update(10.25, 0.0, 0.0, orientation)
+        battery.update(9.875, 0.0, 0.0, orientation)
+
+        self.assertEqual(battery.reading_at(10.125), (9.875, battery.remaining, False))
+
     def test_sensor_topic_isolation_and_controller_joints(self):
         launch = module(PKG / 'launch/robot_test.launch.py', 'w1_launch')
         topics = []
@@ -154,6 +272,13 @@ class Models(unittest.TestCase):
             robot_id = 'robot_' + str(number)
             manipulator = number % 2 == 1
             entries = launch.bridges(robot_id, manipulator)
+            lazy_entries = launch.bridges(robot_id, manipulator, lazy_cameras=True)
+            self.assertFalse(any(entry['lazy'] for entry in entries))
+            self.assertEqual([entry['ros_topic_name'] for entry in entries],
+                             [entry['ros_topic_name'] for entry in lazy_entries])
+            for entry in lazy_entries:
+                camera_topic = any(name in entry['ros_topic_name'] for name in ('/front_rgb', '/arm_rgb'))
+                self.assertEqual(entry['lazy'], camera_topic)
             topics.extend(entry['ros_topic_name'] for entry in entries)
             filename = 'ax.urdf.xacro' if manipulator else 'ax_2.urdf.xacro'
             root = model(filename, robot_id)
@@ -223,6 +348,23 @@ class Models(unittest.TestCase):
         for mappings in ({'gripper_model': 'epick'}, {'gripper_model': 'primitive', 'tool_attach': 'true'}):
             root = ET.fromstring(xacro.process_file(str(PKG / 'urdf/ax.urdf.xacro'), mappings=mappings).toxml())
             self.assertIsNone(root.find(".//plugin[@name='ax_control::SuctionAttachSystem']"))
+
+    def test_ax1_speed_wheel_slip_is_opt_in(self):
+        plugin_name = ".//plugin[@name='gz::sim::systems::WheelSlip']"
+        for model in ('ax.urdf.xacro', 'ax_2.urdf.xacro'):
+            fixed = ET.fromstring(xacro.process_file(str(PKG / 'urdf' / model),
+                                                    mappings={'wheel_slip1': '0.04'}).toxml())
+            self.assertIsNone(fixed.find(plugin_name))
+            self.assertEqual([float(node.text) for node in fixed.findall('.//slip1')], [0.04] * 4)
+        speed = ET.fromstring(xacro.process_file(str(PKG / 'urdf/ax.urdf.xacro'),
+                                                mappings={'speed_wheel_slip': 'true'}).toxml())
+        self.assertEqual([float(node.text) for node in speed.findall('.//slip1')], [0.] * 4)
+        wheels = speed.find(plugin_name).findall('wheel')
+        self.assertEqual({wheel.get('link_name') for wheel in wheels},
+                         {'front_left_wheel', 'front_right_wheel', 'rear_left_wheel', 'rear_right_wheel'})
+        for wheel in wheels:
+            self.assertEqual(float(wheel.findtext('slip_compliance_lateral')), 31.3)
+            self.assertEqual(float(wheel.findtext('wheel_radius')), .19631)
 
     def test_physics_reports_use_current_inputs(self):
         import hashlib

@@ -118,6 +118,7 @@ LAUNCH_ARGUMENTS = {
     **SAFETY_EVIDENCE_AUTO_ARGUMENT,
     **{name: "false" for name in SAFETY_FLAG_ARGUMENTS},
     **{name: "" for name in SAFETY_FILE_ARGUMENTS},
+    "safety_fleet_tasks_topic": "/ax/fleet/tasks",
 }
 
 
@@ -353,6 +354,7 @@ def safety_actions(values, robot_ids, models):
             "params_file": common,
             "stop_evidence_file": evidence_path,
             "robot_params_file": robot_params.get(robot_id, ""),
+            "fleet_tasks_topic": values["safety_fleet_tasks_topic"],
             **{child: values[parent] for parent, child in SAFETY_FLAG_ARGUMENTS.items()},
         }
 

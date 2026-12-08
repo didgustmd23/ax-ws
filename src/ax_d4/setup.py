@@ -23,5 +23,6 @@ setup(
     entry_points={"console_scripts": [
         "d4_main = ax_d4.d4_main:main",
         "d4_assignment_publisher = ax_d4.assignment_publisher:main",
+        "d4_assignment_checks = ax_d4.assignment_checks:main",
     ]},
 )

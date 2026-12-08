@@ -7,12 +7,14 @@
 from pathlib import Path
 import sys
 import time
-from types import SimpleNamespace
+import math
+from types import MethodType, SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from ax_interfaces.msg import CorridorObservation, CorridorObservationList, LocalizationHealth, SafetyState
 from builtin_interfaces.msg import Time
+from sensor_msgs.msg import LaserScan
 
 
 # 테스트 실행 위치와 관계없이 작업 공간의 B4 구현을 직접 가져온다.
@@ -71,6 +73,81 @@ def observation():
     message.position_valid = True
     message.observation = message.OUTSIDE
     return message
+
+
+class B4ScanTiming(unittest.TestCase):
+    def setUp(self):
+        self.now_ns = 10_000_000_000
+        self.wall = 30.0
+        self.node = SimpleNamespace(
+            sensor_ttl=.25, sector_width=.5, _sensor_clock=None,
+            _distance_stamps={}, _pending_scans={}, front=None, rear=None,
+            front_time=None, rear_time=None, publish_state=Mock(),
+            get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=self.now_ns)))
+        for name in ('on_scan', 'on_front_scan', 'on_rear_scan', '_sensor_now', '_store_distance', '_accept_scan',
+                     '_flush_pending_scans', '_receive_scan', '_tick'):
+            setattr(self.node, name, MethodType(getattr(B4RiskNode, name), self.node))
+        clock = patch('ax_safety.b4.b4_risk_node.boottime_seconds', side_effect=lambda: self.wall)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def scan(self, sec, nanosec, distance=2.0):
+        message = LaserScan(angle_increment=.1, range_min=.05, range_max=10., ranges=[distance])
+        message.header.stamp = Time(sec=sec, nanosec=nanosec)
+        self.node.on_front_scan(message)
+
+    def test_future_scan_is_used_only_when_clock_catches_up_and_keeps_receive_time(self):
+        self.scan(10, 10_000_000)
+        self.node._tick()
+        self.assertIsNone(self.node.front_time)
+        self.now_ns += 10_000_000
+        self.wall += .02
+        self.node._tick()
+        self.assertEqual(self.node.front, 2.)
+        self.assertEqual(self.node.front_time, 30.)
+
+        self.scan(10, 10_000_000, distance=4.0)
+        self.assertEqual(self.node.front, 2.)
+        self.assertEqual(self.node.front_time, 30.)
+
+    def test_pending_scan_expires_even_if_clock_eventually_matches(self):
+        self.scan(10, 10_000_000)
+        self.now_ns += 10_000_000
+        self.wall += .26
+        self.node._tick()
+        self.assertIsNone(self.node.front_time)
+        self.assertFalse(self.node._pending_scans)
+
+    def test_ros_rewind_clears_distance_and_pending_scan(self):
+        self.scan(10, 0)
+        self.scan(10, 10_000_000)
+        self.assertIsNotNone(self.node.front_time)
+        self.assertTrue(self.node._pending_scans)
+
+        self.now_ns -= 100_000_000
+        self.node._tick()
+        self.assertIsNone(self.node.front_time)
+        self.assertFalse(self.node._pending_scans)
+
+    def test_match_exceeding_ros_stamp_age_cannot_refresh_distance(self):
+        self.scan(10, 10_000_000)
+        self.now_ns += 300_000_000
+        self.wall += .02
+        self.node._tick()
+        self.assertIsNone(self.node.front_time)
+
+    def test_rear_sector_preserves_the_split_and_combined_scan_frames(self):
+        split = LaserScan(angle_increment=.1, range_min=.05, range_max=10., ranges=[2.])
+        split.header.stamp = Time(sec=10)
+        self.node.on_rear_scan(split)
+        self.assertEqual(self.node.rear, 2.)
+
+        combined = LaserScan(angle_increment=math.pi, range_min=.05, range_max=10., ranges=[3., 4.])
+        combined.header.stamp = Time(sec=10, nanosec=10_000_000)
+        self.now_ns += 10_000_000
+        self.node.on_scan(combined)
+        self.assertEqual(self.node.front, 3.)
+        self.assertEqual(self.node.rear, 4.)
 
 
 class B4ObservationValidation(unittest.TestCase):

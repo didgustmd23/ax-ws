@@ -236,5 +236,52 @@ class MeasureHelpersTest(unittest.TestCase):
         self.assertEqual(value, {'a': 1.5, 'b': None, 'c': [0, 1], 'd': [1]})
 
 
+class PResultTest(unittest.TestCase):
+    ABORTED = 6
+    SUCCEEDED = 4
+
+    # 사유 없는 이전 형식 SAFETY_STOP + ABORTED는 기대 일치다
+    def test_legacy_code_matches(self):
+        self.assertTrue(payload.p_result_as_expected(self.ABORTED, 'SAFETY_STOP'))
+        self.assertEqual(payload.safety_stop_reason('SAFETY_STOP'), '')
+
+    # A4의 STOP_REQUIRED 사유 형식은 기대 일치다
+    def test_stop_required_reason_matches(self):
+        code = 'SAFETY_STOP:SAFETY_LEVEL_STOP_REQUIRED'
+
+        self.assertTrue(payload.p_result_as_expected(self.ABORTED, code))
+        self.assertEqual(payload.safety_stop_reason(code), 'SAFETY_LEVEL_STOP_REQUIRED')
+
+    # 시험이 걸지 않은 다른 사유의 SAFETY_STOP은 기대 일치가 아니다
+    def test_other_reasons_do_not_match(self):
+        for reason in ('SAFETY_STAMP_FUTURE', 'ARM_NOT_ALLOWED', 'ACTUATION_RECEIPT_STALE'):
+            code = f'SAFETY_STOP:{reason}'
+
+            self.assertFalse(payload.p_result_as_expected(self.ABORTED, code), code)
+            self.assertEqual(payload.safety_stop_reason(code), reason)
+
+        self.assertFalse(payload.p_result_as_expected(self.ABORTED, 'SAFETY_STOPPED'))
+        self.assertFalse(payload.p_result_as_expected(self.ABORTED, 'ACTUATION_STOP_UNCONFIRMED'))
+
+    # ABORTED가 아니면 코드가 맞아도 기대 일치가 아니다
+    def test_status_not_aborted(self):
+        for status in (self.SUCCEEDED, 5, 0):
+            self.assertFalse(payload.p_result_as_expected(status, 'SAFETY_STOP:SAFETY_LEVEL_STOP_REQUIRED'))
+
+    # 빈 코드·None은 기대 일치가 아니고 사유도 없다
+    def test_empty_code(self):
+        self.assertFalse(payload.p_result_as_expected(self.ABORTED, ''))
+        self.assertFalse(payload.p_result_as_expected(self.ABORTED, None))
+        self.assertIsNone(payload.safety_stop_reason(''))
+        self.assertIsNone(payload.safety_stop_reason(None))
+
+    # 이동 목표를 알려진 자세 이름으로 바꾼다
+    def test_pose_name_of(self):
+        poses = {'neutral': [0.0, 0.0], 'lift': [0.5, -0.3]}
+
+        self.assertEqual(payload.pose_name_of([0.5, -0.3], poses), 'lift')
+        self.assertIsNone(payload.pose_name_of([0.5, -0.2], poses))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 
 import numpy as np
-from sensor_msgs.msg import CameraInfo, Image
+from sensor_msgs.msg import CameraInfo, Image, LaserScan
 from sensor_msgs.msg import Range
 from unittest.mock import Mock
 from unittest.mock import patch
@@ -37,12 +37,49 @@ def images(values):
 class Publisher:
     def __init__(self):
         self.messages = []
+        self.subscribers = 1
+
+    def get_subscription_count(self):
+        return self.subscribers
 
     def publish(self, message):
         self.messages.append(message)
 
 
 class SensorProcessingTests(unittest.TestCase):
+    def test_scan_filter_matches_scalar_limits_and_keeps_original_ranges(self):
+        message = LaserScan(angle_increment=0.01, range_min=0.1, range_max=2.1,
+                            ranges=[-math.inf, 0.01, 0.1, 1., 2.1, 3., math.inf, math.nan],
+                            intensities=[1., 2., 3.])
+        message.header.frame_id = 'robot_1/front_lidar_link'
+        expected = [sensor.checked_distance(v, message.range_min, message.range_max)
+                    for v in message.ranges]
+        publisher = Publisher()
+        sensor.SensorProcessing.scan(None, message, publisher)
+
+        result = publisher.messages[0]
+        np.testing.assert_array_equal(result.ranges, expected)
+        self.assertEqual(result.header, message.header)
+        self.assertEqual(result.intensities, message.intensities)
+        self.assertAlmostEqual(message.ranges[1], 0.01)
+        self.assertAlmostEqual(message.ranges[5], 3.)
+
+    def test_depth_cleanup_preserves_big_endian_stride_header_and_input(self):
+        raw = np.asarray([1.5, 10.], dtype='>f4').tobytes() + b'pad!'
+        message = Image(height=1, width=2, encoding='32FC1', is_bigendian=1,
+                        step=12, data=raw)
+        message.header.frame_id = 'robot_1/front_rgbd_optical_frame'
+        message.header.stamp.sec = 2
+        cleaned = sensor.cleaned_depth(message, .05, 5.)
+        self.assertEqual(bytes(message.data), raw)
+        self.assertEqual(cleaned.header, message.header)
+        self.assertEqual((cleaned.step, cleaned.is_bigendian), (12, 1))
+        result = bytes(cleaned.data)
+        self.assertEqual(result[8:], b'pad!')
+        values = np.frombuffer(result, dtype='>f4', count=2)
+        self.assertEqual(values[0], 1.5)
+        self.assertTrue(np.isnan(values[1]))
+
     def test_receive_timeout_counts_suspend_with_frozen_ros_and_monotonic_clocks(self):
         from diagnostic_msgs.msg import DiagnosticStatus
         node, receive, _ = self.receiver()
@@ -180,6 +217,77 @@ class SensorProcessingTests(unittest.TestCase):
             sensor.SensorProcessing.report(node)
             self.assertEqual(node.diagnostics.messages[-1].status[0].level, DiagnosticStatus.OK)
 
+    def test_lazy_rgb_attaches_and_removes_input_as_output_demand_changes(self):
+        publisher = Mock()
+        first_subscription, second_subscription = object(), object()
+        suffix = 'front_rgb/image_raw'
+        node = SimpleNamespace(rgb_demand={'front_rgb': publisher}, rgb_subs={}, owned_subs=[],
+                               health={}, last_stamp={},
+                               create_subscription=Mock(side_effect=(first_subscription, second_subscription)),
+                               destroy_subscription=Mock())
+        node.subscribe = lambda *args: sensor.SensorProcessing.subscribe(node, *args)
+        node.subscribe_rgb = lambda *args: sensor.SensorProcessing.subscribe_rgb(node, *args)
+
+        publisher.get_subscription_count.return_value = 0
+        sensor.SensorProcessing.sync_rgb_demand(node)
+        node.create_subscription.assert_not_called()
+
+        publisher.get_subscription_count.return_value = 1
+        sensor.SensorProcessing.sync_rgb_demand(node)
+        sensor.SensorProcessing.sync_rgb_demand(node)
+        node.create_subscription.assert_called_once()
+        self.assertEqual(node.owned_subs, [first_subscription])
+        self.assertIn(suffix, node.health)
+
+        node.last_stamp[suffix] = 10.0
+        publisher.get_subscription_count.return_value = 0
+        sensor.SensorProcessing.sync_rgb_demand(node)
+        node.destroy_subscription.assert_called_once_with(first_subscription)
+        self.assertNotIn(suffix, node.health)
+        self.assertNotIn(suffix, node.last_stamp)
+
+        publisher.get_subscription_count.return_value = 1
+        sensor.SensorProcessing.sync_rgb_demand(node)
+        self.assertEqual(node.owned_subs, [second_subscription])
+
+    def test_lazy_arm_rgbd_reconnects_all_three_inputs_for_any_output(self):
+        name = 'arm_rgbd'
+        parts = ('image', 'depth_image', 'camera_info')
+        outputs = {(name, part): Mock() for part in (*parts, 'points')}
+        for output in outputs.values():
+            output.get_subscription_count.return_value = 0
+        node = SimpleNamespace(outputs=outputs, arm_rgbd_subs={}, owned_subs=[],
+                               health={f'{name}/{item}': {} for item in ('synchronized', 'depth_valid')},
+                               last_stamp={}, buffers={name: {part: deque() for part in parts}},
+                               create_subscription=Mock(side_effect=lambda *_: object()),
+                               destroy_subscription=Mock())
+        node.subscribe = lambda *args: sensor.SensorProcessing.subscribe(node, *args)
+        node.subscribe_rgbd = lambda camera: sensor.SensorProcessing.subscribe_rgbd(node, camera)
+
+        sensor.SensorProcessing.sync_arm_rgbd_demand(node)
+        node.create_subscription.assert_not_called()
+        self.assertTrue(node.health[f'{name}/synchronized']['idle'])
+
+        outputs[name, 'points'].get_subscription_count.return_value = 1
+        sensor.SensorProcessing.sync_arm_rgbd_demand(node)
+        self.assertEqual(node.create_subscription.call_count, 3)
+        self.assertEqual(set(node.arm_rgbd_subs), set(parts))
+        self.assertNotIn('idle', node.health[f'{name}/synchronized'])
+
+        node.buffers[name]['image'].append(object())
+        node.last_stamp[f'{name}/image'] = 10.0
+        outputs[name, 'points'].get_subscription_count.return_value = 0
+        sensor.SensorProcessing.sync_arm_rgbd_demand(node)
+        self.assertEqual(node.destroy_subscription.call_count, 3)
+        self.assertFalse(node.owned_subs)
+        self.assertFalse(node.buffers[name]['image'])
+        self.assertNotIn(f'{name}/image', node.last_stamp)
+        self.assertTrue(node.health[f'{name}/synchronized']['idle'])
+
+        outputs[name, 'depth_image'].get_subscription_count.return_value = 1
+        sensor.SensorProcessing.sync_arm_rgbd_demand(node)
+        self.assertEqual(node.create_subscription.call_count, 6)
+
     def test_rgbd_sync_rejects_skew_and_recovers_without_reusing_frames(self):
         name = 'front_rgbd'
         node = SimpleNamespace(
@@ -215,6 +323,22 @@ class SensorProcessingTests(unittest.TestCase):
             sensor.rotation_matrix(0, 0, 0, 0)
         with self.assertRaises(ValueError):
             sensor.ray_body_distance(np.array([math.nan, 0, 0]), np.array([1, 0, 0]), np.zeros((1, 3, 3)))
+
+    def test_ray_bounds_keep_hits_at_the_range_and_triangle_edges(self):
+        triangles = np.array([
+            [[.4, 0., 0.], [.4, 1., 0.], [.4, 0., 1.]],
+            [[.5, -1., -1.], [.5, 1., -1.], [.5, 0., 1.]],
+            [[.2, 2., 0.], [.2, 3., 0.], [.2, 2., 1.]],
+        ])
+        node = SimpleNamespace()
+        with patch.object(sensor, 'body_triangles', return_value=triangles):
+            sensor.SensorProcessing.description(node, SimpleNamespace(data='unused'))
+        direction = np.array([1., 0., 0.])
+        for origin in (np.array([0., 0., 0.]), np.array([0., -1e-9, 0.]), np.array([0., 2.5, .2])):
+            unbounded = sensor.ray_body_distance(origin, direction, triangles)
+            with_bounds = sensor.ray_body_distance(origin, direction, triangles,
+                                                   bounds=node.body_bounds, maximum=.4)
+            self.assertEqual(with_bounds, unbounded if unbounded <= .4 else math.inf)
         self.assertTrue(sensor.body_blocks_measurement(.364, .365, .4, .005))
         self.assertFalse(sensor.body_blocks_measurement(.359, .365, .4, .005))
 
@@ -268,7 +392,7 @@ class SensorProcessingTests(unittest.TestCase):
         transform = SimpleNamespace(translation=SimpleNamespace(**dict(zip('xyz', t[:3, 3]))),
                                     rotation=SimpleNamespace(**dict(zip('xyzw', q))))
         node = SimpleNamespace(cfg={'tof_body_filter': True, 'tof_body_tolerance_m': .005},
-            robot='robot_1', body_mesh=triangles, body_error='', tof_pub=Publisher(),
+            robot='robot_1', body_mesh=triangles, body_bounds=None, body_error='', tof_pub=Publisher(),
             tf_buffer=SimpleNamespace(lookup_transform=Mock(return_value=SimpleNamespace(transform=transform))))
         message = Range(min_range=.02, max_range=.4, range=measured_body)
         message.header.frame_id = 'robot_1/tool_tof_link'
@@ -327,6 +451,24 @@ class SensorProcessingTests(unittest.TestCase):
             self.assertEqual(node.health[name + '/depth_valid']['valid_depth_fraction'], fraction)
             self.assertEqual(node.outputs[name, 'points'].messages[-1].is_dense, fraction == 1.)
         self.assertEqual(len(node.outputs[name, 'points'].messages), 3)
+
+        node.outputs[name, 'points'].subscribers = 0
+        depth, rgb, info = images([1., 2.])
+        with patch.object(sensor, 'optical_cloud') as make_cloud:
+            for key, message in (('image', rgb), ('depth_image', depth), ('camera_info', info)):
+                sensor.SensorProcessing.rgbd(node, name, key, message)
+            make_cloud.assert_not_called()
+        self.assertEqual(len(node.outputs[name, 'points'].messages), 3)
+        self.assertEqual(len(node.outputs[name, 'depth_image'].messages), 4)
+        self.assertTrue(node.health[name + '/depth_valid']['ok'])
+        for publisher in node.outputs.values():
+            publisher.subscribers = 0
+        depth, rgb, info = images([1., float('nan')])
+        with patch.object(sensor, 'cleaned_depth', side_effect=AssertionError('no depth consumers')):
+            for key, message in (('image', rgb), ('depth_image', depth), ('camera_info', info)):
+                sensor.SensorProcessing.rgbd(node, name, key, message)
+        self.assertEqual(len(node.outputs[name, 'depth_image'].messages), 4)
+        self.assertEqual(node.health[name + '/depth_valid']['valid_depth_fraction'], 0.5)
 
 
 if __name__ == '__main__':

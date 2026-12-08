@@ -25,7 +25,6 @@ from ax_safety.a4.a4_supervisor_rules import (
     ClockMonitor,
     ClockVerdict,
     SafetySupervisorRules,
-    SupervisorState,
     TimeState,
 )
 from ax_safety.a4.control_anomaly import validate_actuation_observation
@@ -49,9 +48,7 @@ class A4SupervisorNode(Node):
         self.source_id = f"a4_supervisor:{self.robot_id}"
         self.session_id = str(uuid.uuid4())
         self.revision = 0
-        self.last_sim_time = 0.0
-        self.last_clock_wall = self._wall_now()
-        self.last_failure_code = ""
+        self._reported_faults: dict[str, tuple[str, str]] = {}
         self.last_clear_request_id = ""
 
         window_s = float(self.declare_parameter("clock_window_s", 5.0).value)
@@ -78,6 +75,7 @@ class A4SupervisorNode(Node):
         )
 
         self.clock_monitor = ClockMonitor(window_s, pause_s, min_rtf, max_rtf)
+        self.clock_monitor.check(self._wall_now())
         from ax_safety.a4.a4_supervisor_rules import RestartLedger
         self.rules = SafetySupervisorRules(
             self.robot_id, max_restarts, RestartLedger(ledger_path), ttl_s,
@@ -129,13 +127,14 @@ class A4SupervisorNode(Node):
     def _on_clock(self, message: Clock) -> None:
         """시뮬레이션 시계를 관찰한다. 역행·정지는 fault 입력이다."""
         now = self._wall_now()
-        sim = self._stamp_seconds(message.clock)
-        self.last_sim_time = sim
-        self.last_clock_wall = now
-        verdict = self.clock_monitor.observe(sim, now)
+        verdict = self.clock_monitor.observe(self._stamp_seconds(message.clock), now)
+        if verdict != self.rules.time_verdict:
+            self._update_clock(verdict, now)
+
+    def _update_clock(self, verdict: ClockVerdict, now: float) -> None:
         self.rules.update_clock(verdict)
-        if verdict.state in (TimeState.PAUSED, TimeState.REVERSED, TimeState.RTF_OUT_OF_RANGE):
-            self._raise_fault("TIME_INVALID", verdict.reason, now)
+        self._check_fault("clock", verdict.state is not TimeState.RUNNING,
+                          "TIME_INVALID", verdict.reason, now)
 
     def _on_safety(self, message: SafetyState) -> None:
         """B4 SafetyState가 현재 로봇의 유효한 상태인지 기록한다."""
@@ -146,8 +145,8 @@ class A4SupervisorNode(Node):
             SafetyState.UNKNOWN,
         )
         self.rules.update_safety(now, valid, stop_required)
-        if not valid or stop_required:
-            self._raise_fault("SENSOR_INVALID", "B4 SafetyState invalid or stop-required", now)
+        self._check_fault("safety_state", not valid or stop_required,
+                          "SENSOR_INVALID", "B4 SafetyState invalid or stop-required", now)
 
     def _on_actuation(self, message: ActuationState) -> None:
         """Schema 2의 실제 정지 결과를 감독 상태에 반영한다."""
@@ -159,22 +158,25 @@ class A4SupervisorNode(Node):
         valid = verdict.valid
         stopped = getattr(message, "state", ActuationState.UNKNOWN) == ActuationState.STOPPED
         self.rules.update_actuation(now, valid, stopped)
-        if not valid:
-            self._raise_fault("SENSOR_INVALID", verdict.reason, now)
-            return
-        if self.rules.fault:
+        self._check_fault("actuation_state", not valid, "SENSOR_INVALID", verdict.reason, now)
+        if valid and self.rules.fault:
             self.rules.confirm_stop(now)
 
-    def _raise_fault(self, code: str, detail: str, now: float) -> None:
-        if self.last_failure_code == code and self.rules.fault is not None:
-            self.rules.observe_fault(code, detail, now)
+    def _check_fault(self, source: str, active: bool, code: str, detail: str, now: float) -> None:
+        if not active:
+            self._reported_faults.pop(source, None)
             return
-        self.last_failure_code = code
+        previous_code = self.rules.fault.code if self.rules.fault else ""
         self.rules.observe_fault(code, detail, now)
-        self._publish_failure(code, detail)
+        # 같은 입력의 장애가 계속되는 동안에는 상태만 갱신한다.
+        signature = (code, detail)
+        if self._reported_faults.get(source) != signature:
+            self._publish_failure(code, detail)
+            self._reported_faults[source] = signature
         # D4의 SAFE_STOP 서비스 수락은 실제 정지 완료가 아니다. 자동 요청은
         # 명시적으로 켠 경우에만 보내며, 어떤 경우에도 로컬 fault latch는 유지한다.
-        if self.auto_request_system_stop and now - self._last_safe_stop_request >= 1.0:
+        if (previous_code != code and self.auto_request_system_stop
+                and now - self._last_safe_stop_request >= 1.0):
             self._last_safe_stop_request = now
             if self._safe_stop_client.service_is_ready():
                 request = RequestSafeStop.Request()
@@ -199,23 +201,23 @@ class A4SupervisorNode(Node):
     def _on_tick(self) -> None:
         """스트림 만료를 확인하고 TimeValidity를 주기적으로 발행한다."""
         now = self._wall_now()
-        if self.rules.time_verdict.state is not TimeState.RUNNING:
-            self._raise_fault("TIME_INVALID", self.rules.time_verdict.reason or "clock not running", now)
+        self._update_clock(self.clock_monitor.check(now), now)
         for name in ("safety_state", "actuation_state"):
             stream = self.rules.streams.get(name)
-            if stream is None or not stream.fresh(now, self.rules.stream_ttl_s):
-                self._raise_fault("SENSOR_STALE", f"{name} stream stale", now)
+            stale = stream is None or not stream.fresh(now, self.rules.stream_ttl_s)
+            self._check_fault(f"stale:{name}", stale, "SENSOR_STALE", f"{name} stream stale", now)
         # 외부 서비스 매니저가 heartbeat를 연결한 경우에도 동일한 만료
         # 규칙으로 처리한다. manager가 없으면 이 목록 자체가 비어 있다.
         for name, stream in self.rules.streams.items():
-            if name.startswith("process:") and not stream.fresh(now, self.rules.stream_ttl_s):
-                self._raise_fault("PEER_STATE_STALE", f"{name} stale", now)
-        for component in self.rules.missing_required_components(now):
+            if name.startswith("process:"):
+                stale = not stream.fresh(now, self.rules.stream_ttl_s)
+                self._check_fault(name, stale, "PEER_STATE_STALE", f"{name} stale", now)
+        missing = set(self.rules.missing_required_components(now))
+        for component in self.rules.required_components:
             # required_supervised_components에 명시된 프로세스가 heartbeat를
             # 보내지 않으면 SROS2 권한이 있다고 가정하지 않고 감독을 중단한다.
-            self._raise_fault("PEER_STATE_STALE", f"process:{component} missing or stale", now)
-        if now - self.last_clock_wall >= self.clock_monitor.pause_s:
-            self._raise_fault("TIME_INVALID", "clock topic stale", now)
+            self._check_fault(f"required:{component}", component in missing,
+                              "PEER_STATE_STALE", f"process:{component} missing or stale", now)
         if self.rules.fault:
             self.rules.confirm_stop(now)
         self.revision += 1
@@ -235,18 +237,20 @@ class A4SupervisorNode(Node):
     def _on_clear_fault(self, request: ClearFault.Request, response: ClearFault.Response):
         """ClearFault 요청을 실제 정지·시계·원인 해소 조건으로 검증한다."""
         self.last_clear_request_id = request.request_id
+        now = self._wall_now()
+        self._update_clock(self.clock_monitor.check(now), now)
         # 입력 문자열을 원인 해소의 증거로 사용하지 않는다. 요청은 기록용이고,
         # 실제 해소 여부는 rules가 현재 시계·상태 스트림·STOPPED를 재검증한다.
         root_cause_resolved = bool(request.reason.strip()) and self.rules.time_verdict.state is TimeState.RUNNING
         accepted, code, blockers = self.rules.clear_fault(
-            self._wall_now(), request.request_id, request.fault_code,
+            now, request.request_id, request.fault_code,
             root_cause_resolved=root_cause_resolved,
         )
         response.accepted = accepted
         response.reason_code = code
         response.remaining_block_reasons = blockers
         if accepted:
-            self.last_failure_code = ""
+            self._reported_faults.clear()
         return response
 
 

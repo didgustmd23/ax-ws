@@ -109,6 +109,23 @@ class C4StateMachineTests(unittest.TestCase):
         self.assertTrue(self.machine.set_lease(
             execution.goal.execution_id, grant, 123456.789).ok)
 
+    def test_lease_response_latency_does_not_extend_the_deadline(self):
+        execution, _, _ = self.machine.accept(make_goal())
+        execution_id = execution.goal.execution_id
+        grant = LeaseGrant("request", execution.goal.goal_id, execution_id, 1, True,
+                           1.0, requested_at_s=100.0)
+        self.assertFalse(self.machine.set_lease(execution_id, grant, 101.0).ok)
+        self.assertTrue(self.machine.set_lease(execution_id, grant, 100.7).ok)
+        self.assertTrue(self.machine.check_runtime(execution_id, 100.9).ok)
+        self.assertEqual(self.machine.check_runtime(execution_id, 101.0).reason_code,
+                         "LEASE_EXPIRED")
+        renewal = LeaseGrant("renew", execution.goal.goal_id, execution_id, 1, True,
+                             1.0, requested_at_s=100.9)
+        self.assertFalse(self.machine.renew_lease(execution_id, renewal, 101.1).ok)
+        self.assertTrue(self.machine.renew_lease(execution_id, renewal, 100.95).ok)
+        self.assertEqual(self.machine.check_runtime(execution_id, 102.0).reason_code,
+                         "LEASE_EXPIRED")
+
     def test_runtime_budget_timeout_is_blocked(self):
         execution = self.accepted()
         self.assertTrue(self.machine.start_attempt(

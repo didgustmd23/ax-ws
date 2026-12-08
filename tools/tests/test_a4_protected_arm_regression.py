@@ -51,7 +51,8 @@ class ProtectedArmRegressionTests(unittest.TestCase):
         """D-06 물리 정지 유지시간은 steady tick 시간이 아니어야 한다."""
         self.assertIn('stop_confirm_sim_start_=now().seconds()', self.source)
         self.assertIn('stable_stop_since_sim_', self.source)
-        self.assertIn('sim_now - *stable_stop_since_sim_ >= stop_hold_s_', self.source)
+        self.assertIn('stop_observations_.front().stamp <= sim_now', self.source)
+        self.assertIn('stop_sample_stamp_ - *stable_stop_since_sim_ >= stop_hold_s_', self.source)
         self.assertNotIn('seconds(*stable_stop_since_) >= stop_hold_s_', self.source)
 
 

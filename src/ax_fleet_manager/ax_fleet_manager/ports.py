@@ -51,7 +51,7 @@ class PortUnsupported(PortError):
 
 
 class LocalTaskPort:
-    """실 A3 로컬 작업 포트(W3 미지원)."""
+    """A3 로컬 작업 포트의 기본 인터페이스."""
 
     name = 'A3_LIVE_EXECUTE_LOCAL_TASK'
     provenance = 'LIVE'
@@ -117,7 +117,7 @@ class MockLocalTaskPort(LocalTaskPort):
 
     name = 'MOCK_LOCAL_TASK'
     provenance = PROVENANCE_MOCK
-    # 이 포트가 내는 결과의 근거 종류. LOCAL_TASK는 열 수 없으므로 항상 MOCK 대상이다
+    # LOCAL_TASK가 실제 A3로 연결된 경우에는 모의 응답을 금지한다.
     evidence_kind = EVIDENCE_LOCAL_TASK
     convert = staticmethod(local_task_goal_fields)
 

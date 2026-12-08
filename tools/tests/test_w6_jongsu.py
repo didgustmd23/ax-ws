@@ -7,6 +7,7 @@ from types import SimpleNamespace as Record
 import unittest
 
 from jsonschema import ValidationError
+import yaml
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -27,9 +28,18 @@ class WaitingLocationTest(unittest.TestCase):
         self.location = Record(location_id='wait_src', purpose='WAIT', state=1, AVAILABLE=1,
                                reservation_id='', location_revision=1, map_revision=3, stop_poses=[stop])
 
-    def goal(self):
-        return waiting_goal(self.location, map_revision=3, location_revision=1,
+    def goal(self, map_revision=3):
+        return waiting_goal(self.location, map_revision=map_revision, location_revision=1,
                             role='TRANSPORTER', regions=self.regions, footprint=self.footprint)
+
+    def test_rev3_wait_requires_all_sources_to_match(self):
+        self.assertEqual(self.regions['map_revision'], 3)
+        self.regions['approved'] = True
+        self.regions['map_revision'] = 2
+        with self.assertRaisesRegex(ValueError, 'requested=3, location=3, regions=2'):
+            self.goal(3)
+        self.regions['map_revision'] = 3
+        self.assertEqual(self.goal(3), (-1.2, 1.5, 0.))
 
     def test_map_catalog_requires_explicit_approval(self):
         with self.assertRaisesRegex(ValueError, 'Approved'):
@@ -63,6 +73,27 @@ class WaitingLocationTest(unittest.TestCase):
         self.location.stop_poses[0].robot_role = 'MANIPULATOR'
         with self.assertRaisesRegex(ValueError, 'role-specific'):
             self.goal()
+
+    def test_rev3_role_specific_wait_candidates_fit(self):
+        mobility = yaml.safe_load((ROOT / 'src/ax_description/config/a1_validation.yaml')
+                                  .read_text(encoding='utf-8'))['mobility']
+        for zone, center, shifted, y in (
+            ('wait_src', -1.2, -1.225, 1.5), ('wait_dst', 14.3, 14.275, 3.5)
+        ):
+            for role, robot, x in (
+                ('TRANSPORTER', 'robot_2', center), ('MANIPULATOR', 'robot_1', shifted)
+            ):
+                with self.subTest(zone=zone, role=role):
+                    self.location.location_id = zone
+                    self.location.stop_poses[0].robot_role = role
+                    self.pose.position.x, self.pose.position.y = x, y
+                    args = dict(map_revision=3, location_revision=1, role=role,
+                                footprint=mobility[robot]['footprint_xy_m'])
+                    with self.assertRaisesRegex(ValueError, 'Approved'):
+                        waiting_goal(self.location, regions=self.regions, **args)
+                    self.assertEqual(waiting_goal(self.location,
+                                                 regions=self.regions | {'approved': True}, **args),
+                                     (x, y, 0.0))
 
 
 class E1DraftTest(unittest.TestCase):

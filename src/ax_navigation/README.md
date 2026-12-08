@@ -12,6 +12,43 @@ D2가 제공한 ROS 노드를 executor에서 spin하고 D1 원장은 이전과 �
   기본 대기 한도는 단조 시계 10초이며, 격리 시험에서 `timeout_s`를 넘겨 비교할 수 있다.
   `last_reconcile(execution_id)`는 마지막 조회의 결과를 원장에서 읽고, `abandon_reconciliation()`은
   답변 대기를 끝낸다. 시간 초과나 포기 뒤에도 목표 상태·UUID와 실행 예약을 유지한다.
+- 센서 수신 지연 비교 시험에서는 `NavigationClient(..., scan_receive_timeout_s=초)`로 D1의 LiDAR
+  벽시계 수신 한도만 지정할 수 있다. 기본값은 0.5초이며 ROS 측정 시각의 0.5초 한도와 B2 기준은
+  유지된다. 공동 시험 값은 A4·B4와 허용 RTF를 맞춘 뒤 지정한다.
+  D1을 불러오는 프로세스가 `use_sim_time=true`이면, 실행 전에
+  `export AX_D1_SCAN_RECEIVE_TIMEOUT_S=0.90`을 지정해 비교할 수 있다.
+  0.90초는 개발 시험 예시이며, 같은 측정 시각의 LiDAR 재전송은 수신 만료를 연장하지 않는다.
+  D1 구독 큐는 입력마다 최근 스캔 하나를 보관해 executor가 밀릴 때 과거 스캔을 연속 처리하는 부담을 줄인다.
+  실제 Nav2 수락과 B1 단절 후 취소를 재현할 때는 빈 ROS domain과 새 출력 폴더를 사용한다.
+
+  ```bash
+  AX_D1_SCAN_RECEIVE_TIMEOUT_S=0.90 \
+    python3 tools/check_w4_gazebo_recovery.py --domain 71 --outage b1 \
+    --output log/d1_scan_recovery_trial
+  ```
+
+  시험 도구는 주행을 잠근 상태에서 Nav2 목표 취소와 독립 상태 토픽을 대조한다.
+  `--all-nav2`를 지정하면 계획 창고의 네 로봇에 B2를 기동하고 Nav2를 로봇별로 순차 기동한 뒤
+  `robot_2`에서 센서 단절과 목표 취소를 시험한다. 같은 PC에서 DDS 발견 설정을 함께
+  비교하려면 `--dds-profile src/ax_description/config/fastdds_localhost_4robots.xml`을 추가한다.
+  카메라가 필요 없는 별도 조건에서는 `--navigation-only`를 지정한다.
+  `--all-nav2 --measure-idle-d2`는 작업 배정이 없는 D2 개발 노드를 함께 실행하고
+  20초 동안 앞·뒤 LiDAR 수신 간격과 B4 센서·위치 유효 판정을 결과 JSON에 기록한다.
+  이 측정은 B3 통로 관측을 공급하지 않으므로 B4의 전체 허가 상태와 센서별 유효 판정을
+  구분해서 읽는다.
+  센서 보류 중 취소가 거절된 직후 원래 목표의 확정 결과가 도착하면 원장에 그 결과를
+  반영한다. 센서 보류와 재시도 승인 요건은 그대로 적용된다.
+  D2의 4대 모의 ROS 시험에서는 임시 원장 쓰기와 D1 콜백이 같은 실행기에서 처리된다.
+  디스크 지연의 영향을 비교하려면 운영 원장과 분리된 시험에서만
+  `TMPDIR="$(mktemp -d /dev/shm/ax-d2-diagnostic.XXXXXX)"`를 시험 프로세스에 지정한다.
+  이 디렉터리의 데이터는 시스템 재시작 후 보존되지 않는다.
+  D1과 D2를 설치한 ROS 환경에서 이 조건으로 4대 두 작업 사례를 실행한다.
+
+  ```bash
+  TMPDIR="$(mktemp -d /dev/shm/ax-d2-diagnostic.XXXXXX)" \
+    python3 -m unittest discover -s tools/tests -p test_d2_live_node_ros.py \
+      -k two_tasks_four_robots_complete
+  ```
 - 현재 지원 ID는 모델·Nav2 런치와 동일한 `robot_1`~`robot_4`다. 추가 로봇은 모델 역할·런치·운영 등록을
   함께 연결한 후 지원 목록을 확장한다.
 
@@ -21,8 +58,54 @@ D2가 제공한 ROS 노드를 executor에서 spin하고 D1 원장은 이전과 �
 대기 용도, 가용 상태, 지도·지점 revision과 역할별 map 정차 자세를 대조한다.
 승인된 B3 영역과 로봇 footprint를 사용해 위치·방향 허용 오차를 포함한 전체 외곽이
 대기 구역 안에 들어가고 접근·통로·작업대 구역과 겹치지 않을 때 map 목표를 반환한다.
+`NavigationClient.submit_waiting(...)`은 같은 검증을 통과한 뒤에만 실행 원장에 예약하고
+Nav2로 대기 목표를 전송한다.
 D는 이 목표를 보내기 전에 최신 관측, 점유와 배정, 경로 및 필요한 허가를 확인한다.
 도착과 A4 정차는 기존 D1 API로 각각 확인한다. 저장소의 B3 개발 영역은 미승인 상태다.
+rev3 지도에서 기존 시험용 `wait_src`(-1.2, 1.5)와 `wait_dst`(14.3, 3.5)의 AX_2 외곽 주변 셀은
+free였다. 등록 지점과 B3 영역이 같은 revision으로 공급되고 영역이 승인돼야 목표를 반환한다.
+위치 0.10 m·방향 0.10 rad의 시험 공차에서 AX1은 구역 중심 자세가 들어가지 않는다.
+AX1 후보는 map 좌표의 x를 0.025 m 줄인 `wait_src=(-1.225, 1.5, 0)`,
+`wait_dst=(14.275, 3.5, 0)`이다. 두 후보는 현재 rev3의 자유 셀과 구역 외곽을 확인했다.
+B3 파일이 미승인인 동안 D1은 실제 대기 목표 생성을 거부한다.
+격리 검증에는 `check_w4_gazebo_recovery.py --waiting-fixture wait_src` 또는
+`--waiting-fixture wait_dst`를 사용한다. 격리 ROS 도메인에서 D2 재고 스냅샷을
+보내고 D2 어댑터를 거쳐 Nav2에 전달한다. 시험 메모리에서만 B3 승인 사례를
+모사하며, 구동 잠금 상태에서 경로 생성과 목표 수락·취소를 확인한다.
+같은 원점·해상도·지도 모드의 비교 지도를 쓰려면 `--waiting-map <지도.yaml>`을
+추가한다. 시험 결과에는 목표점뿐 아니라 Nav2 경로의 위치·방향과 실제 비교 지도
+경로를 기록한다. 기존 rev3의 `wait_dst` 계획을 AX_2 외곽으로 검사했으며
+통로의 미관측 셀과 겹치는 자세를 확인했다. 개발용 재관측 지도에서는 동일 목표의
+새 계획 전체에서 채택 외곽의 겹침 여부를 다시 확인했다.
+
+## K0 독립 관측용 Nav2 UUID
+
+격리 시험에서 목표를 보내기 전에 Nav2의 Action 상태 채널을 녹화한다. 각 메시지의
+`status_list[].goal_info.goal_id.uuid`를 16진수로 바꾸면 D1 원장의 `goal_uuid`와 대조할 수 있다.
+`status_list[].status`는 Nav2 상태이며 A4 정차의 근거는 별도로 수집한다.
+
+```bash
+ros2 bag record -o nav2-status --include-hidden-topics --topics \
+  /ax/robot_1/navigate_to_pose/_action/status /ax/robot_2/navigate_to_pose/_action/status \
+  /ax/robot_3/navigate_to_pose/_action/status /ax/robot_4/navigate_to_pose/_action/status
+```
+
+공통 시험에서는 `tools/check_k0_observations.py capture`로 동일 ROS domain의
+Nav2·A3·C4 Action 상태, C4 시도 피드백, A2 부착 전이, C4 보유 상태,
+A3 적재 상태를 JSONL로 남긴다. 보유·적재 상태에는 유효성·출처를 함께 기록한다.
+시험할 원장에서 독립적으로 작성한 키와 기대 상태를 JSON 배열로 저장해 `compare`에
+넘긴다. 기록 누락은 `INCONCLUSIVE`, 같은 UUID의 반대 종료 상태는 `MISMATCH`다.
+C4 시도와 원시 부착 전이는 해당 실행 또는 로봇 스트림에서 기대 순서대로 대조한다.
+C4 피드백의 시도 기록과 A2 원시 부착 신호는 각각 비교하며 물체 자세의 독립 측정은
+별도 증거로 수집한다.
+
+```bash
+python3 tools/check_k0_observations.py capture observed.jsonl --robots robot_1 robot_2 --seconds 60
+python3 tools/check_k0_observations.py compare observed.jsonl expected.json
+```
+
+D1의 종료 상태만 대조할 때는 `compare observed.jsonl --d1-ledger /path/to/d1/*.sqlite`로
+시험 원장을 읽기 전용으로 열어 UUID와 결과를 자동 대조한다.
 
 ## W4 주행 복구
 

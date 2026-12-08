@@ -237,10 +237,8 @@ class SimulationSafetyLaunchTest(unittest.TestCase):
             context.launch_configurations.update({
                 'stop_evidence_file': str(AX2), 'robot_params_file': str(self.robot_a),
                 'params_file': str(self.common), 'enable_simulation_drive': 'true'})
-            values = {**{name: '' for name in module.SAFETY_FILE_ARGUMENTS},
-                      **{name: 'false' for name in module.SAFETY_FLAG_ARGUMENTS},
-                      'safety_stop_evidence_auto': 'false'}
-            values['safety_stop_evidence_files'] = f'robot_1={AX1}'
+            values = {**module.LAUNCH_ARGUMENTS, 'safety_stop_evidence_auto': 'false',
+                      'safety_stop_evidence_files': f'robot_1={AX1}'}
             nodes, includes = [], []
             robot_ids = ['robot_1', 'robot_2']
             per_robot = module.safety_actions(values, robot_ids, module.robot_models(robot_ids))
@@ -376,9 +374,7 @@ class SimulationSafetyLaunchTest(unittest.TestCase):
         with mock.patch('ament_index_python.packages.get_package_share_directory', share_of):
             module = load_simulation()
             module.MODEL_STOP_EVIDENCE = {**module.MODEL_STOP_EVIDENCE, 'ax_2.urdf.xacro': 'missing.yaml'}
-            values = {**{name: '' for name in module.SAFETY_FILE_ARGUMENTS},
-                      **{name: 'false' for name in module.SAFETY_FLAG_ARGUMENTS},
-                      'safety_stop_evidence_auto': 'true'}
+            values = {**module.LAUNCH_ARGUMENTS, 'safety_stop_evidence_auto': 'true'}
             with self.assertRaisesRegex(ValueError, '모델 기본 파일 없음'):
                 module.safety_actions(values, ['robot_2'], module.robot_models(['robot_2']))
 

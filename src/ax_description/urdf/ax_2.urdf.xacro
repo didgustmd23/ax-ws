@@ -3,6 +3,10 @@
 <robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="robot_2">
   <!-- 렌더링·접촉 센서의 실제 측정 활성화. 센서 외형 링크와는 별개다. -->
   <xacro:arg name="sensors_enabled" default="true"/>
+  <xacro:arg name="camera_update_rate_hz" default="15"/>
+  <xacro:arg name="lidar_update_rate_hz" default="10"/>
+  <xacro:arg name="camera_width" default="640"/>
+  <xacro:arg name="wheel_slip1" default="0.05"/>
   <!-- Gazebo 모델 식별 이름. launch에서 robot_2 또는 robot_4 등으로 지정한다. -->
   <xacro:arg name="robot_name" default="robot_2"/>
   <!-- 센서 메시지의 frame ID에 붙일 접두사. 다중 로봇 좌표계 이름 중복 방지. -->

@@ -5,21 +5,25 @@
 
 ## 동작
 
-**현재 운영 상태: 허가 정책 미합의로 새 허가 발급 보류.** 영역 승인이 있어도 별개로 보류한다.
+**기본 운영 상태에서는 새 허가 발급을 보류한다.** 영역과 운영 정책이 모두 승인되어야 발급한다.
 새 요청은 `AUTHORITY_INVALID`로 거절하고 상태는 `valid=false` 및 `BLOCKED_UNKNOWN`으로 게시한다.
 기존 owner/grant와 과거 요청 응답은 보존한다. 과거 granted=true는 현재 권한이 아니며,
 유효한 완전 이탈 증거가 있는 기존 허가의 정상 해제는 가능하다. 다중 허가 기능을 추가한 것은 아니다.
-아래 단일 소유권 알고리즘은 비활성 개발 구현으로 남겨 두며 합의된 운영 정책으로 간주하지 않는다.
-정책 활성화는 팀 합의 후 코드 검토를 거쳐 진행하며 현재 launch에는 활성화 옵션을 제공하지 않는다.
+`grant_policy_file`은 `single_owner_fifo_v1` 또는 진입 방향과 비상 지점 규칙을 적용하는
+`directional_fifo_v1` 정책을 선택한다.
+운영용 파일에는 `schema_version: 1`, `scope: operational`, `approved: true`, `policy`,
+`map_revision`, `regions_sha256`, 허가 대상 `corridors`가 필요하다. D3는 승인된 B3 영역과
+파일 SHA-256·지도 revision이 일치하고 운영 작업 토픽을 사용할 때 해당 통로의 허가를 발급한다.
+운영 정책 파일에는 팀이 합의하고 검증한 범위를 기록한다.
 
-## 합의를 가정한 개발 구현
+## 단일 소유권·FIFO 정책
 
 - 전체 관리 로봇의 신선한 B3 관측이 있어야 통로 상태를 확정한다. 미수신·UNKNOWN·만료면 BLOCKED_UNKNOWN이다.
-- 발급이 활성화됐다고 가정한 시험에서는 D2 현재 배정과 A4 실제 STOPPED를 검사한다.
-- 비활성 개발 구현은 통로당 owner/grant 하나를 저장하며, 요청 판정·상태 전이·영속 응답을 SQLite 트랜잭션으로 직렬화한다.
-  로봇당 통로 허가 1개 제한은 미합의 사항으로 적용하지 않는다.
-- 비활성 개발 구현은 B3 INSIDE → OCCUPIED로 판정한다. 현재 보류 상태에서는 계속
-  BLOCKED_UNKNOWN을 게시하며 OUTSIDE만으로 기존 허가를 자동 해제하지 않는다.
+- 허가 발급은 D2 현재 배정과 A4 실제 STOPPED를 검사한다.
+- 통로당 owner/grant 하나를 저장하며, 요청 판정·상태 전이·영속 응답을 SQLite 트랜잭션으로 직렬화한다.
+  로봇당 허가 개수는 이 정책에서 제한하지 않는다.
+- B3 INSIDE를 OCCUPIED로 판정한다. 정책 보류 상태와 허가 범위 밖의 통로는
+  BLOCKED_UNKNOWN으로 게시한다. 기존 허가는 완전 이탈 확인 후 해제 서비스를 통해 반납한다.
 - 해제는 현재 owner/grant와 일치하고 허가 이후의 신선한 완전 이탈 관측이 있어야 한다.
   다른 로봇이 통로 안이거나 불명이어도 해제하지 않는다.
 - 통신 단절·시간초과·재시작은 이탈 증거가 아니다. 재시작은 BLOCKED_UNKNOWN으로 복원하되 owner/grant를 보존한다.
@@ -62,6 +66,48 @@ python3 tools/tests/test_w3_contracts_ros.py
 Gazebo와 함께 실행할 때 `/clock`이 필요하다. 실제 시계를 쓰는 환경에서는 `use_sim_time:=false`로
 명시하고 모든 입력 노드도 같은 시계를 사용해야 한다. 0.2초 내부 타이머는 만료 감시용이며
 변경 없는 상태를 5Hz로 내보내지 않는다.
+
+## Gazebo 중앙 통로 검증 설정
+
+격리된 ROS 도메인에서 Gazebo, B2 위치 추정, D2 개발 작업 발행자를 함께 실행한다.
+다음 명령은 이 도메인의 B3와 D3에 사용할 rev3 영역·정책과 별도 D3 원장을 설정한다.
+
+```bash
+bundle="$PWD/log/rev3-gazebo-corridor"
+python3 tools/generate_b3_regions.py --gazebo-output "$bundle"
+ros2 launch ax_task_executor team_handoff.launch.py with_w3:=true \
+  regions_file:="$bundle/gazebo_regions.json" \
+  grant_policy_file:="$bundle/gazebo_grant_policy.json" \
+  corridor_database:="$bundle/corridors.sqlite3" \
+  fleet_tasks_topic:=/ax/dev/d2_live/fleet_tasks
+```
+
+B3는 세 통로를 관측한다. 정책의 허가 대상은 `corridor_2`다. Gazebo 영역·정책은
+시뮬레이션 시계와 개발 작업 토픽을 사용하는 별도 D3 원장에서만 활성화된다.
+이 조건에서도 D2 현재 배정, A4 정차 및 B3 신선도 검사를 통과해야 허가된다.
+
+## 창고 rev3 통행 정책
+
+오른쪽은 출발 창고에서 도착 창고를 바라보는 방향을 기준으로 한다.
+
+| 통로 | 사용 | 허용 진입 |
+|---|---|---|
+| 중앙 `corridor_2` | 평상시 출발 → 도착 | 서쪽 입구 |
+| 오른쪽 `corridor_1` | 평상시 도착 → 출발 | 동쪽 입구 |
+| 왼쪽 `corridor_3` | 충전·오류 복구 | 양쪽 입구, 한 번에 한 대 |
+
+일방통행 규칙은 `config/ax_warehouse_traffic.json`에 있다. D3는 B3의 신선한 `APPROACHING`과
+같은 로봇의 `map → base_link` 위치로 진입 입구를 확인한다. 같은 방향의 로봇도 통로당 한 대씩
+허가한다. 두 일반 통로는 점유 상태에 따라 동시에 사용할 수 있다. 관측이 끊기면 새 허가를
+차단하고, 기존 허가는 완전 이탈이 확인될 때까지 원장에 보존한다.
+
+비상 통로는 D2의 신선한 실행 가능 배정 하나에 연결된 `destination_location_id`가 정책의 충전·복구
+지점 ID와 일치할 때 해당 로봇에 허가한다. 실제 충전·복구 지점은 D2에 등록하고 이 ID로 배정해야 한다.
+진입 전에는 정차를 확인한다. 이미 부여한 허가를 다른 로봇에 넘기려면 완전 이탈을 확인하고 반납한다.
+
+격리 Gazebo에서는 위 실행 예시의 영역·정책을 `--gazebo-output "$bundle" --traffic-plan`으로 생성한다.
+`--operational-policy-review <파일>`은 운영용 검토본을 생성한다. 승인된 B3 영역의 SHA-256과 지도
+revision이 운영 정책에 일치해야 한다. 자동 주행에 적용하려면 D1/D2의 경로 계획과 진입 요청을 연결해야 한다.
 
 ## 검증 경계
 

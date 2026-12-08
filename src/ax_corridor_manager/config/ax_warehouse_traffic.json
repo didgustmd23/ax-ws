@@ -1,0 +1,13 @@
+{
+  "policy": "directional_fifo_v1",
+  "corridors": ["corridor_1", "corridor_2", "corridor_3"],
+  "entry_rules": {
+    "corridor_1": "east",
+    "corridor_2": "west",
+    "corridor_3": "emergency"
+  },
+  "emergency_destinations": {
+    "charging": ["charging_station_source", "charging_station_destination"],
+    "recovery": ["recovery_wait_src", "recovery_wait_dst"]
+  }
+}

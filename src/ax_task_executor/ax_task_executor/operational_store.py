@@ -102,6 +102,23 @@ class OperationalStore:
                 self.db.execute('ROLLBACK')
                 raise
 
+    def confirmed_load(self, execution):
+        """Read the successful cargo check for this exact task, assignment and transfer."""
+        with self.lock:
+            row = self.db.execute(
+                """SELECT result FROM operational
+                   WHERE robot=? AND phase='SUCCEEDED'
+                     AND json_extract(request, '$.execution.operation')='CONFIRM_LOAD'
+                     AND json_extract(request, '$.execution.task_id')=?
+                     AND json_extract(request, '$.execution.task_revision')=?
+                     AND json_extract(request, '$.execution.assignment_id')=?
+                     AND json_extract(request, '$.execution.assignment_generation')=?
+                     AND json_extract(request, '$.execution.transfer_id')=?
+                   ORDER BY rowid DESC LIMIT 1""",
+                (self.robot_id, execution.task_id, execution.task_revision, execution.assignment_id,
+                 execution.assignment_generation, execution.transfer_id)).fetchone()
+            return None if row is None else json.loads(row[0]).get('load_state')
+
     def finish(self, execution_id, phase, result):
         """최종 결과를 한 번만 저장하고 미확정이면 새 작업 차단도 함께 기록합니다."""
         with self.lock:

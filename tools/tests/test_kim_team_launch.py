@@ -48,8 +48,16 @@ class KimTeamLaunchTests(unittest.TestCase):
         self.assertEqual(config['regions_file'], '/tmp/regions.json')
         self.assertEqual(config['database'], '/tmp/isolated-corridors.db')
         self.assertEqual(config['fleet_tasks_topic'], '/ax/fleet/tasks')
+        self.assertNotIn('grant_policy_file', config)
         self.assertNotIn('grant_policy_approved', config)
         self.assertNotIn('approved', config)
+
+    def test_explicit_grant_policy_goes_only_to_corridor_manager(self):
+        policy = '/tmp/corridor-policy.json'
+        nodes = self.build(with_w3='true', grant_policy_file=policy)
+        recipients = [node for node in nodes if 'grant_policy_file' in node['parameters'][0]]
+        self.assertEqual([node['package'] for node in recipients], ['ax_corridor_manager'])
+        self.assertEqual(recipients[0]['parameters'][0]['grant_policy_file'], policy)
 
     def test_transport_only_does_not_start_candidate_generator(self):
         """운송 모델에 조작 역할이나 가짜 후보를 만들어 부여하지 않습니다."""

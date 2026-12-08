@@ -1,6 +1,6 @@
 """D2 W6 개발 live 연결 노드(d2_dev_live): 혼합 개발 모드에서 D1 주행·A4 정지만 live로 연결한다.
 
-- 모드는 DEVELOPMENT_MIXED, live_kinds는 정확히 ACTUATION·NAVIGATION이어야 한다(그 밖은 시작 거부, 종료 코드 2).
+- 모드는 DEVELOPMENT_MIXED다. ACTUATION·NAVIGATION을 사용하고 A3 요청 파일이 있을 때 LOCAL_TASK를 추가한다.
   조작·적재·배치·팔 후퇴·로컬 작업과 HOLD는 모의(MockCounterpart, provenance=MOCK)다.
 - 같은 프로세스·같은 노드에 D1 NavigationClient를 robot_ids마다 하나씩 만든다(D1 원장은
   d1_store_dir/<robot>.sqlite). D1 SQLite가 생성 스레드 전용이라 SingleThreadedExecutor 하나로 돌린다.
@@ -16,14 +16,17 @@
 - 정차 자세·기한·주기는 개발 가정값이다. 실제 집기·적재·배치를 확인하지 않으므로 COMPLETED는 종단 완료가 아니다.
 """
 import json
+import sqlite3
 import sys
 import time
+import yaml
 from collections import Counter, deque
 from pathlib import Path
+from uuid import uuid4
 
 import rclpy
 from ament_index_python.packages import get_package_share_directory
-from ax_interfaces.msg import ActuationState
+from ax_interfaces.msg import ActuationState, InventorySnapshot, LoadState, ToolHoldState
 from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.clock import Clock, ClockType
 from rclpy.executors import (
@@ -33,12 +36,14 @@ from rclpy.executors import (
 from rclpy.logging import get_logger
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import JointState
 
 from . import group_model as gm
 from .dev_counterpart import MockCounterpart
 from .group_machine import EngineLimits
-from .group_events import StartTask, Tick
-from .live_adapters import D1NavigationPort, actuation_fields
+from .group_events import ObservationReceived, StartTask, Tick
+from .live_adapters import D1NavigationPort, WaitingInput, actuation_fields, hold_fields, hold_observation
 from .live_bridge import LiveBridge, admit_fixture_once, parse_live_config
 from .node_config import ConfigError, node_mode, shutdown_in_progress
 from .ports import MockLocalTaskPort
@@ -143,10 +148,28 @@ def load_live_file(path, robot_ids):
     return parse_live_config(data, robot_ids)
 
 
+def enable_ledger_wal(path):
+    """Select the persistent journal mode before opening the developer ledger."""
+    db = sqlite3.connect(path, timeout=2.0)
+    try:
+        if db.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
+            raise ConfigError(f'Could not enable WAL for {path}')
+    finally:
+        db.close()
+
+
 # 노드 파라미터 검사: 혼합 모드·live 종류·로봇 목록·원장 경로·주기. 검사한 값 사전을 돌려준다
-def check_live_parameters(mode, live_kinds, robot_ids, store_path, d1_store_dir, periods):
+def check_live_parameters(mode, live_kinds, robot_ids, store_path, d1_store_dir, periods,
+                          real_a3=False, real_arm=False, real_placement=False):
     live_kinds = node_mode(mode, live_kinds)
-    if mode != gm.MODE_DEVELOPMENT_MIXED or set(live_kinds) != set(REQUIRED_LIVE_KINDS):
+    required = set(REQUIRED_LIVE_KINDS)
+    if real_a3:
+        required.update((gm.EVIDENCE_LOCAL_TASK, gm.LIVE_KIND_HOLD, 'LOAD'))
+    if real_arm:
+        required.add('ARM_RETRACTED')
+    if real_placement:
+        required.add('PLACEMENT')
+    if mode != gm.MODE_DEVELOPMENT_MIXED or set(live_kinds) != required:
         raise ConfigError('LIVE_NODE_REQUIRES_MIXED_ACTUATION_NAVIGATION: '
                           f'{mode} {list(live_kinds)}')
 
@@ -184,6 +207,11 @@ class LiveDevNode(Node):
         robot_ids = declare('robot_ids', list(SUPPORTED_ROBOTS)).value
         store_path = declare('store_path', '').value
         d1_store_dir = declare('d1_store_dir', '').value
+        sqlite_wal = declare('sqlite_wal', True).value
+        waiting_regions_file = declare('waiting_regions_file', '').value
+        a3_goal_inputs_file = declare('a3_goal_inputs_file', '').value
+        arm_profiles_file = declare('arm_retraction_profiles_file', '').value
+        placement_file = declare('sim_placement_file', '').value
         default_file = str(Path(get_package_share_directory('ax_fleet_manager'))
                            / 'config' / 'dev_live.json')
         live_file = declare('live_file', default_file).value
@@ -203,14 +231,50 @@ class LiveDevNode(Node):
             {'poll_period_s': (poll, 0.02, 1.0), 'tick_period_s': (tick, 0.1, 10.0),
              'diag_period_s': (diag, 1.0, 600.0), 'start_timeout_s': (start_timeout, 1.0, 600.0),
              'reconcile_timeout_s': (reconcile_timeout, 0.5, 600.0),
-             'navigation_result_timeout_s': (nav_timeout, 30.0, 1200.0)})
+             'navigation_result_timeout_s': (nav_timeout, 30.0, 1200.0)},
+            real_a3=bool(a3_goal_inputs_file), real_arm=bool(arm_profiles_file),
+            real_placement=bool(placement_file))
         fixture_id, catalog, specs, assignments = load_live_file(live_file, robots)
         if catalog.map_revision != map_revision:
             raise ConfigError(f'MAP_REVISION_MISMATCH: 카탈로그 {catalog.map_revision} != '
                               f'노드 {map_revision}')
 
+        self.arm_proofs = {}
+        self.arm_sessions = {}
+        self.arm_status = {}
+        if arm_profiles_file:
+            from ax_task_executor.arm_retraction import load_retraction_profiles
+            self.arm_proofs = load_retraction_profiles(arm_profiles_file, robots)
+            self.arm_sessions = {robot: uuid4().hex for robot in self.arm_proofs}
+
+        a3_inputs = None
+        if a3_goal_inputs_file:
+            inputs_file = Path(a3_goal_inputs_file)
+            if inputs_file.stat().st_size > MAX_LIVE_FILE_BYTES:
+                raise ConfigError('A3 goal inputs file too large')
+            a3_inputs = json.loads(inputs_file.read_text(encoding='utf-8'))
+            if not isinstance(a3_inputs, dict):
+                raise ConfigError('A3 goal inputs must be an object keyed by execution ID')
+
+        waiting_input = None
+        if waiting_regions_file:
+            regions = json.loads(Path(waiting_regions_file).read_text(encoding='utf-8'))
+            if not isinstance(regions, dict) or regions.get('map_revision') != map_revision:
+                raise ConfigError('Waiting regions and D2 map revision differ')
+            description = Path(get_package_share_directory('ax_description'))
+            mobility = yaml.safe_load((description / 'config/a1_validation.yaml')
+                                      .read_text(encoding='utf-8'))['mobility']
+            waiting_input = WaitingInput(self.get_clock().now, regions, mobility)
+            self.create_subscription(InventorySnapshot, '/ax/dev/d2/inventory',
+                                     waiting_input.observe, STATE_QOS)
         client_class = client_class or navigation_client_class()
         d1_dir.mkdir(parents=True, exist_ok=True)
+        if sqlite_wal:
+            for path in (Path(store_path), *(d1_dir / f'{robot}.sqlite' for robot in robots)):
+                try:
+                    enable_ledger_wal(path)
+                except sqlite3.Error as error:
+                    raise ConfigError(f'Could not enable WAL for {path}: {error}') from error
         self.store = TaskStore(store_path)
         self.d1_clients = {}
         try:
@@ -220,8 +284,14 @@ class LiveDevNode(Node):
             self.close()
             raise
 
-        self.local = MockLocalTaskPort('live')
-        ports = {'NAVIGATION': D1NavigationPort(self.d1_clients, catalog, enabled=True),
+        self.a3 = None
+        if a3_inputs is not None:
+            from .a3_port import A3ActionPort
+            self.a3 = A3ActionPort(self, robots, a3_inputs,
+                                   lambda task, event: self.runtime.handle(task, event))
+        self.local = self.a3 if self.a3 is not None else MockLocalTaskPort('live')
+        ports = {'NAVIGATION': D1NavigationPort(self.d1_clients, catalog, enabled=True,
+                                               waiting_input=waiting_input),
                  'LOCAL_TASK': self.local}
         self.runtime = GroupRuntime(self.store, ports, self._engine_clock,
                                     map_revision=catalog.map_revision,
@@ -229,13 +299,28 @@ class LiveDevNode(Node):
                                     live_kinds=live_kinds,
                                     limits=EngineLimits(
                                         navigation_result_timeout_s=float(nav_timeout)))
-        self.mock = MockCounterpart(self.runtime, self.local, None, self._engine_clock,
-                                    live_kinds=live_kinds)
+        self.mock = (MockCounterpart(self.runtime, self.local, None, self._engine_clock,
+                                     live_kinds=live_kinds) if self.a3 is None else None)
+        self.placement = None
+        if placement_file:
+            from .sim_placement import SimPlacement
+            self.placement = SimPlacement(placement_file, catalog)
         self._count_store_writes()
         self.bridge = LiveBridge(self.runtime, self.d1_clients, note_log=self.get_logger().info,
                                  reconcile_timeout_s=reconcile_timeout)
 
         for robot in robots:
+            if robot in self.arm_proofs:
+                self.create_subscription(JointState, f'/ax/{robot}/joint_states',
+                                         lambda msg, target=robot: self._on_arm(target, msg),
+                                         qos_profile_sensor_data)
+            if self.a3 is not None:
+                self.create_subscription(
+                    LoadState, f'/ax/{robot}/load/state',
+                    lambda msg, target=robot: self._on_load(target, msg), STATE_QOS)
+                self.create_subscription(
+                    ToolHoldState, f'/ax/{robot}/manipulation/hold_state',
+                    lambda msg, target=robot: self._on_hold(target, msg), STATE_QOS)
             self.create_subscription(
                 ActuationState, f'/ax/{robot}/safety/actuation_state',
                 lambda msg, robot=robot: self._on_actuation(robot, msg), STATE_QOS)
@@ -261,8 +346,8 @@ class LiveDevNode(Node):
             f'D2 개발 live 노드 시작: fixture={fixture_id} robots={list(robots)} '
             f'admitted={admitted["admitted"]} existing={admitted["existing"]} '
             f'reconcile_queue={self._queue_sizes()} navigation_result_timeout_s={nav_timeout} '
-            '(DEVELOPMENT_MIXED: 주행·정지만 live, '
-            '조작·적재·배치는 모의. Topic 발행 없음)')
+            f'(DEVELOPMENT_MIXED: live_kinds={list(live_kinds)}, '
+            f'모의 상대 사용={self.mock is not None})')
 
     # 이름 붙은 STEADY 타이머(측정 이름 기록)
     def _timer(self, label, period, callback, clock):
@@ -295,6 +380,64 @@ class LiveDevNode(Node):
         self.bridge.observe_actuation(actuation_fields(msg), received, robot)
         self.stats.record('cb:actuation', time.perf_counter() - started)
 
+    def _on_load(self, robot, message):
+        meta = message.meta
+        if (message.robot_id != robot or meta.source_id != 'a3_sim_cargo_load'
+                or meta.schema_version != 1 or not meta.source_session_id or meta.revision <= 0):
+            return
+        stamp = meta.header.stamp
+        consistent = (
+            (message.state == LoadState.STOWED and message.source == LoadState.SOURCE_COMBINED
+             and message.in_zone and message.contact)
+            or (message.state == LoadState.EMPTY and message.source == LoadState.SOURCE_GROUND_TRUTH
+                and not message.in_zone and not message.contact)
+        )
+        valid = meta.valid and consistent
+        for state in self.runtime.states():
+            if state.assignment is None or state.assignment.transporter_robot_id != robot:
+                continue
+            expected = state.spec.object_id
+            observation = gm.Observation(
+                'LOAD', robot, expected, message.state if valid else gm.LOAD_UNKNOWN,
+                meta.source_id, meta.source_session_id, meta.revision,
+                valid and message.object_id == expected, stamp.sec + stamp.nanosec * 1e-9,
+                time.clock_gettime(time.CLOCK_BOOTTIME), gm.PROVENANCE_LIVE)
+            self.runtime.handle(state.spec.task_id, ObservationReceived(observation))
+
+    def _on_hold(self, robot, message):
+        if (message.robot_id != robot or message.meta.source_id != 'c4_manipulate_object_server'
+                or message.meta.schema_version != 1):
+            return
+        observation, _ = hold_observation(hold_fields(message), time.clock_gettime(time.CLOCK_BOOTTIME))
+        if observation is None:
+            return
+        for state in self.runtime.states():
+            if state.assignment is not None and state.assignment.manipulator_robot_id == robot:
+                self.runtime.handle(state.spec.task_id, ObservationReceived(observation))
+
+    def _on_arm(self, robot, message):
+        self.arm_proofs[robot].update(
+            message, self.get_clock().now().nanoseconds * 1e-9, time.monotonic())
+
+    def _publish_arm_observations(self):
+        now = self._engine_clock()
+        for robot, proof in self.arm_proofs.items():
+            evidence = proof.snapshot(now.sim_time_s, time.monotonic()).state
+            previous, revision, last_stamp = self.arm_status.get(robot, ('', 0, 0.))
+            if now.sim_time_s < last_stamp:
+                self.arm_sessions[robot] = uuid4().hex
+                revision = 0
+            if evidence != previous or revision == 0:
+                revision += 1
+            self.arm_status[robot] = (evidence, revision, now.sim_time_s)
+            obs = gm.Observation('ARM_RETRACTED', robot, '', int(evidence == 'RETRACTED'),
+                                 'd2_joint_retraction', self.arm_sessions[robot], revision,
+                                 evidence != 'UNKNOWN', now.sim_time_s, now.boottime_s,
+                                 gm.PROVENANCE_LIVE)
+            for task in self.runtime.states():
+                if (task.assignment is not None and task.assignment.manipulator_robot_id == robot
+                        and task.task_state not in gm.TERMINAL_TASK_STATES):
+                    self.runtime.handle(task.spec.task_id, ObservationReceived(obs))
     # 주기 처리: 시작 대기 작업 시작 → 재대조 진행 → D1 원장 polling → 모의 상대 응답·근거 재발행
     def _on_poll(self):
         started = time.perf_counter()
@@ -303,12 +446,18 @@ class LiveDevNode(Node):
         self.last_poll = started
 
         self._start_ready_tasks()
+        self._publish_arm_observations()
+        if self.placement is not None:
+            self.placement.publish(self.runtime, self._engine_clock())
         mark = time.perf_counter()
         self.bridge.step_reconciliation()
         self.stats.record('cb:reconcile', time.perf_counter() - mark)
         mark = time.perf_counter()
         self.bridge.poll()
         self.stats.record('cb:poll_d1', time.perf_counter() - mark)
+        if self.mock is None:
+            self.stats.record('cb:poll_total', time.perf_counter() - started)
+            return
         mark = time.perf_counter()
         self.write_phase = 'respond'
         self.mock.respond(limit=MOCK_RESPONSES_PER_POLL)
@@ -465,6 +614,10 @@ class LiveDevNode(Node):
 
     # D1 클라이언트·원장 닫기
     def close(self):
+        if getattr(self, 'placement', None) is not None:
+            self.placement.close()
+        if getattr(self, 'a3', None) is not None:
+            self.a3.close()
         for client in getattr(self, 'd1_clients', {}).values():
             try:
                 client.close()

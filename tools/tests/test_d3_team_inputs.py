@@ -35,6 +35,7 @@ class D3TeamInputTests(unittest.TestCase):
                                        ['robot_1', 'robot_2'], clock=lambda: self.now)
         self.addCleanup(self.manager.close)
         self.node = SimpleNamespace(manager=self.manager, sources={}, retired={}, io_failed=False,
+                                    entry_bounds={}, emergency_destinations=frozenset(),
                                     publish_state=Mock(), get_clock=lambda: SimpleNamespace(
                                         now=lambda: Time(seconds=self.now)))
         for name in ('remaining', 'ordered'):

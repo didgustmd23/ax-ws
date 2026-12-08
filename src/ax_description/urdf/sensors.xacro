@@ -52,7 +52,7 @@
         <topic>${topic_prefix}/${name}/scan</topic>
         <gz_frame_id>${frame_prefix}${name}_link</gz_frame_id>
         <always_on>true</always_on>
-        <update_rate>10</update_rate>
+        <update_rate>$(arg lidar_update_rate_hz)</update_rate>
         <lidar>
           <scan>
             <horizontal>
@@ -118,6 +118,8 @@
     </gazebo>
   </xacro:macro>
   <xacro:macro name="ax_camera" params="name parent xyz rpy depth topic_prefix frame_prefix horizontal_fov:=${pi/3} custom_intrinsics:=${True}">
+    <xacro:property name="image_width" value="$(arg camera_width)"/>
+    <xacro:property name="image_height" value="${int(image_width) * 3 // 4}"/>
     <xacro:ax_sensor_body
         name="${name}"
         parent="${parent}"
@@ -144,7 +146,7 @@
         <topic>${topic_prefix}/${name}${'' if depth else '/image_raw'}</topic>
         <gz_frame_id>${frame_prefix}${name}_optical_frame</gz_frame_id>
         <always_on>true</always_on>
-        <update_rate>15</update_rate>
+        <update_rate>$(arg camera_update_rate_hz)</update_rate>
         <camera>
           <optical_frame_id>${frame_prefix}${name}_optical_frame</optical_frame_id>
           <camera_info_topic>${topic_prefix}/${name}/camera_info</camera_info_topic>
@@ -156,17 +158,17 @@
           <lens>
             <type>gnomonical</type>
             <intrinsics>
-              <fx>${320/tan(horizontal_fov/2)}</fx>
-              <fy>${320/tan(horizontal_fov/2)}</fy>
-              <cx>320</cx>
-              <cy>240</cy>
+              <fx>${int(image_width)/2/tan(horizontal_fov/2)}</fx>
+              <fy>${int(image_width)/2/tan(horizontal_fov/2)}</fy>
+              <cx>${int(image_width)//2}</cx>
+              <cy>${image_height//2}</cy>
               <s>0</s>
             </intrinsics>
           </lens>
           </xacro:if>
           <image>
-            <width>640</width>
-            <height>480</height>
+            <width>${image_width}</width>
+            <height>${image_height}</height>
             <format>R8G8B8</format>
           </image>
           <clip>

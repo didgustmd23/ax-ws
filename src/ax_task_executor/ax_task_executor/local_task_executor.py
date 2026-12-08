@@ -38,7 +38,7 @@ from ax_task_executor.lease_check import (
 from ax_task_executor.lease_topics import LeaseTopics
 from ax_task_executor.manipulation_dispatcher import ManipulationDispatcher
 from ax_task_executor.mock_executor import execute_action_name, MockExecutor
-from ax_task_executor.operational_retract import OperationalRetract
+from ax_task_executor.operational_retract import OPERATIONAL_KINDS, OperationalRetract
 from ax_task_executor.runtime_authority import RuntimeAuthority
 from ax_task_executor.status_contract import make_unassigned_mock_idle
 from rcl_interfaces.msg import ParameterDescriptor
@@ -177,10 +177,16 @@ class LocalTaskExecutor(MockExecutor):
         self.manipulation = ManipulationDispatcher(self)
         self.server.register_handle_accepted_callback(self.on_goal_accepted)
 
-    def accept_goal(self, request):
-        """실제 후퇴만 새 dispatcher로 보내고 기존 모의 작업과 실행 ID가 충돌하지 않게 합니다."""
+    def uses_operational_dispatch(self, request):
         operational = getattr(self, 'operational', None)
-        if request.task_kind == ExecuteLocalTask.Goal.RETRACT_ARM:
+        if request.task_kind == ExecuteLocalTask.Goal.CONFIRM_LOAD:
+            return bool(operational and operational.handoff_enabled)
+        return request.task_kind in OPERATIONAL_KINDS
+
+    def accept_goal(self, request):
+        """실제 작업과 모의 작업의 실행 ID가 충돌하지 않게 합니다."""
+        operational = getattr(self, 'operational', None)
+        if self.uses_operational_dispatch(request):
             return operational.accept(request) if operational else GoalResponse.REJECT
         if request.task_kind in self.manipulation.TASK_OPERATIONS:
             return self.manipulation.accept(request)
@@ -198,7 +204,7 @@ class LocalTaskExecutor(MockExecutor):
 
     def on_goal_accepted(self, handle):
         """처리 스레드가 시작하기 전에 실제 작업의 원래 Goal UUID를 선점합니다."""
-        if handle.request.task_kind == ExecuteLocalTask.Goal.RETRACT_ARM:
+        if self.uses_operational_dispatch(handle.request):
             self.operational.admitted(handle)
         elif handle.request.task_kind in self.manipulation.TASK_OPERATIONS:
             self.manipulation.admitted(handle)
@@ -206,7 +212,7 @@ class LocalTaskExecutor(MockExecutor):
 
     async def execute_action(self, handle):
         """실제 작업만 운영 실행기로 분기하며 모의 결과 계산을 실제 복구에 재사용하지 않습니다."""
-        if handle.request.task_kind == ExecuteLocalTask.Goal.RETRACT_ARM:
+        if self.uses_operational_dispatch(handle.request):
             return await self.operational.execute(handle)
         if handle.request.task_kind in self.manipulation.TASK_OPERATIONS:
             return await self.manipulation.execute(handle)
@@ -214,7 +220,7 @@ class LocalTaskExecutor(MockExecutor):
 
     def cancel_goal(self, handle):
         """실제 후퇴의 취소는 명령 차단·A4 취소·실제 정지 확인으로 이어집니다."""
-        if handle.request.task_kind == ExecuteLocalTask.Goal.RETRACT_ARM:
+        if self.uses_operational_dispatch(handle.request):
             return self.operational.cancel(handle)
         if handle.request.task_kind in self.manipulation.TASK_OPERATIONS:
             return self.manipulation.cancel(handle)

@@ -22,6 +22,7 @@ def setup(context):
         parameters=[{
             'use_sim_time': ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool),
             'confidence': ParameterValue(LaunchConfiguration('confidence'), value_type=float),
+            'device': ParameterValue(LaunchConfiguration('device'), value_type=str),
             'input_topic': f'sensors/{camera}/processed/image',
             'camera_frame': f'{robot}/{camera}_optical_frame',
         }],
@@ -36,6 +37,7 @@ def generate_launch_description():
         DeclareLaunchArgument('camera', default_value='front_rgbd',
                               choices=['front_rgbd', 'arm_rgbd']),
         DeclareLaunchArgument('use_sim_time', default_value='true', choices=['true', 'false']),
+        DeclareLaunchArgument('device', default_value='cpu', description='PyTorch inference device'),
         DeclareLaunchArgument('confidence', default_value='0.60',
                               description='Minimum YOLO detection confidence.'),
         OpaqueFunction(function=setup),

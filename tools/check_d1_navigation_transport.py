@@ -8,9 +8,11 @@ import time
 from unittest.mock import patch
 
 import rclpy
+from action_msgs.msg import GoalStatusArray
 from rclpy.action import ActionServer, GoalResponse, CancelResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import SingleThreadedExecutor
+from rclpy.parameter import Parameter
 from rclpy.task import Future
 from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
 from nav2_msgs.action import NavigateToPose
@@ -50,6 +52,25 @@ def main():
     executor = SingleThreadedExecutor()
     executor.add_node(server_node)
     executor.add_node(client_node)
+    sim_node = rclpy.create_node('d1_sim_timeout_check',
+        parameter_overrides=[Parameter('use_sim_time', value=True)])
+    try:
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+                'os.environ', {'AX_D1_SCAN_RECEIVE_TIMEOUT_S': '0.9'}):
+            for node, expected in ((client_node, .5), (sim_node, .9)):
+                probe = NavigationClient(node, 'robot_2', Path(directory) / 'timeout.sqlite')
+                try:
+                    assert probe.watchdog.scan_receive_timeout_s == expected
+                finally:
+                    probe.close()
+    finally:
+        sim_node.destroy_node()
+    observed_uuids = set()
+    client_node.create_subscription(
+        GoalStatusArray, '/ax/robot_1/navigate_to_pose/_action/status',
+        lambda message: observed_uuids.update(bytes(item.goal_info.goal_id.uuid).hex()
+                                             for item in message.status_list),
+        QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
     publishers = {
         'actuation': server_node.create_publisher(ActuationState,
             '/ax/robot_1/safety/actuation_state', QoSProfile(depth=1,
@@ -240,6 +261,7 @@ def main():
                 assert adapter.get_execution(orphan_id)['state'] == 'ARRIVED'
                 assert adapter.last_reconcile(orphan_id)['outcome'] == 'RECONCILED'
                 assert received.count(orphan['goal_uuid']) == 1
+                until(lambda: orphan['goal_uuid'] in observed_uuids)
 
                 # A saved goal absent from Nav2 returns STATUS_UNKNOWN.
                 missing_id = 'transport-result-unknown'
@@ -273,7 +295,9 @@ def main():
                     conflicting_stop_revision_rejected=True,
                     duplicate_not_sent=True, rejection=True, lost_cancels=True,
                     retry_requires_stop_drive_release=True, approved_retry_arrived_and_stopped=True,
-                    persisted_uuid_reconciled_without_replay=True, reconciliation_timeout_and_abandon=True,
+                    persisted_uuid_reconciled_without_replay=True,
+                    independent_action_status_uuid=True, reconciliation_timeout_and_abandon=True,
+                    simulated_scan_timeout_configured=True,
                     expiry_cancels=expiry_results, recovery_stays_held=True,
                     actual_driving_tested=False)))
             finally:

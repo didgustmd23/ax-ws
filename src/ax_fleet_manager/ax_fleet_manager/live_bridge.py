@@ -79,6 +79,7 @@ class LiveBridge:
         self.reconcile_queue = {}
         self.reconcile_pending = {}
         self.reconcile_attempts = Counter()
+        self.reconcile_timed_out = set()
         self.reconcile_next_try = {}
         # 정지 진단 중인 도착(실행 ID → 진단 기록)
         self.stop_diags = {}
@@ -224,6 +225,7 @@ class LiveBridge:
         if not pending['future'].done():
             if now > pending['deadline'] and not pending['timed_out']:
                 pending['timed_out'] = True
+                self.reconcile_timed_out.add(execution_id)
                 self.note(task_id, 'RECONCILE_TIMEOUT', execution_id=execution_id,
                           robot_id=robot_id, timeout_s=self.reconcile_timeout_s)
             return
@@ -234,7 +236,8 @@ class LiveBridge:
 
         if row is not None and state in D1_TERMINAL_STATES:
             self.note(task_id, 'RECONCILED', execution_id=execution_id, state=state,
-                      late=pending['timed_out'])
+                      late=execution_id in self.reconcile_timed_out)
+            self.reconcile_timed_out.discard(execution_id)
             return
 
         self.note(task_id, 'RECONCILE_INCONCLUSIVE', execution_id=execution_id, state=state,
@@ -245,6 +248,7 @@ class LiveBridge:
         else:
             self.note(task_id, 'RECONCILE_GAVE_UP', execution_id=execution_id,
                       attempts=self.reconcile_attempts[execution_id])
+            self.reconcile_timed_out.discard(execution_id)
 
     # 도착 결과를 넘긴 주행의 정지 진단 시작(D1 stopped_after_arrival, 판정에 쓰지 않음)
     def _start_stop_diag(self, task_id, step_key, execution_id, robot_id):

@@ -139,9 +139,10 @@ def approach(manager, corridor, robot, side):
     ('corridor_1', 'east', 'west'), ('corridor_2', 'west', 'east')])
 def test_one_way_entry_checks_pose_side_and_denies_two_owners(directional_manager, corridor, allowed, wrong):
     manager, _ = directional_manager
-    for side in (None, wrong):
+    for side, reason in ((None, 'CORRIDOR_BLOCKED'), (wrong, 'AUTHORITY_INVALID')):
         approach(manager, corridor, 'robot_2', side)
-        assert not manager.request(corridor, 'robot_2', f'wrong-{side}')['granted']
+        decision = manager.request(corridor, 'robot_2', f'wrong-{side}')
+        assert not decision['granted'] and decision['reason_code'] == reason
     approach(manager, corridor, 'robot_1', allowed)
     assert manager.request(corridor, 'robot_1', 'right-side')['granted']
     approach(manager, corridor, 'robot_2', allowed)
@@ -156,8 +157,12 @@ def test_emergency_route_requires_fresh_explicit_dispatch(directional_manager):
     approach(manager, 'corridor_3', 'robot_1', 'west')
     assert not manager.request('corridor_3', 'robot_1', 'normal-assignment')['granted']
     manager.assign(manager.robot_ids, valid_for_s=.1, emergency_robots=['robot_1'])
+    approach(manager, 'corridor_3', 'robot_1', None)
+    waiting = manager.request('corridor_3', 'robot_1', 'missing-pose')
+    assert not waiting['granted'] and waiting['reason_code'] == 'CORRIDOR_BLOCKED'
     approach(manager, 'corridor_3', 'robot_2', 'east')
     assert not manager.request('corridor_3', 'robot_2', 'other-robot')['granted']
+    approach(manager, 'corridor_3', 'robot_1', 'west')
     grant = manager.request('corridor_3', 'robot_1', 'approved-emergency')
     assert grant['granted']
     now[0] += .2

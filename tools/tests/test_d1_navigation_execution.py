@@ -1,6 +1,7 @@
 """D1 crash/replay/cancellation boundaries without granting any actuation permission."""
 import importlib.util
 from pathlib import Path
+import json
 import tempfile
 import unittest
 from dataclasses import replace
@@ -46,6 +47,24 @@ class NavigationExecutionTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.manager.submit(lambda row: self.fail('resent'), **(self.request | change))
 
+    def test_precise_stop_is_bound_to_new_execution(self):
+        self.manager.submit(lambda row: None, precise_stop=True, **self.request)
+        with self.assertRaisesRegex(ValueError, 'different arguments'):
+            self.manager.submit(lambda row: self.fail('resent'), **self.request)
+
+    def test_legacy_goal_replays_as_a_precise_request_without_resending(self):
+        old = self.manager.submit(lambda row: None, **self.request)
+        replay = self.manager.submit(lambda row: self.fail('resent'), precise_stop=True, **self.request)
+        self.assertEqual(replay['goal_uuid'], old['goal_uuid'])
+
+    def test_destination_profile_is_persisted_and_replays_existing_wait(self):
+        old = self.manager.submit(lambda row: None, precise_stop=True, **self.request)
+        replay = self.manager.submit(lambda row: self.fail('resent'), precise_stop='destination', **self.request)
+        self.assertEqual(replay['goal_uuid'], old['goal_uuid'])
+        request = self.request | {'execution_id': 'destination-child', 'robot': 'robot_3'}
+        new = self.manager.submit(lambda row: None, precise_stop='destination', **request)
+        self.assertEqual(json.loads(new['request'])['precise_stop'], 'destination')
+
     def test_unknown_send_keeps_robot_reserved(self):
         def fail(row):
             raise RuntimeError('response lost')
@@ -67,6 +86,43 @@ class NavigationExecutionTest(unittest.TestCase):
         self.assertEqual(self.ledger.get(key)['state'], 'CANCEL_REQUESTED')
         self.manager.result(key, 5)
         self.assertEqual(self.ledger.get(key)['state'], 'CANCELED')
+
+    def test_planned_approach_handoff_consumes_only_matching_cancel(self):
+        previous = self.request['execution_id']
+        crossing = dict(self.request, execution_id='corridor-pass', x=13.1, y=0.0)
+        self.manager.submit(lambda row: None, staging_for=crossing['execution_id'], **self.request)
+        self.manager.accepted(previous, True)
+        self.manager.cancel(previous, lambda row: None)
+        self.manager.result(previous, 5)
+        self.assertEqual(self.ledger.held('robot_1')['reason'], 'NAV2_CANCELED')
+
+        def unready():
+            raise RuntimeError('A4 not ready')
+
+        with self.assertRaisesRegex(RuntimeError, 'A4 not ready'):
+            self.ledger.reserve(**crossing, corridor_handoff=(previous, 'grant-1'), check_ready=unready)
+        changed = dict(crossing, assignment_generation=2)
+        with self.assertRaisesRegex(ValueError, 'assignment'):
+            self.ledger.reserve(**changed, corridor_handoff=(previous, 'grant-1'), check_ready=lambda: None)
+        self.assertIsNone(self.ledger.get(crossing['execution_id']))
+        self.assertIsNotNone(self.ledger.held('robot_1'))
+
+        row, new = self.ledger.reserve(**crossing, corridor_handoff=(previous, 'grant-1'), check_ready=lambda: None)
+        self.assertTrue(new)
+        self.assertEqual(json.loads(row['request'])['corridor_grant_id'], 'grant-1')
+        self.assertIsNone(self.ledger.held('robot_1'))
+
+    def test_corridor_handoff_preserves_watchdog_hold(self):
+        previous = self.request['execution_id']
+        self.manager.submit(lambda row: None, staging_for='corridor-pass', **self.request)
+        self.manager.accepted(previous, True)
+        self.ledger.hold('robot_1', previous, 'FRONT_STALE')
+        self.manager.cancel(previous, lambda row: None)
+        self.manager.result(previous, 5)
+        with self.assertRaisesRegex(ValueError, 'safety hold'):
+            self.ledger.reserve(**dict(self.request, execution_id='corridor-pass'),
+                                corridor_handoff=(previous, 'grant-1'), check_ready=lambda: None)
+        self.assertEqual(self.ledger.held('robot_1')['reason'], 'FRONT_STALE')
 
     def test_arrival_is_not_stopped(self):
         key = self.start()

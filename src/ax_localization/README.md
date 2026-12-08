@@ -9,6 +9,14 @@ B2 지도 작성·위치 추정 패키지다. 이 패키지가 제공하는 것�
 - **지도 작성:** `mapping.launch.py`와 지도 작성·검증 도구. 사용법은 [지도 안내](maps/aws_warehouse/README.md)에 있다.
 - **위치 추정:** 이 문서. 공통 `map_server` 1개와 로봇별 AMCL로 구성한다.
 
+`localization.launch.py`의 `scan:=auto`는 채택 창고 rev3에서 `robot_1`의 앞·뒤 B1 스캔을
+병합해 AMCL과 위치 신뢰성 감독에 사용한다. 다른 로봇과 다른 지도에서는 앞쪽 B1 스캔을 쓴다.
+`scan:=filtered`, `scan:=raw`, `scan:=merged`로 모든 로봇의 입력을 직접 지정할 수 있다.
+채택 창고 rev3 또는 동일한 지도·이미지 사본에서 B1 필터를 거친 스캔을 사용하면
+`amcl_warehouse_rev3.yaml`을 적용한다. 이동 0.12 m 또는 회전 0.04 rad마다 새 스캔을
+반영하고 최대 120개 빔을 사용한다. 시험에서 `amcl_config:=<yaml>`로 추가 설정을 선택할 수 있다.
+위치 신뢰성 감독은 공통 기준값을 사용한다. 주행 보호는 기존 앞·뒤 개별 스캔을 사용한다.
+
 설계 기준은 [상세설계 6.1절](../../docs/design/DETAILED_DESIGN.md#61-기준-지도-작성검증전달-b2)과 [공통 인터페이스 계약](../../docs/design/INTERFACE_CONTRACT.md) 2.2·4.2절이다.
 
 ## 두 창고 월드 지도 작성 — 개발용, revision 2 채택(2026-11-15, 사용자 채택 지시)

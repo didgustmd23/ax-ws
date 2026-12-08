@@ -12,9 +12,11 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src/ax_environment'))
+sys.path.insert(0, str(ROOT / 'src/ax_localization/scripts'))
 from ax_environment.outline import model_outline
 from ax_environment.regions import load_regions, observe_robot
 import generate_b3_regions as generator
+from map_tools import FREE, OCCUPIED, UNKNOWN, read_map
 
 
 def boundary_cases(catalog, outline, model):
@@ -55,13 +57,40 @@ def boundary_cases(catalog, outline, model):
     return cases
 
 
+def waiting_zone_cases(catalog, map_path):
+    """대기 영역과 겹치는 지도 셀이 모두 확인된 빈 공간인지 검사합니다."""
+    grid, geometry, yaw = read_map(map_path)
+    if yaw != 0:
+        raise ValueError('대기 영역 비교는 축 정렬된 지도를 사용합니다.')
+
+    cases = []
+    for zone in catalog['regions']:
+        if zone['kind'] != 'waiting':
+            continue
+        x0, y0, x1, y1 = zone['bounds']
+        step = geometry.resolution
+        c0 = math.floor((x0 - geometry.origin_x) / step)
+        c1 = math.ceil((x1 - geometry.origin_x) / step)
+        r0 = math.floor((y0 - geometry.origin_y) / step)
+        r1 = math.ceil((y1 - geometry.origin_y) / step)
+        inside_map = 0 <= c0 < c1 <= grid.shape[1] and 0 <= r0 < r1 <= grid.shape[0]
+        cells = grid[r0:r1, c0:c1] if inside_map else grid[:0, :0]
+        cases.append(dict(
+            location_id=zone['id'], bounds_map_m=zone['bounds'], inside_map=inside_map,
+            free_cells=int((cells == FREE).sum()), occupied_cells=int((cells == OCCUPIED).sum()),
+            unknown_cells=int((cells == UNKNOWN).sum()),
+            passed=inside_map and bool((cells == FREE).all()),
+        ))
+    return cases
+
+
 def audit():
     """저장된 지도·월드·외곽 근거를 대조하고 실제 관측이 필요한 항목을 분리합니다."""
     regions_path = ROOT / 'src/ax_environment/config/ax_warehouse_regions.json'
     catalog = load_regions(regions_path)
     map_dir = ROOT / 'src/ax_localization/maps/ax_warehouse'
-    info = yaml.safe_load((map_dir / 'map_info.yaml').read_text())
-    applicable = yaml.safe_load((map_dir / 'applicable_worlds.yaml').read_text())
+    info = yaml.safe_load((map_dir / 'map_info.yaml').read_text(encoding='utf-8'))
+    applicable = yaml.safe_load((map_dir / 'applicable_worlds.yaml').read_text(encoding='utf-8'))
     checks = [dict(name='generated_regions_match_sdf', passed=catalog == generator.build()),
               dict(name='map_frame_revision', passed=(
                   catalog['frame_id'] == info['map']['frame']
@@ -88,11 +117,13 @@ def audit():
         outline, basis = model_outline(model, ROOT / 'src/ax_description/config')
         outlines[model] = dict(bounds=outline, basis=basis)
         cases.extend(boundary_cases(catalog, outline, model))
+    waiting_cases = waiting_zone_cases(catalog, map_dir / 'map.yaml')
     # 정적 통과와 운영 승인 가능 여부를 분리해 계산 시험을 실제 관측 검증으로 오해하지 않게 합니다.
     return dict(
         region_file=str(regions_path.relative_to(ROOT)), approved=catalog['approved'],
-        static_passed=all(row['passed'] for row in checks + cases),
+        static_passed=all(row['passed'] for row in checks + cases + waiting_cases),
         ready_for_approval=False, checks=checks, outlines=outlines, boundary_cases=cases,
+        waiting_zone_cases=waiting_cases,
         configured_world_map_transform=catalog['transform'],
         transform_usage=info['T_world_map']['use'],
         pending=[
@@ -119,6 +150,7 @@ def main():
         arguments.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
     print(json.dumps(dict(static_passed=report['static_passed'],
                          boundary_cases=len(report['boundary_cases']),
+                         waiting_zone_cases=len(report['waiting_zone_cases']),
                          approved=report['approved'], ready_for_approval=False), ensure_ascii=False))
     return 0 if report['static_passed'] else 1
 

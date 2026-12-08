@@ -25,6 +25,25 @@ STATE_QOS = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                        durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
 
+def recent_robot_x(buffer, robot, now_ns):
+    """Read the robot's map x from a valid transform less than a second old."""
+    if now_ns <= 0:
+        return None
+    frame = f'{robot}/base_link'
+    try:
+        pose = buffer.lookup_transform('map', frame, Time())
+        if Time.from_msg(pose.header.stamp).nanoseconds > now_ns:
+            # AMCL can broadcast ahead of now. Ask TF for a pose at now instead.
+            pose = buffer.lookup_transform('map', frame, Time(nanoseconds=now_ns))
+    except TransformException:
+        return None
+    sample = Time.from_msg(pose.header.stamp).nanoseconds
+    x = pose.transform.translation.x
+    if math.isfinite(x) and sample > 0 and 0 <= now_ns - sample < 1_000_000_000:
+        return x
+    return None
+
+
 def stop_evidence_remaining(meta, now_ns):
     """A4 Schema 2의 식별·유효성·정규 시각을 검사해 남은 300ms 수명을 반환합니다."""
     # 공백 문자열도 식별자로 인정하지 않는다. 출처 문자열 검사는 노드 인증을 대신하지 않는다.
@@ -142,14 +161,8 @@ class CorridorNode(Node):
 
     def observed_entry_sides(self, robot):
         """Find the end of each corridor from the robot's fresh map transform."""
-        try:
-            pose = self.tf_buffer.lookup_transform('map', f'{robot}/base_link', Time())
-        except TransformException:
-            return {}
-        now = self.get_clock().now().nanoseconds
-        sample = Time.from_msg(pose.header.stamp).nanoseconds
-        x = pose.transform.translation.x
-        if not math.isfinite(x) or sample <= 0 or not 0 <= now - sample < 1_000_000_000:
+        x = recent_robot_x(self.tf_buffer, robot, self.get_clock().now().nanoseconds)
+        if x is None:
             return {}
         return {corridor: 'west' if x < west else 'east' for corridor, (west, east) in self.entry_bounds.items()
                 if x < west or x > east}

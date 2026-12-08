@@ -29,7 +29,9 @@
 using namespace std::chrono_literals;
 using ax_interfaces::msg::SafetyState;
 using ax_interfaces::msg::ActuationState;
+using ax_interfaces::msg::CorridorObservation;
 using ax_interfaces::msg::CorridorObservationList;
+using ax_interfaces::msg::CorridorState;
 using ax_interfaces::msg::CorridorStateList;
 using ax_interfaces::msg::GroupTaskList;
 using ax_interfaces::msg::LoadState;
@@ -48,7 +50,9 @@ public:
 
     // D2/D3의 작업·통로 허가 계약이 완전히 구현되어야 true로 설정 가능.
     permits_verified_ = declare_parameter<bool>("operational_permits_verified", false);
+    require_corridor_permit_ = declare_parameter<bool>("require_corridor_permit", false);
     pose_approved_ = declare_parameter<bool>("travel_envelope_verified", false);
+    fixed_body_approved_ = declare_parameter<bool>("fixed_body_travel_verified", false);
     arm_approved_ = declare_parameter<bool>("arm_operation_verified", false);
 
     joint_names_ = declare_parameter<std::vector<std::string>>(
@@ -92,8 +96,7 @@ public:
     pub_cmd_ = create_publisher<TwistStamped>(base + "/diff_drive_controller/cmd_vel", cmd_qos);
     pub_state_ = create_publisher<ActuationState>(base + "/safety/actuation_state", state_qos);
 
-    // D2/D3/B3 운영 입력은 정책 합의 전까지 허가 판정에 직접 사용하지 않는다.
-    // A4가 계약 필드·출처·revision·freshness를 먼저 관측해 진단한다.
+    // D3/B3 입력은 진단에 쓰고, require_corridor_permit에서 주행 차단에도 쓴다.
     auto fleet_state_qos = rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
     sub_tasks_ = create_subscription<GroupTaskList>("/ax/fleet/tasks", fleet_state_qos,
         [this](GroupTaskList::SharedPtr m) { on_tasks(*m); });
@@ -278,8 +281,11 @@ private:
   // A1에서 승인한 주행 자세와 현재 관절 피드백이 일치하는지 확인한다.
   bool travel_pose_valid() const {
     // 주행 중 허용된 관절 자세가 실제 joint state와 tolerance 안에서 일치하는지 확인한다.
-    if (!pose_approved_ || !state_fresh() || joint_names_.empty() ||
-        joint_names_.size()!=joint_positions_.size() || pose_tolerance_ <= 0) return false;
+    if (!pose_approved_ || !state_fresh()) return false;
+    if (arm_presence_ == ax_safety::ArmPresence::ABSENT && fixed_body_approved_ &&
+        joint_names_.empty() && joint_positions_.empty()) return true;
+    if (joint_names_.empty() || joint_names_.size()!=joint_positions_.size() ||
+        pose_tolerance_ <= 0) return false;
     for (std::size_t i = 0; i < joint_names_.size(); ++i) {
       auto it = std::find(joints_.name.begin(), joints_.name.end(), joint_names_[i]);
       if (it == joints_.name.end() || !std::isfinite(joint_positions_[i])) return false;
@@ -300,7 +306,8 @@ private:
     g.enabled = enable_;
     g.state_fresh = state_fresh();
     g.travel_pose_valid = travel_pose_valid();
-    g.operational_permits_valid = permits_verified_;
+    g.operational_permits_valid = permits_verified_ &&
+      (!require_corridor_permit_ || corridor_gate_valid());
     g.handoff_gate_valid = handoff_gate_valid();
     g.max_linear = max_linear_;
     g.max_angular = max_angular_;
@@ -395,6 +402,14 @@ private:
 
   void on_corridors(const CorridorStateList &message) {
     const double now_s = now().seconds();
+    const auto &meta = message.meta;
+    if (require_corridor_permit_ && (meta.source_id != "d3_corridor_manager" ||
+        meta.schema_version != 1 || corridors_retired_sessions_.count(meta.source_session_id))) return;
+    const auto stamp = stamp_seconds(meta.header.stamp);
+    const auto last_stamp = stamp_seconds(corridors_.meta.header.stamp);
+    if (require_corridor_permit_ && corridors_seen_ && meta.source_session_id == corridors_session_ &&
+        (meta.revision < corridors_revision_ || stamp < last_stamp ||
+         (stamp == last_stamp && meta.revision == corridors_revision_ && meta.valid))) return;
     corridors_seen_ = true;
     const bool ordered = corridors_retired_sessions_.count(message.meta.source_session_id) == 0 &&
       (corridors_session_.empty() || message.meta.source_session_id != corridors_session_ ||
@@ -406,14 +421,29 @@ private:
     corridors_received_ = boottime();
     corridors_revision_ = message.meta.revision;
     corridors_session_ = message.meta.source_session_id;
+    corridors_ = message;
   }
 
   void on_corridor_observation(const CorridorObservationList &message) {
     const double now_s = now().seconds();
+    const auto &meta = message.meta;
+    if (require_corridor_permit_ && (message.robot_id != robot_ ||
+        meta.source_id != "b3_corridor_observer" || meta.schema_version != 1 ||
+        meta.header.frame_id != "map" || observations_retired_sessions_.count(meta.source_session_id))) return;
+    const auto &previous = corridor_observations_.meta;
+    const auto stamp = stamp_seconds(meta.header.stamp);
+    const auto last_stamp = stamp_seconds(previous.header.stamp);
+    if (require_corridor_permit_ && !previous.source_session_id.empty() &&
+        meta.source_session_id == previous.source_session_id && (meta.revision < previous.revision ||
+        stamp < last_stamp || (stamp == last_stamp && meta.revision == previous.revision && meta.valid))) return;
     corridor_observation_received_ = boottime();
     corridor_observation_seen_ = true;
     corridor_observation_meta_valid_ = message.robot_id == robot_ &&
       state_meta_valid(message.meta, now_s, kFleetObservationTtlS);
+    if (!corridor_observation_meta_valid_) return;
+    if (!previous.source_session_id.empty() && previous.source_session_id != meta.source_session_id)
+      observations_retired_sessions_.insert(previous.source_session_id);
+    corridor_observations_ = message;
   }
 
   bool live_tasks_fresh() const {
@@ -468,6 +498,38 @@ private:
            elapsed(corridor_observation_received_) <= kFleetObservationTtlS;
   }
 
+  bool corridor_gate_valid() const {
+    const double now_s = now().seconds();
+    if (!live_corridors_fresh() || !live_corridor_observation_fresh() ||
+        !state_meta_valid(corridors_.meta, now_s, kFleetStateTtlS) ||
+        !state_meta_valid(corridor_observations_.meta, now_s, kFleetObservationTtlS) ||
+        corridor_observations_.observations.empty() ||
+        corridor_observations_.observations.size() != corridors_.corridors.size()) return false;
+
+    std::unordered_set<std::string> checked;
+    for (const auto &observed : corridor_observations_.observations) {
+      const auto &meta = observed.meta;
+      if (observed.corridor_id.empty() || !checked.insert(observed.corridor_id).second ||
+          observed.robot_id != robot_ || !observed.position_valid ||
+          meta.source_id != "b3_corridor_observer" || meta.schema_version != 1 ||
+          meta.header.frame_id != "map" ||
+          meta.source_session_id != corridor_observations_.meta.source_session_id ||
+          !state_meta_valid(meta, now_s, kFleetObservationTtlS)) return false;
+      const auto matches = [&observed](const auto &row) {
+        return row.corridor_id == observed.corridor_id;
+      };
+      const auto state = std::find_if(corridors_.corridors.begin(), corridors_.corridors.end(), matches);
+      if (state == corridors_.corridors.end() || state->corridor_revision == 0 ||
+          state->state > CorridorState::BLOCKED_UNKNOWN) return false;
+      if (observed.observation == CorridorObservation::OUTSIDE) continue;
+      if ((observed.observation != CorridorObservation::APPROACHING &&
+           observed.observation != CorridorObservation::INSIDE) ||
+          (state->state != CorridorState::RESERVED && state->state != CorridorState::OCCUPIED) ||
+          state->owner_robot_id != robot_ || state->active_grant_id.empty()) return false;
+    }
+    return true;
+  }
+
   std::string gate_block_detail(const ax_safety::GateInput &gate, bool clock_ok) const {
     std::vector<std::string> details;
     if (!clock_ok) details.emplace_back("TIME_INVALID");
@@ -476,6 +538,8 @@ private:
     if (!gate.state_fresh) details.emplace_back("STATE_STALE:ODOM_OR_JOINT_FEEDBACK");
     if (!gate.travel_pose_valid) {
       if (!pose_approved_) details.emplace_back("TRAVEL_POSE_UNVERIFIED:APPROVAL_FLAG_OFF");
+      else if (joint_names_.empty() && arm_presence_ == ax_safety::ArmPresence::ABSENT)
+        details.emplace_back("TRAVEL_POSE_UNVERIFIED:FIXED_BODY_PROFILE_INVALID");
       else if (joint_names_.empty()) details.emplace_back("TRAVEL_POSE_UNVERIFIED:JOINT_SET_EMPTY");
       else if (joint_names_.size() != joint_positions_.size())
         details.emplace_back("TRAVEL_POSE_UNVERIFIED:JOINT_SET_LENGTH_MISMATCH");
@@ -483,7 +547,9 @@ private:
       else details.emplace_back("TRAVEL_POSE_UNVERIFIED:CURRENT_JOINT_MISMATCH");
     }
     if (!gate.operational_permits_valid) {
-      details.emplace_back("HANDOFF_LOCK:PARAMETER_OR_D2_D3_POLICY_NOT_VERIFIED");
+      details.emplace_back(permits_verified_ && require_corridor_permit_ ?
+        "HANDOFF_LOCK:D3_CORRIDOR_PERMIT_OR_OBSERVATION_INVALID" :
+        "HANDOFF_LOCK:PARAMETER_OR_D2_D3_POLICY_NOT_VERIFIED");
       details.emplace_back(std::string("D2_TASKS=") + (live_tasks_fresh() ? "FRESH" : "MISSING_OR_STALE"));
       details.emplace_back(std::string("D3_CORRIDOR=") + (live_corridors_fresh() ? "FRESH" : "MISSING_OR_STALE"));
       details.emplace_back(std::string("B3_OBSERVATION=") +
@@ -666,7 +732,8 @@ private:
 
   // 파라미터와 마지막으로 받은 안전·구동 피드백을 보관한다.
   std::string robot_,session_;
-  bool enable_{false}, permits_verified_{false}, pose_approved_{false}, arm_approved_{false};
+  bool enable_{false}, permits_verified_{false}, require_corridor_permit_{false};
+  bool pose_approved_{false}, fixed_body_approved_{false}, arm_approved_{false};
   bool got_safety_{false},got_odom_{false},got_joints_{false},got_cmd_{false};
   double max_linear_, max_angular_,max_linear_accel_,max_angular_accel_,pose_tolerance_;
   double stop_linear_threshold_{0.01}, stop_angular_threshold_{0.02},
@@ -700,9 +767,12 @@ private:
   bool tasks_seen_{false}, tasks_meta_valid_{false};
   bool corridors_seen_{false}, corridors_meta_valid_{false};
   bool corridor_observation_seen_{false}, corridor_observation_meta_valid_{false};
+  CorridorStateList corridors_;
+  CorridorObservationList corridor_observations_;
   uint64_t tasks_revision_{0}, corridors_revision_{0};
   std::string tasks_session_, corridors_session_;
   std::unordered_set<std::string> tasks_retired_sessions_, corridors_retired_sessions_;
+  std::unordered_set<std::string> observations_retired_sessions_;
   std::unordered_map<std::string, PeerStateCache> peer_states_;
   bool has_prev_tick_time_{false};
   double prev_tick_time_{0.0};

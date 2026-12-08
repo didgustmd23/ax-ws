@@ -64,6 +64,7 @@ def launch_nodes(context):
                                   'use_sim_time': True,
                                   'enable_simulation_drive': flag('enable_simulation_drive'),
                                   'operational_permits_verified': flag('operational_permits_verified'),
+                                  'require_corridor_permit': flag('require_corridor_permit'),
                                   'travel_envelope_verified': flag('travel_envelope_verified'),
                                   'arm_operation_verified': flag('arm_operation_verified')}]),
 
@@ -109,6 +110,7 @@ def generate_launch_description():
         DeclareLaunchArgument('enable_simulation_drive', default_value='false'),
         DeclareLaunchArgument('enable_simulation_arm', default_value='false'),
         DeclareLaunchArgument('operational_permits_verified', default_value='false'),
+        DeclareLaunchArgument('require_corridor_permit', default_value='false'),
         DeclareLaunchArgument('travel_envelope_verified', default_value='false'),
         DeclareLaunchArgument('arm_operation_verified', default_value='false'),
         DeclareLaunchArgument(

@@ -2,13 +2,13 @@
 Gazebo·제어기·B1을 새로 띄우지 않는다.
 
   ros2 launch ax_localization localization.launch.py map:=<지도.yaml> \
-      [robot_ids:=robot_1,robot_2] [scan:=filtered|raw|merged] \
+      [robot_ids:=robot_1,robot_2] [scan:=auto|filtered|raw|merged] \
       [initial_poses:="robot_2=0,0,0;robot_1=-2.5,1.5,0"] [startup_timeout:=60] [startup_report:=<결과.json>]
 
 - 지도: map_server가 /map(frame map, transient_local)으로 발행하고 모든 AMCL이 같은 지도를 쓴다.
-- AMCL: /ax/<robot_id>/amcl. 입력 /ax/<robot_id>/sensors/front_lidar/scan_filtered(B1, scan:=raw면 원시 스캔,
-  scan:=merged면 시험용 선택 입력 sensors/merged/scan_filtered: 이 launch가 로봇마다 scan_merge.py를 띄우고
-  감독 노드의 스캔 감시도 같은 병합 토픽으로 remap한다. 기본은 filtered이며 merged는 비교 시험용이다),
+- AMCL: /ax/<robot_id>/amcl. scan:=auto는 채택 창고 rev3의 robot_1에서 앞·뒤 B1 병합 스캔을,
+  나머지에서는 앞 B1 필터 스캔을 사용한다. filtered·raw·merged는 입력을 명시한다.
+  병합 입력을 쓰는 로봇은 이 launch가 scan_merge.py를 띄우고 감독 노드도 병합 스캔을 감시한다.
   초기 위치 /ax/<robot_id>/initialpose, 추정 /ax/<robot_id>/amcl_pose, TF map → <robot_id>/odom.
 - initial_poses는 로봇별 시험용 초기 위치(map 기준 x, y, yaw)다. 지정하지 않은 로봇은 initialpose 토픽을 기다린다.
   감독 노드에는 최초 초기화 확인 후보로 넘긴다. AMCL이 공분산 0으로 시작하므로 감독 노드가 확인 뒤 같은 자세를
@@ -39,6 +39,7 @@ import os
 import time
 from pathlib import Path
 
+import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, EmitEvent, LogInfo, OpaqueFunction, RegisterEventHandler, TimerAction
@@ -91,8 +92,7 @@ def parse_robot_ids(text):
 
 
 # scan 인자 → AMCL 입력 토픽(namespace 기준 상대). check_localization.py SCAN_TOPICS와 같다.
-# merged는 시험용 선택 입력(2026-11-14): 앞·뒤 B1 scan_filtered를 scan_merge.py가 base_link 기준 720빔으로 합친 것
-# (두 스캔 사이 차체 이동 보정 없음). 기본은 filtered다.
+# merged는 앞·뒤 B1 scan_filtered를 base_link 기준 720빔으로 합친 입력이다(스캔 사이 이동 보정 없음).
 SCAN_INPUTS = {"filtered": "sensors/front_lidar/scan_filtered", "raw": "sensors/front_lidar/scan",
                "merged": "sensors/merged/scan_filtered"}
 # 감독 노드가 구독하는 스캔(상대 이름). merged일 때만 병합 토픽으로 remap한다(filtered·raw의 기존 감시 의미 유지).
@@ -198,6 +198,45 @@ def map_notice(map_path):
                 return f"[ax_localization] 채택 지도 {map_path} ({line.strip()})"
 
     return f"[ax_localization] 개발용 지도 {map_path} (채택 기록 map_info.yaml 없음, 운영 지도 아님)"
+
+
+def is_adopted_warehouse_rev3(share, map_path):
+    warehouse = share / "maps" / "ax_warehouse" / "map.yaml"
+    if map_path.name != warehouse.name:
+        return False
+
+    metadata = yaml.safe_load(warehouse.with_name("map_info.yaml").read_text(encoding="utf-8"))
+    adopted = yaml.safe_load(warehouse.read_text(encoding="utf-8"))
+    selected = yaml.safe_load(map_path.read_text(encoding="utf-8"))
+    if metadata["map_revision"] != 3 or selected != adopted:
+        return False
+
+    image = Path(adopted["image"])
+    return (map_path.parent / image).read_bytes() == (warehouse.parent / image).read_bytes()
+
+
+def scans_by_robot(robot_ids, requested, warehouse_rev3):
+    if requested == "auto":
+        return {robot_id: "merged" if warehouse_rev3 and robot_id == "robot_1" else "filtered"
+                for robot_id in robot_ids}
+
+    if requested not in SCAN_INPUTS:
+        raise ValueError(f"scan은 auto, {', '.join(SCAN_INPUTS)} 중 하나")
+
+    return dict.fromkeys(robot_ids, requested)
+
+
+def amcl_parameter_files(share, warehouse_rev3, scan, requested):
+    files = [share / "config" / "amcl.yaml"]
+    if requested:
+        override = Path(requested).expanduser().resolve()
+        if not override.is_file():
+            raise FileNotFoundError(f"amcl_config 파일이 없음: {override}")
+        return [str(path) for path in (*files, override)]
+
+    if warehouse_rev3 and scan in ("filtered", "merged"):
+        files.append(share / "config" / "amcl_warehouse_rev3.yaml")
+    return [str(path) for path in files]
 
 
 # lifecycle 시작 실패를 알리는 예외. launch가 이 예외를 받으면 자기 프로세스를 정리하고 종료 코드 1로 끝난다.
@@ -461,7 +500,7 @@ def running_merge_inputs(robot_ids, wait_seconds=10.0, settle_seconds=3.0):
 def setup(context):
     map_path = Path(LaunchConfiguration("map").perform(context)).expanduser().resolve()
     robot_ids = parse_robot_ids(LaunchConfiguration("robot_ids").perform(context))
-    scan = LaunchConfiguration("scan").perform(context)
+    requested_scan = LaunchConfiguration("scan").perform(context)
     poses = parse_initial_poses(LaunchConfiguration("initial_poses").perform(context), robot_ids)
     timeout_s = float(LaunchConfiguration("startup_timeout").perform(context))
     report = LaunchConfiguration("startup_report").perform(context) or None
@@ -478,8 +517,8 @@ def setup(context):
     if not map_path.is_file():
         raise FileNotFoundError(f"map 인자의 지도 yaml이 없음: {map_path}")
 
-    if scan not in SCAN_INPUTS:
-        raise ValueError(f"scan은 {', '.join(SCAN_INPUTS)} 중 하나")
+    warehouse_rev3 = is_adopted_warehouse_rev3(share, map_path)
+    scans = scans_by_robot(robot_ids, requested_scan, warehouse_rev3)
 
     # 고정 출발 위치: 지도 revision·이미지 해시와 로봇별 값을 검사한다(최초 초기화에만 쓰며 감독 노드가 한 번 보낸다).
     start_poses = {}
@@ -504,13 +543,16 @@ def setup(context):
         raise RuntimeError(f"이미 실행 중인 위치 추정·지도 노드: {', '.join(conflicts)}. 하나만 실행한다")
 
     # merged: 같은 namespace의 병합 노드·병합 토픽 발행자가 이미 있으면 시작하지 않는다(발행자는 하나여야 한다).
-    if scan == "merged":
-        merge_conflicts = running_merge_inputs(robot_ids)
+    merge_ids = [robot_id for robot_id, scan in scans.items() if scan == "merged"]
+    if merge_ids:
+        merge_conflicts = running_merge_inputs(merge_ids)
 
         if merge_conflicts:
             raise RuntimeError(f"이미 실행 중인 병합 입력: {', '.join(merge_conflicts)}. scan_merge는 하나만 실행한다")
 
-    config = str(Path(get_package_share_directory("ax_localization")) / "config" / "amcl.yaml")
+    requested_config = LaunchConfiguration("amcl_config", default="").perform(context)
+    amcl_configs = {scan: amcl_parameter_files(share, warehouse_rev3, scan, requested_config)
+                    for scan in sorted(set(scans.values()))}
 
     # 공통 지도 서버 1개(/map)
     map_server = LifecycleNode(
@@ -533,13 +575,14 @@ def setup(context):
     for robot_id in robot_ids:
         namespace = f"/ax/{robot_id}"
         pose = poses.get(robot_id)
+        scan = scans[robot_id]
         amcl = LifecycleNode(
             package="nav2_amcl",
             executable="amcl",
             name="amcl",
             namespace=namespace,
             output="screen",
-            parameters=[config, amcl_overrides(robot_id, scan, pose)],
+            parameters=[*amcl_configs[scan], amcl_overrides(robot_id, scan, pose)],
         )
 
         start = start_poses.get(robot_id)
@@ -547,13 +590,14 @@ def setup(context):
                 f"map ({start['x']}, {start['y']}, yaw {start['yaw']}) [start_poses, 최초 1회]" if start else
                 "없음(initialpose 대기)")
         actions.append(LogInfo(msg=f"[ax_localization] {namespace}/amcl 초기 위치 {text}"))
+        actions.append(LogInfo(msg=f"[ax_localization] {namespace}/amcl {scan} 설정: {amcl_configs[scan]}"))
         nodes.append((amcl, f"{namespace}/amcl"))
 
         if scan == "merged":
             merge_node = mapping_launch().scan_merge_node(namespace, robot_id)
             actions.append(merge_node)
             actions.append(LogInfo(msg=f"[ax_localization] {namespace}/scan_merge 실행: AMCL 입력 "
-                                       f"{namespace}/{SCAN_INPUTS['merged']}(시험용 선택 입력, 이동 보정 없음)"))
+                                       f"{namespace}/{SCAN_INPUTS['merged']}(이동 보정 없음)"))
 
         if health_enabled:
             actions.append(supervisor_node(robot_id, health_config, start, diagnostics_dir, pose, scan))
@@ -569,8 +613,11 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("map", description="지도 yaml 경로(map_server yaml_filename)"),
         DeclareLaunchArgument("robot_ids", default_value="robot_2", description="쉼표로 구분한 로봇 ID"),
-        DeclareLaunchArgument("scan", default_value="filtered",
-                              description="filtered(B1 앞, 기본) / raw(앞 원시) / merged(앞·뒤 병합, 시험용 선택)"),
+        DeclareLaunchArgument("scan", default_value="auto",
+                              description="auto(채택 창고 rev3의 robot_1만 병합) / filtered(B1 앞) / "
+                                          "raw(앞 원시) / merged(앞·뒤 B1 병합)"),
+        DeclareLaunchArgument("amcl_config", default_value="",
+                              description="AMCL 추가 파라미터 yaml(비우면 지도와 스캔에 따라 선택)"),
         DeclareLaunchArgument("initial_poses", default_value="",
                               description="시험용 초기 위치 robot_id=x,y,yaw;... (map 기준 m·rad)"),
         DeclareLaunchArgument("startup_timeout", default_value="60.0",

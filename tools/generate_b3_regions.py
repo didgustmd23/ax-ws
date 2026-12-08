@@ -72,8 +72,13 @@ APPROACH_DEPTH_M = 1.5
 
 # 대기 지점(개발 제안, world 좌표 [xmin, ymin, xmax, ymax]). 접근 구역에서 0.8 m 이상, 랙·작업대에서 떨어진 빈 바닥.
 WAITING_WORLD = {
-    'wait_src': [-9.0, 0.5, -7.0, 2.5],
+    'wait_src': [-9.0, 0.5, -6.7, 2.5],
     'wait_dst': [6.5, 2.5, 8.5, 4.5],
+}
+
+GAZEBO_RECOVERY_WORLD = {
+    'recovery_wait_src': [-8.85, 2.65, -6.75, 4.65],
+    'recovery_wait_dst': [9.15, 4.1, 11.25, 6.1],
 }
 
 # 작업대 ID와 월드 바닥 표시 모델
@@ -197,12 +202,17 @@ def build(world=None):
 
 
 def write_gazebo_bundle(directory, *, traffic_plan=False):
-    """격리 시험에 사용할 Gazebo 영역·정책을 저장한다."""
+    """중앙 통로와 대기 지점 검증에 사용할 Gazebo 영역·정책을 저장한다."""
     directory.mkdir(parents=True, exist_ok=True)
     catalog = build()
-    coverage = '통로별 진입 규칙' if traffic_plan else '중앙 통로와 대기 지점'
     catalog.update(approved=True, simulation_only=True,
-                   reason=f'GAZEBO_INTEGRATION; 창고 rev3 {coverage}')
+                   reason='GAZEBO_INTEGRATION; 창고 rev3 중앙 통로와 대기 지점')
+    if traffic_plan:
+        catalog['reason'] = 'GAZEBO_INTEGRATION; 창고 rev3 통로별 진입과 복구 대기'
+        catalog['regions'].extend(
+            region(name, 'waiting', bounds, 'Gazebo 복구 정차 검증용. 창고 rev3 지도 빈 바닥.')
+            for name, bounds in GAZEBO_RECOVERY_WORLD.items()
+        )
     regions = directory / 'gazebo_regions.json'
     regions_data = (json.dumps(catalog, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
     regions.write_bytes(regions_data)

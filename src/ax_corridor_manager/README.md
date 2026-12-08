@@ -107,7 +107,32 @@ B3는 세 통로를 관측한다. 정책의 허가 대상은 `corridor_2`다. Ga
 
 격리 Gazebo에서는 위 실행 예시의 영역·정책을 `--gazebo-output "$bundle" --traffic-plan`으로 생성한다.
 `--operational-policy-review <파일>`은 운영용 검토본을 생성한다. 승인된 B3 영역의 SHA-256과 지도
-revision이 운영 정책에 일치해야 한다. 자동 주행에 적용하려면 D1/D2의 경로 계획과 진입 요청을 연결해야 한다.
+revision이 운영 정책에 일치해야 한다.
+
+## 통로를 한 번 통과하는 D1 연결
+
+`ax_corridor_manager.crossing.CorridorCrossing`은 통로 앞에 정차한 로봇에 대해 허가 요청부터
+통과와 반납까지 실행한다. D1 `NavigationClient`와 같은 실행기에서 `advance()`를 호출한다.
+신선한 B3 `APPROACHING`과 D3 응답에 이어 상태 토픽에서 같은 소유자·허가를 확인한 뒤 Nav2 목표를
+보낸다. 주행 중 허가나 통로 관측이 무효가 되면 해당 목표를 취소한다. B3 `INSIDE`를 거쳐 반대편으로
+완전히 이탈하고 D1 도착과 A4 실제 정지를 확인한 뒤에 해제를 요청한다. 실패로 허가를 자동 반납하지 않는다.
+
+`tools/run_d3_corridor_crossing.py`는 격리 Gazebo에서 이미 통로 앞에 정차한 로봇 한 대를 시험하는
+진입점이다. D2의 자동 접근은 `d2_live_dev.launch.py`에 `corridor_regions_file`과
+`corridor_policy_file`을 주면 활성화한다. B3·D3와 같은 영역 및 정책 파일을 사용하고, D2 발행 주제와
+D3·A4의 배정 구독 주제를 맞춘다. D2는 건너갈 통로를 선택해 접근·정지·통과·반납을 먼저 처리한 뒤
+등록 목적지로 가는 최종 Nav2 목표를 보낸다. 접근 중 의도적으로 취소한 목표는 동일 배정의 새 D3 허가와
+A4 정차·주행 허용이 확인된 경우에만 다음 통과 목표로 이어진다.
+충전소와 복구 대기 지점은 rev3 개발 카탈로그에 있으며, 복구 대기로 보내려면 동일한 지도 revision의
+신선한 D2 `InventorySnapshot`에서 해당 자리가 비어 있음도 확인해야 한다.
+두 충전소의 등록 정차 방향은 창고 안쪽에서 충전 패드로 향하는 남쪽 방향이다.
+
+`ax_control simulation.launch.py`의 `safety_require_corridor_permit:=true`는 A4 구동 게이트에서
+B3의 통로별 관측과 현재 D3 허가를 함께 확인한다. 진입 구역이나 통로 안에서는 자기 허가가 필요하고,
+통로 상태나 위치 근거가 만료되면 정지한다. 기존 A4 자세·안전·인계 조건도 모두 충족해야 한다.
+팔이 없는 모델은 로봇별 A4 설정에서 `fixed_body_travel_verified`가 명시되고,
+기존 주행 외곽 확인과 `stop_arm_presence: absent` 조건이 모두 충족되어야 고정 차체로 동작한다.
+새 연결을 켤 때도 운영 영역과 정책에는 각 담당의 별도 승인이 필요하다.
 
 ## 검증 경계
 

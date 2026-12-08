@@ -320,7 +320,7 @@ ros2 launch ax_fleet_manager d2_live_dev.launch.py store_path:=/tmp/<폴더>/d2.
 - 한 프로세스·`SingleThreadedExecutor`에서 로봇별 D1 `NavigationClient`(robot_1~4, 원장 `d1_store_dir/<robot>.sqlite`)와 D2 runtime(혼합 모드, `live_kinds=[ACTUATION, NAVIGATION]`만 허용)을 돌린다. D2 원장 writer는 이 노드 하나이고, launch의 `group_dev_publisher`는 같은 원장을 읽기 전용으로 `/ax/dev/d2_live/fleet_tasks`에 낸다. 이 노드는 Topic을 발행하지 않는다(cmd_vel·팔·공구 명령 없음, 주행은 D1 Action 클라이언트뿐).
 - 시작: 설정 파일(`config/dev_live.json`) 작업을 한 번만 수용(`admit_fixture_once`, 재시작 시 재수용 없음) → 원장 복원 작업 재대조 시작 → 로봇별 D1 입력(위치·scan·A4)과 Nav2 서버가 준비되면 `StartTask`(기한 `start_timeout_s` 60 s 넘으면 오류 로그).
 - 주기(STEADY): polling·재대조 0.1 s, `Tick` 1 s, 진단 로그 10 s(생략 판정 횟수·사유, A4 거절 사유, 노트 실패, 재대조 대기열, `RECONCILE_TIMEOUT` 로봇, D1 hold 사유). 모의 상대(A3·C4 흉내)는 polling마다 요청 1건만 응답하고 마지막 근거를 다시 낸다(원장 쓰기가 몰려 D1 scan 감시 0.5 s가 밀린 측정 때문).
-- **`config/dev_live.json`의 정차 자세는 미검증 가정값이다.** B3 개발 영역(승인 전)의 작업대 경계 안에서 고른 map 좌표이고, 지도 revision 2의 근거 월드와 현재 월드가 다르다. 두 작업은 서로 다른 정차 자세(`station_*_b`)를 쓰지만 실제 충돌 여부는 확인하지 않았다.
+- **`config/dev_live.json`과 live 실행의 기본 지도는 rev3다.** 작업대 정차 자세는 채택 지도와 월드에서 정적 겹침을 검사했다. 출발·목적지 작업대에 대응하는 `wait_src`·`wait_dst`의 역할별 자세를 등록했다. 대기 목표에는 승인된 B3 영역과 동일한 revision의 재고 스냅샷이 필요하다. rev3 개발 실행에는 기존 rev2 작업과 분리된 원장 경로를 사용한다.
 - 거부(종료 코드 2): 혼합 모드 아님, `live_kinds`가 정확히 `[ACTUATION, NAVIGATION]`이 아님, 로봇 중복·robot_1~4 밖, 원장 경로가 D1 폴더와 겹침, 지도 revision 불일치.
 
 ## 원장과 실행 ID

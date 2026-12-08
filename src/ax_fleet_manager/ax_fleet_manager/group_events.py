@@ -19,6 +19,13 @@ class StartTask:
 
 
 @dataclass(frozen=True)
+class RouteStaging:
+    """Record the guarded approach before a final navigation UUID exists."""
+
+    execution_id: str
+
+
+@dataclass(frozen=True)
 class DispatchReserved:
     """원장에 실행 ID·goal UUID를 기록했다(아직 전송 전)."""
 

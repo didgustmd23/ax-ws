@@ -93,6 +93,7 @@ SAFETY_FLAG_ARGUMENTS = {
     "safety_enable_simulation_drive": "enable_simulation_drive",
     "safety_enable_simulation_arm": "enable_simulation_arm",
     "safety_operational_permits_verified": "operational_permits_verified",
+    "safety_require_corridor_permit": "require_corridor_permit",
     "safety_travel_envelope_verified": "travel_envelope_verified",
     "safety_arm_operation_verified": "arm_operation_verified",
 }

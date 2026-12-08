@@ -78,7 +78,7 @@ class WaitingLocationTest(unittest.TestCase):
         mobility = yaml.safe_load((ROOT / 'src/ax_description/config/a1_validation.yaml')
                                   .read_text(encoding='utf-8'))['mobility']
         for zone, center, shifted, y in (
-            ('wait_src', -1.2, -1.225, 1.5), ('wait_dst', 14.3, 14.275, 3.5)
+            ('wait_src', -1.05, -1.05, 1.5), ('wait_dst', 14.3, 14.275, 3.5)
         ):
             for role, robot, x in (
                 ('TRANSPORTER', 'robot_2', center), ('MANIPULATOR', 'robot_1', shifted)

@@ -23,6 +23,8 @@ class RegionReadinessTests(unittest.TestCase):
         self.assertCountEqual([row['name'] for row in report['checks'] if row['name'].startswith('world_hash:')],
                               ['world_hash:planned/ax_warehouse.world', 'world_hash:planned/ax_warehouse_plain.world'])
         self.assertEqual(len(report['boundary_cases']), 72)
+        self.assertEqual({row['location_id'] for row in report['waiting_zone_cases'] if row['passed']},
+                         {'wait_src', 'wait_dst'})
         self.assertFalse(report['approved'])
         self.assertFalse(report['ready_for_approval'])
         self.assertTrue(report['pending'])
@@ -49,6 +51,20 @@ class RegionReadinessTests(unittest.TestCase):
         revision_check = next(row for row in report['checks'] if row['name'] == 'map_frame_revision')
         self.assertFalse(revision_check['passed'])
         self.assertFalse(report['ready_for_approval'])
+
+    def test_waiting_zone_with_unknown_or_occupied_cells_fails(self):
+        map_path = ROOT / 'src/ax_localization/maps/ax_warehouse/map.yaml'
+        grid, geometry, yaw = readiness.read_map(map_path)
+        col = int((-1.2 - geometry.origin_x) / geometry.resolution)
+        row = int((1.5 - geometry.origin_y) / geometry.resolution)
+        grid[row, col] = readiness.UNKNOWN
+        grid[row, col + 1] = readiness.OCCUPIED
+        with patch.object(readiness, 'read_map', return_value=(grid, geometry, yaw)):
+            report = readiness.audit()
+        source = next(case for case in report['waiting_zone_cases'] if case['location_id'] == 'wait_src')
+        self.assertEqual((source['unknown_cells'], source['occupied_cells']), (1, 1))
+        self.assertFalse(source['passed'])
+        self.assertFalse(report['static_passed'])
 
 
 if __name__ == '__main__':

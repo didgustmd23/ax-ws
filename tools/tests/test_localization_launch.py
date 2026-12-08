@@ -58,6 +58,27 @@ class AmclConfig(unittest.TestCase):
 @unittest.skipIf(LAUNCH is None, 'ROS launch 패키지 필요(source install/setup.bash)')
 class LaunchArguments(unittest.TestCase):
 
+    def test_optional_warehouse_profile_matches_the_adopted_map(self):
+        adopted = PACKAGE / 'maps/ax_warehouse/map.yaml'
+        profile = PACKAGE / 'config/amcl_warehouse_rev3.yaml'
+        verified = LAUNCH.is_adopted_warehouse_rev3(PACKAGE, adopted)
+        self.assertTrue(verified)
+        for scan in ('filtered', 'merged'):
+            self.assertEqual(LAUNCH.amcl_parameter_files(PACKAGE, verified, scan, ''),
+                             [str(CONFIG), str(profile)])
+        self.assertEqual(LAUNCH.amcl_parameter_files(PACKAGE, verified, 'raw', ''), [str(CONFIG)])
+        self.assertEqual(LAUNCH.amcl_parameter_files(PACKAGE, False, 'merged', str(profile)),
+                         [str(CONFIG), str(profile)])
+
+        with tempfile.TemporaryDirectory() as folder:
+            candidate = Path(folder) / 'map.yaml'
+            candidate.write_bytes(adopted.read_bytes())
+            (candidate.parent / 'map.pgm').write_bytes(b'P5\n1 1\n255\n\x00')
+            self.assertFalse(LAUNCH.is_adopted_warehouse_rev3(PACKAGE, candidate))
+            self.assertEqual(LAUNCH.amcl_parameter_files(PACKAGE, False, 'merged', ''), [str(CONFIG)])
+            with self.assertRaises(FileNotFoundError):
+                LAUNCH.amcl_parameter_files(PACKAGE, verified, 'filtered', str(candidate.parent / 'missing.yaml'))
+
     # 로봇별 초기 위치 문자열을 해석한다.
     def test_parse_initial_poses(self):
         poses = LAUNCH.parse_initial_poses('robot_2=0,0,0; robot_1=-2.5,1.5,0.1;', ['robot_1', 'robot_2'])
@@ -124,7 +145,7 @@ class LaunchNodes(unittest.TestCase):
     # 실행 그래프 조회 없이 setup을 불러 만들어지는 노드 목록을 돌려준다.
     # start_poses: 고정 출발 위치 yaml 내용 함수(지도 이미지 sha256 → 문자열). 지도 이미지는 임시 pgm이다.
     def nodes(self, robot_ids, poses='', conflicts=(), start_poses=None, health='true', scan='filtered',
-              merge_conflicts=()):
+              merge_conflicts=(), adopted_map=False):
         from launch import LaunchContext
         from launch_ros.actions import Node
 
@@ -147,6 +168,8 @@ class LaunchNodes(unittest.TestCase):
                 map_path = Path(folder) / 'map.yaml'
                 map_path.write_text('image: map.pgm\n')
                 (Path(folder) / 'map.pgm').write_bytes(b'P5\n1 1\n255\n\x00')
+                if adopted_map:
+                    map_path = PACKAGE / 'maps/ax_warehouse/map.yaml'
                 start_file = ''
 
                 if start_poses is not None:
@@ -391,6 +414,22 @@ class MergedInput(unittest.TestCase):
             self.assertEqual(self.merge_checked, [], scan)
             supervisor = next(node for node in nodes if self.describe(node)[2] == 'localization_supervisor')
             self.assertEqual(self.remaps(supervisor), [], scan)
+
+    def test_auto_uses_merged_only_for_robot_1_on_adopted_warehouse(self):
+        nodes = self.nodes('robot_1,robot_2,robot_3,robot_4', scan='auto', adopted_map=True)
+        amcls = {namespace: parameters for _, namespace, name, parameters in map(self.describe, nodes)
+                 if name == 'amcl'}
+        for number in range(1, 5):
+            namespace = f'/ax/robot_{number}'
+            input_name = 'merged' if number == 1 else 'front_lidar'
+            self.assertEqual(yaml.safe_load(amcls[namespace]['scan_topic']),
+                             f'{namespace}/sensors/{input_name}/scan_filtered')
+        self.assertEqual(self.merge_checked, [['robot_1']])
+
+        for scan, adopted_map in [('auto', False), ('filtered', True)]:
+            nodes = self.nodes('robot_1,robot_2', scan=scan, adopted_map=adopted_map)
+            self.assertFalse(any(self.describe(node)[2] == 'scan_merge' for node in nodes))
+            self.assertEqual(self.merge_checked, [])
 
     # 같은 namespace에 병합 노드·병합 토픽 발행자가 이미 있으면 시작하지 않는다.
     def test_duplicate_rejected(self):

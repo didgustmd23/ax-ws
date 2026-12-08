@@ -149,6 +149,7 @@ class StatePublicationTests(unittest.TestCase):
                 manager.observe('robot_1', {'corridor': (core.OUTSIDE, True)})
                 node = SimpleNamespace(
                     manager=manager, io_failed=False, session='pending-test',
+                    _flush_observations=Mock(),
                     get_clock=lambda: SimpleNamespace(now=lambda: Time(seconds=100)),
                     publisher=Mock(), last_state_key=None, last_state_time=float('-inf'))
                 CorridorNode.publish_state(node)
@@ -169,6 +170,7 @@ class StatePublicationTests(unittest.TestCase):
         clock = Mock()
         clock.now.return_value = Time(seconds=10)
         node = SimpleNamespace(manager=manager, io_failed=False, session='test',
+                               _flush_observations=Mock(),
                                get_clock=lambda: clock, publisher=Mock(),
                                last_state_key=None, last_state_time=float('-inf'))
         with patch('ax_corridor_manager.node.boottime') as steady:

@@ -55,10 +55,12 @@ def test_emergency_destinations_are_registered_in_the_development_catalog(router
         station = catalog.get(location_id)
         other = catalog.get(location_id + '_b')
         west, south, east, north = zones[location_id]
-        assert station['location_revision'] == 2
         for role, pose in station['stop_poses'].items():
             assert west < pose['x'] < east and south < pose['y'] < north
             assert other['stop_poses'][role]['x'] - pose['x'] >= 2.5
+            assert west < other['stop_poses'][role]['x'] < east
+    assert catalog.get('station_src')['location_revision'] == 2
+    assert catalog.get('station_dst_b')['location_revision'] == 2
     assert catalog.get('charging_station_source')['pose']['x'] == -8.2
     assert catalog.get('charging_station_destination')['pose']['x'] == 24.8
     for location_id in ('charging_station_source', 'charging_station_destination'):

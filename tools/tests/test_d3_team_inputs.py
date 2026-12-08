@@ -6,7 +6,7 @@ import sys
 import tempfile
 from types import MethodType, SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 for package in ('ax_environment', 'ax_corridor_manager', 'ax_fleet_manager'):
@@ -35,10 +35,10 @@ class D3TeamInputTests(unittest.TestCase):
                                        ['robot_1', 'robot_2'], clock=lambda: self.now)
         self.addCleanup(self.manager.close)
         self.node = SimpleNamespace(manager=self.manager, sources={}, retired={}, io_failed=False,
-                                    entry_bounds={}, emergency_destinations=frozenset(),
+                                    entry_bounds={}, emergency_destinations=frozenset(), pending_observations={},
                                     publish_state=Mock(), get_clock=lambda: SimpleNamespace(
-                                        now=lambda: Time(seconds=self.now)))
-        for name in ('remaining', 'ordered'):
+                                        ros_time_is_active=True, now=lambda: Time(seconds=self.now)))
+        for name in ('remaining', 'ordered', '_apply_observation', '_flush_observations'):
             setattr(self.node, name, MethodType(getattr(CorridorNode, name), self.node))
 
     def meta(self, meta):
@@ -85,6 +85,23 @@ class D3TeamInputTests(unittest.TestCase):
             message.state, message.angular_speed = state, speed
             CorridorNode.on_stop(self.node, message, 'robot_1')
             self.assertFalse(self.manager.stops['robot_1'][0])
+
+    def test_d3_waits_for_clock_tick_without_blocking_current_observations(self):
+        message = B3B4ConsumerTests().produce(True)
+        CorridorNode.on_observation(self.node, message, 'robot_1')
+        updated = deepcopy(message)
+        for meta in (updated.meta, *(item.meta for item in updated.observations)):
+            meta.header.stamp = Time(seconds=100, nanoseconds=50_000_000).to_msg()
+            meta.revision += 1
+        with patch('ax_corridor_manager.node.boottime', side_effect=lambda: self.now):
+            CorridorNode.on_observation(self.node, updated, 'robot_1')
+            self.assertIn('robot_1', self.node.pending_observations)
+            self.assertEqual(self.manager._observation('robot_1', 'corridor_1')[0], OUTSIDE)
+            self.now = 100.05
+            self.node._flush_observations()
+            self.assertFalse(self.node.pending_observations)
+            self.now = 101.01
+            self.assertEqual(self.manager._observation('robot_1', 'corridor_1')[0], UNKNOWN)
 
     def test_schema2_stop_is_independent_of_command_permission(self):
         """정지와 동작 허가를 혼동하지 않고 새 A4의 차단 상태도 정지 증거로 받습니다."""

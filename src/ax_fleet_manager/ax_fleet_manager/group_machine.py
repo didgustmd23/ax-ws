@@ -12,7 +12,7 @@ from . import group_model as gm
 from .group_events import (
     AssignRoles, CancelAcknowledged, CancelRequested, CommandIntent, Decision, DispatchFailed,
     DispatchReserved, DispatchSent, FailTerminate, GoalResponse, HoldApplied,
-    HoldReleaseRequested, ObservationReceived, StartTask, StepResult, StoreFault,
+    HoldReleaseRequested, ObservationReceived, RouteStaging, StartTask, StepResult, StoreFault,
     TaskStatusSeen, Tick,
 )
 
@@ -30,7 +30,7 @@ class EngineLimits:
     max_retired_sessions: int = 8
 
 
-INFLIGHT = ('RESERVED', 'SENT', 'ACCEPTED')
+INFLIGHT = ('STAGING', 'RESERVED', 'SENT', 'ACCEPTED')
 OUTCOME_STATUS = {
     gm.OUTCOME_SUCCEEDED: 'SUCCEEDED',
     gm.OUTCOME_FAILED: 'FAILED',
@@ -680,9 +680,16 @@ def _dispatch_event(ctx, event):
         else:
             ctx.reason('START_REJECTED')
 
+    elif isinstance(event, RouteStaging):
+        run = _step_by_execution(s, event.execution_id)
+        if run is None or run.status != 'INTENDED':
+            ctx.reason('ROUTE_STAGING_MISMATCH')
+        else:
+            run.status = 'STAGING'
+
     elif isinstance(event, DispatchReserved):
         run = _step_by_execution(s, event.execution_id)
-        if run is None or run.status != 'INTENDED' or not event.goal_uuid:
+        if run is None or run.status not in ('INTENDED', 'STAGING') or not event.goal_uuid:
             ctx.reason('RESERVE_MISMATCH')
         else:
             run.status = 'RESERVED'

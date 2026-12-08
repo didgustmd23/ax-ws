@@ -132,22 +132,50 @@ class ExecutionLedger:
                               (execution_id,)).fetchone()
         return row['deadline'] if row else None
 
+    def _complete_corridor_handoff(self, previous_id, execution_id, robot, fields, hold):
+        previous = self.get(previous_id)
+        if (not hold or hold['execution_id'] != previous_id or hold['reason'] != 'NAV2_CANCELED'
+                or not previous or previous['robot'] != robot or previous['state'] != 'CANCELED'):
+            raise ValueError('Corridor handoff requires the planned canceled approach without a safety hold')
+        saved = json.loads(previous['request'])
+        if (saved.get('staging_for') != execution_id or saved['assignment_id'] != fields['assignment_id']
+                or saved['assignment_generation'] != fields['assignment_generation']):
+            raise ValueError('Corridor handoff does not match the saved approach and assignment')
+        self.db.execute('DELETE FROM holds WHERE robot=? AND execution_id=?', (robot, previous_id))
+
     def reserve(self, execution_id, robot, assignment_id, assignment_generation, x, y, yaw,
-                *, retry=None, check_ready=None):
+                *, retry=None, check_ready=None, precise_stop=False, staging_for='', corridor_handoff=None):
         if not execution_id or not assignment_id or robot not in (
                 'robot_1', 'robot_2', 'robot_3', 'robot_4'):
             raise ValueError('Execution ID, assignment ID and supported robot required')
         if (type(assignment_generation) is not int or assignment_generation < 0
                 or not all(math.isfinite(v) for v in (x, y, yaw))):
             raise ValueError('Finite map goal and nonnegative assignment generation required')
-        request = json.dumps(dict(assignment_id=assignment_id,
+        fields = dict(assignment_id=assignment_id,
             assignment_generation=assignment_generation, frame='map',
-            x=float(x), y=float(y), yaw=float(yaw)), sort_keys=True, allow_nan=False)
+            x=float(x), y=float(y), yaw=float(yaw))
+        if staging_for:
+            if not isinstance(staging_for, str) or staging_for == execution_id:
+                raise ValueError('Approach needs a distinct planned crossing execution ID')
+            fields['staging_for'] = staging_for
+        if corridor_handoff is not None:
+            previous_id, grant_id = corridor_handoff
+            if (retry is not None or staging_for or check_ready is None or not previous_id or not grant_id):
+                raise ValueError('Corridor handoff requires a staged approach and a checked grant')
+            fields.update(staging_execution_id=previous_id, corridor_grant_id=grant_id)
+        legacy_request = json.dumps(fields, sort_keys=True, allow_nan=False)
+        if type(precise_stop) is not bool and precise_stop != 'destination':
+            raise ValueError('Unknown waiting stop profile')
+        request = (json.dumps({**fields, 'precise_stop': precise_stop}, sort_keys=True, allow_nan=False)
+                   if precise_stop else legacy_request)
         self.db.execute('BEGIN IMMEDIATE')
         try:
             old = self.get(execution_id)
             if old:
-                if old['robot'] != robot or old['request'] != request:
+                matches = old['request'] == request or (precise_stop and old['request'] == legacy_request)
+                if precise_stop == 'destination':
+                    matches = matches or json.loads(old['request']) == {**fields, 'precise_stop': True}
+                if old['robot'] != robot or not matches:
                     raise ValueError('Execution ID already bound to different arguments')
                 if retry is not None:
                     receipt = self.db.execute('SELECT previous_id, hold_id, grant_id FROM '
@@ -157,7 +185,7 @@ class ExecutionLedger:
                 self.db.execute('COMMIT')
                 return old, False
             hold = self.held(robot)
-            if hold and retry is None:
+            if hold and retry is None and corridor_handoff is None:
                 raise ValueError('Robot held; input recovery does not authorize resumption')
             active = self.db.execute("SELECT execution_id FROM executions WHERE robot=? "
                 "AND state NOT IN ('REJECTED','ABORTED','CANCELED','ARRIVED')", (robot,)).fetchone()
@@ -167,6 +195,8 @@ class ExecutionLedger:
                 check_ready()
             if retry is not None:
                 self._reserve_retry(retry, execution_id, robot, request, hold)
+            if corridor_handoff is not None:
+                self._complete_corridor_handoff(previous_id, execution_id, robot, fields, hold)
             self.db.execute('INSERT INTO executions VALUES (?,?,?,?,?,?)',
                 (execution_id, robot, request, uuid.uuid4().hex, 'PREPARED', ''))
             self.db.execute('COMMIT')

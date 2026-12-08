@@ -1,0 +1,7 @@
+# Matches the rev3 planned warehouse with B1 filtered or merged LiDAR.
+# Re-evaluate the pose sooner during final rotation and use more of each corridor scan.
+/**/amcl:
+  ros__parameters:
+    update_min_a: 0.04
+    update_min_d: 0.12
+    max_beams: 120

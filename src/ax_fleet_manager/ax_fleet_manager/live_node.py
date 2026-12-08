@@ -209,13 +209,16 @@ class LiveDevNode(Node):
         d1_store_dir = declare('d1_store_dir', '').value
         sqlite_wal = declare('sqlite_wal', True).value
         waiting_regions_file = declare('waiting_regions_file', '').value
+        corridor_regions_file = declare('corridor_regions_file', '').value
+        corridor_policy_file = declare('corridor_policy_file', '').value
+        fleet_tasks_topic = declare('fleet_tasks_topic', '/ax/dev/d2_live/fleet_tasks').value
         a3_goal_inputs_file = declare('a3_goal_inputs_file', '').value
         arm_profiles_file = declare('arm_retraction_profiles_file', '').value
         placement_file = declare('sim_placement_file', '').value
         default_file = str(Path(get_package_share_directory('ax_fleet_manager'))
                            / 'config' / 'dev_live.json')
         live_file = declare('live_file', default_file).value
-        map_revision = declare('map_revision', 2).value
+        map_revision = declare('map_revision', 3).value
         poll = declare('poll_period_s', 0.1).value
         tick = declare('tick_period_s', 1.0).value
         diag = declare('diag_period_s', 10.0).value
@@ -239,6 +242,17 @@ class LiveDevNode(Node):
             raise ConfigError(f'MAP_REVISION_MISMATCH: 카탈로그 {catalog.map_revision} != '
                               f'노드 {map_revision}')
 
+        self.corridor_router = None
+        if corridor_regions_file or corridor_policy_file:
+            if not corridor_regions_file or not corridor_policy_file:
+                raise ConfigError('D2 corridor routing needs both a region and a policy file')
+            from .corridor_routing import CorridorRouter
+            try:
+                self.corridor_router = CorridorRouter(self, corridor_regions_file, corridor_policy_file,
+                                                      fleet_tasks_topic, map_revision)
+            except (OSError, ValueError) as error:
+                raise ConfigError(f'Invalid D2 corridor routing configuration: {error}') from error
+
         self.arm_proofs = {}
         self.arm_sessions = {}
         self.arm_status = {}
@@ -257,6 +271,7 @@ class LiveDevNode(Node):
                 raise ConfigError('A3 goal inputs must be an object keyed by execution ID')
 
         waiting_input = None
+        waiting_regions_file = waiting_regions_file or corridor_regions_file
         if waiting_regions_file:
             regions = json.loads(Path(waiting_regions_file).read_text(encoding='utf-8'))
             if not isinstance(regions, dict) or regions.get('map_revision') != map_revision:
@@ -291,7 +306,8 @@ class LiveDevNode(Node):
                                    lambda task, event: self.runtime.handle(task, event))
         self.local = self.a3 if self.a3 is not None else MockLocalTaskPort('live')
         ports = {'NAVIGATION': D1NavigationPort(self.d1_clients, catalog, enabled=True,
-                                               waiting_input=waiting_input),
+                                               waiting_input=waiting_input,
+                                               corridor_router=self.corridor_router),
                  'LOCAL_TASK': self.local}
         self.runtime = GroupRuntime(self.store, ports, self._engine_clock,
                                     map_revision=catalog.map_revision,
@@ -453,6 +469,7 @@ class LiveDevNode(Node):
         self.bridge.step_reconciliation()
         self.stats.record('cb:reconcile', time.perf_counter() - mark)
         mark = time.perf_counter()
+        self.runtime.poll_navigation_routes()
         self.bridge.poll()
         self.stats.record('cb:poll_d1', time.perf_counter() - mark)
         if self.mock is None:
@@ -476,6 +493,8 @@ class LiveDevNode(Node):
 
     # D1 클라이언트 준비(입력 감시 통과 + Nav2 Action 서버 준비). 공개 API가 없어 비공개 값을 읽기만 한다
     def _d1_ready(self, robot):
+        if self.corridor_router is not None and self.corridor_router.robot_x(robot) is None:
+            return False
         client = self.d1_clients[robot]
         try:
             return not client._input_reason() and client.client.server_is_ready()
@@ -614,6 +633,11 @@ class LiveDevNode(Node):
 
     # D1 클라이언트·원장 닫기
     def close(self):
+        if getattr(self, 'runtime', None) is not None:
+            for _, _, _, route in self.runtime.navigation_routes.values():
+                route.close()
+        if getattr(self, 'corridor_router', None) is not None:
+            self.corridor_router.close()
         if getattr(self, 'placement', None) is not None:
             self.placement.close()
         if getattr(self, 'a3', None) is not None:

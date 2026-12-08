@@ -41,7 +41,7 @@ def waiting_for_evidence(state):
     if state.task_state != gm.TASK_RUNNING or state.inhibit:
         return False
 
-    busy = ('INTENDED', 'RESERVED', 'SENT', 'ACCEPTED', 'UNCERTAIN')
+    busy = ('INTENDED', 'STAGING', 'RESERVED', 'SENT', 'ACCEPTED', 'UNCERTAIN')
 
     return not any(run.status in busy for run in state.steps.values())
 

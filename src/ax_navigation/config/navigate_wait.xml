@@ -1,0 +1,44 @@
+<!-- Waiting arrivals use a tighter goal checker and lower final rotation speed. -->
+<root BTCPP_format="4" main_tree_to_execute="MainTree">
+  <BehaviorTree ID="MainTree">
+    <Sequence>
+      <SubTree ID="DriveToWait" _autoremap="true" path="{initial_path}"
+               goal_checker="wait_goal_checker" progress_checker="progress_checker"
+               follow_error="{initial_follow_error}"/>
+      <VerifyWaitingPose goal="{goal}" allow_correction="true" needs_correction="{needs_correction}"/>
+      <IfThenElse>
+        <ScriptCondition code="needs_correction"/>
+        <Sequence>
+          <Script code="correction_error := 0"/>
+          <Fallback>
+            <SubTree ID="DriveToWait" _autoremap="true" path="{correction_path}"
+                     goal_checker="wait_correction_goal_checker" progress_checker="wait_correction_progress"
+                     follow_error="{correction_error}"/>
+            <!-- FollowPath FAILED_TO_MAKE_PROGRESS. Require a fresh stopped pose below. -->
+            <ScriptCondition code="correction_error == 105"/>
+          </Fallback>
+          <VerifyWaitingPose goal="{goal}" allow_correction="false" needs_correction="{needs_correction}"/>
+        </Sequence>
+        <AlwaysSuccess/>
+      </IfThenElse>
+    </Sequence>
+  </BehaviorTree>
+  <BehaviorTree ID="DriveToWait">
+    <PipelineSequence>
+      <RateController hz="1.0">
+        <Fallback>
+          <ReactiveSequence>
+            <Inverter>
+              <GlobalUpdatedGoal/>
+            </Inverter>
+            <IsPathValid path="{path}"/>
+          </ReactiveSequence>
+          <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+          <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridDijkstra"/>
+        </Fallback>
+      </RateController>
+      <FollowPath path="{path}" controller_id="FollowWait" goal_checker_id="{goal_checker}"
+                  progress_checker_id="{progress_checker}" error_code_id="{follow_error}"/>
+    </PipelineSequence>
+  </BehaviorTree>
+</root>

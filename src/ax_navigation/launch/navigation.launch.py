@@ -82,6 +82,8 @@ def parameters(robot, mobility, tree):
             odom_topic=root + '/diff_drive_controller/odom', navigators=['navigate_to_pose'],
             navigate_to_pose={'plugin': 'nav2_bt_navigator::NavigateToPoseNavigator'},
             plugin_lib_names=['verify_waiting_pose'],
+            # A busy controller can acknowledge a path update after Jazzy's 20 ms default.
+            default_server_timeout=200,
             default_nav_to_pose_bt_xml=tree),
         'local_costmap': {'local_costmap': costmap(False)},
         'global_costmap': {'global_costmap': costmap(True)}}}

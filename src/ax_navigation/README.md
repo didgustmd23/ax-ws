@@ -4,6 +4,8 @@
 
 빌드 후 설치 환경을 source하면 `from ax_navigation.navigation_client import NavigationClient`로 가져올 수 있다.
 D2가 제공한 ROS 노드를 executor에서 spin하고 D1 원장은 이전과 같은 경로로 연다.
+Nav2는 경로 계산과 경로 추종 Action의 응답을 200 ms까지 기다린다. 4대 시험에서는 경로 갱신의
+응답이 Jazzy 기본값인 20 ms를 넘겨 주행이 중단된 사례를 확인했다.
 
 - `get_execution(execution_id)`는 같은 로봇의 저장된 `goal_uuid`, `state`, `detail`을 포함한 실행 기록을 읽는다.
   기록이 없거나 다른 로봇의 실행이면 `None`이다. 조회는 목표를 재전송하지 않는다.

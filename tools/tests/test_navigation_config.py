@@ -27,6 +27,7 @@ class NavigationConfig(unittest.TestCase):
             controller = cfg['controller_server']['ros__parameters']
             self.assertTrue(controller['enable_stamped_cmd_vel'])
             self.assertEqual(controller['odom_topic'], namespace+'/diff_drive_controller/odom')
+            self.assertEqual(cfg['bt_navigator']['ros__parameters']['default_server_timeout'], 200)
             self.assertEqual(cfg['global_costmap']['global_costmap']['ros__parameters']['static_layer']['map_topic'], '/map')
 
     def test_invalid_robot_rejected(self):

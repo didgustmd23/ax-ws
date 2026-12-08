@@ -85,16 +85,19 @@ class NavigationClient:
     def _health(self, message):
         valid = (message.robot_id == self.robot and message.meta.valid
                  and message.state == LocalizationHealth.OK)
-        self.watchdog.observe('localization', self._stamp(message.meta.header.stamp),
-                              self._boot(), valid)
-        self._supervise()
+        self._observe_input('localization', message.meta.header.stamp, valid)
 
     def _scan(self, source, message):
         valid = (message.header.frame_id.startswith(self.robot + '/')
                  and bool(message.ranges) and math.isfinite(message.range_min)
                  and math.isfinite(message.range_max) and 0 <= message.range_min < message.range_max
                  and all(not math.isnan(v) and v != -math.inf and v >= 0 for v in message.ranges))
-        self.watchdog.observe(source, self._stamp(message.header.stamp), self._boot(), valid)
+        self._observe_input(source, message.header.stamp, valid)
+
+    def _observe_input(self, source, stamp, valid):
+        clock = self.node.get_clock()
+        sim_now = clock.now().nanoseconds * 1e-9 if clock.ros_time_is_active else None
+        self.watchdog.observe(source, self._stamp(stamp), self._boot(), valid, sim_now=sim_now)
         self._supervise()
 
     def _input_reason(self):

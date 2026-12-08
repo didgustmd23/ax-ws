@@ -43,7 +43,7 @@ def test_emergency_destinations_are_registered_in_the_development_catalog(router
     fixture = ROOT / 'src/ax_fleet_manager/config/dev_live.json'
     catalog = parse_catalog(json.loads(fixture.read_text(encoding='utf-8'))['catalog'])
     zones = {item['id']: item['bounds'] for item in router.regions['regions']
-             if item['kind'] == 'waiting'}
+             if item['kind'] in ('waiting', 'workstation')}
     for location_id in router.emergency_destinations:
         entry = catalog.get(location_id)
         assert entry['active'] and entry['zone_id'] == location_id
@@ -51,6 +51,13 @@ def test_emergency_destinations_are_registered_in_the_development_catalog(router
             west, south, east, north = zones[location_id]
             for pose in entry['stop_poses'].values():
                 assert west < pose['x'] < east and south < pose['y'] < north
+    station = catalog.get('station_src')
+    other = catalog.get('station_src_b')
+    west, south, east, north = zones['station_src']
+    assert station['location_revision'] == 2
+    for role, pose in station['stop_poses'].items():
+        assert west < pose['x'] < east and south < pose['y'] < north
+        assert other['stop_poses'][role]['x'] - pose['x'] >= 2.5
     assert catalog.get('charging_station_source')['pose']['x'] == -8.2
     assert catalog.get('charging_station_destination')['pose']['x'] == 24.8
     for location_id in ('charging_station_source', 'charging_station_destination'):

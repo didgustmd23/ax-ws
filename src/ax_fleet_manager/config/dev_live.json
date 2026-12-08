@@ -6,11 +6,11 @@
     "map_revision": 3,
     "locations": {
       "station_src": {
-        "location_revision": 1, "purpose": "STATION", "zone_id": "station_src",
+        "location_revision": 2, "purpose": "STATION", "zone_id": "station_src",
         "capacity": 1, "allowed_object_classes": ["*"], "max_load_kg": 5.0, "active": true,
-        "pose": {"x": -2.2, "y": -3.8, "yaw": 0.0},
-        "stop_poses": {"MANIPULATOR": {"x": -2.2, "y": -3.0, "yaw": 0.0},
-                       "TRANSPORTER": {"x": -2.2, "y": -4.6, "yaw": 0.0}},
+        "pose": {"x": -2.7, "y": -3.8, "yaw": 0.0},
+        "stop_poses": {"MANIPULATOR": {"x": -2.7, "y": -3.0, "yaw": 0.0},
+                       "TRANSPORTER": {"x": -2.7, "y": -4.6, "yaw": 0.0}},
         "wait_location_id": "wait_src"
       },
       "station_src_b": {
@@ -99,7 +99,7 @@
     {
       "team_id": "team_dev", "task_id": "task_live_a", "object_id": "box_live_a",
       "inventory_revision": 1,
-      "source_location_id": "station_src", "source_location_revision": 1,
+      "source_location_id": "station_src", "source_location_revision": 2,
       "destination_location_id": "station_dst", "destination_location_revision": 1,
       "map_revision": 3, "root_execution_id": "root_task_live_a_rev3", "task_revision": 1,
       "schedule_revision": 0, "priority": 5,

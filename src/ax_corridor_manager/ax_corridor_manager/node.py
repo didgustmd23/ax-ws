@@ -111,6 +111,7 @@ class CorridorNode(Node):
         self.session = uuid.uuid4().hex
         self.sources = {}
         self.retired = {}
+        self.pending_observations = {}
         self.io_failed = False
         self.last_state_key = None
         self.last_state_time = float('-inf')
@@ -138,13 +139,17 @@ class CorridorNode(Node):
     def remaining(self, meta, ttl):
         # 수신했다는 사실만으로 신선한 정보는 아닙니다. 원본 시각·출처·유효성을 함께 검사합니다.
         # 역할: 입력이나 권한의 유효기한까지 남은 시간을 계산합니다.
-        now = self.get_clock().now().nanoseconds * 1e-9
-        stamp = meta.header.stamp.sec + meta.header.stamp.nanosec * 1e-9
-        age = now - stamp
-        if (not meta.valid or not meta.source_session_id or meta.revision == 0
-                or not math.isfinite(now) or now <= 0 or stamp <= 0 or not 0 <= age < ttl):
+        now = self.get_clock().now().nanoseconds
+        stamp = meta.header.stamp
+        if stamp.sec < 0 or not 0 <= stamp.nanosec < 1_000_000_000:
             return 0.0
-        return ttl - age
+        stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+        age = now - stamp_ns
+        lifetime = ttl * 1_000_000_000
+        if (not meta.valid or not meta.source_session_id or meta.revision == 0
+                or now <= 0 or stamp_ns <= 0 or not 0 <= age < lifetime):
+            return 0.0
+        return (lifetime - age) / 1_000_000_000
 
     def ordered(self, key, meta):
         # 역할: 대체된 세션과 역순 수정 번호를 걸러냅니다.
@@ -172,7 +177,29 @@ class CorridorNode(Node):
         # 역할: 통로 관측의 로봇과 출처 및 최신성을 검사해 원장에 반영합니다.
         if message.robot_id != robot:
             return
-        duration = self.remaining(message.meta, 1.0)
+        meta = message.meta
+        clock = self.get_clock()
+        stamp = meta.header.stamp
+        now_ns = clock.now().nanoseconds
+        stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+        # The observation and /clock may arrive in either order in Gazebo.
+        if (clock.ros_time_is_active and now_ns > 0 and 0 < stamp_ns - now_ns <= 100_000_000
+                and stamp.sec >= 0 and 0 <= stamp.nanosec < 1_000_000_000
+                and meta.valid and meta.schema_version == 1 and meta.source_id == 'b3_corridor_observer'
+                and meta.header.frame_id == 'map' and meta.source_session_id and meta.revision
+                and message.observations and all(row.position_valid and row.meta.valid
+                                                  for row in message.observations)):
+            queued = self.pending_observations.get(robot)
+            if queued is None or stamp_ns > queued[1]:
+                self.pending_observations[robot] = (message, stamp_ns, boottime())
+            return
+        self.pending_observations.pop(robot, None)
+        self._apply_observation(message, robot)
+        self.publish_state()
+
+    def _apply_observation(self, message, robot, maximum_lifetime=1.0):
+        """Apply matching B3 evidence with its remaining original lifetime."""
+        duration = min(self.remaining(message.meta, 1.0), maximum_lifetime)
         if self.entry_bounds and (message.meta.source_id != 'b3_corridor_observer'
                                   or message.meta.header.frame_id != 'map' or message.meta.schema_version != 1):
             duration = 0.0
@@ -191,7 +218,16 @@ class CorridorNode(Node):
             self.manager.observe(robot, states, duration, entry_sides=sides)
         except sqlite3.Error:
             self.io_failed = True
-        self.publish_state()
+
+    def _flush_observations(self):
+        """Apply queued Gazebo observations once their clock is available."""
+        now_ns, received_now = self.get_clock().now().nanoseconds, boottime()
+        for robot, (message, stamp, received) in tuple(self.pending_observations.items()):
+            left = 1.0 - (received_now - received)
+            if left <= 0 or stamp <= now_ns:
+                del self.pending_observations[robot]
+                if left > 0:
+                    self._apply_observation(message, robot, left)
 
     def on_stop(self, message, robot):
         # 정지 요청이 아니라 A4의 STOPPED와 실제 속도 한계 확인을 사용합니다.
@@ -237,6 +273,7 @@ class CorridorNode(Node):
         # 장부 오류는 허용으로 처리하지 않습니다. 장애를 고정하고 상태도 무효로 알립니다.
         # 역할: 원장 판정을 서비스 응답에 옮기고 저장 오류를 무효 상태로 고정합니다.
         try:
+            self._flush_observations()
             if self.io_failed:
                 raise sqlite3.OperationalError('ledger fault is latched')
             result = method(*arguments)
@@ -262,6 +299,7 @@ class CorridorNode(Node):
     def publish_state(self):
         # 현재 owner/grant와 영속 revision을 게시합니다. 허가 응답만으로 실제 점유를 확정하지 않습니다.
         # 역할: 통로 내용 변경 시 또는 마지막 발행 1초 뒤 상태를 게시합니다.
+        self._flush_observations()
         message = CorridorStateList()
         try:
             revision, rows = self.manager.snapshot()

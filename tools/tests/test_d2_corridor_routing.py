@@ -56,4 +56,8 @@ def test_emergency_destinations_are_registered_in_the_development_catalog(router
     for location_id in ('charging_station_source', 'charging_station_destination'):
         entry = catalog.get(location_id)
         assert entry['pose']['yaw'] == -math.pi / 2
-        assert all(pose['yaw'] == -math.pi / 2 for pose in entry['stop_poses'].values())
+        for pose in entry['stop_poses'].values():
+            assert pose['x'] == entry['pose']['x'] and pose['y'] > entry['pose']['y']
+            assert pose['yaw'] == -math.pi / 2
+            # The complete Nav2 0.10 m goal tolerance stays inside the 0.45 m pad.
+            assert math.dist((pose['x'], pose['y']), (entry['pose']['x'], entry['pose']['y'])) + .10 < .45

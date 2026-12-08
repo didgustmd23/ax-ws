@@ -61,16 +61,16 @@
         "location_revision": 1, "purpose": "STATION", "zone_id": "charging_station_source",
         "capacity": 1, "allowed_object_classes": ["*"], "max_load_kg": 5.0, "active": true,
         "pose": {"x": -8.2, "y": -6.5, "yaw": -1.5707963267948966},
-        "stop_poses": {"MANIPULATOR": {"x": -8.2, "y": -6.5, "yaw": -1.5707963267948966},
-                       "TRANSPORTER": {"x": -8.2, "y": -6.5, "yaw": -1.5707963267948966}},
+        "stop_poses": {"MANIPULATOR": {"x": -8.2, "y": -6.35, "yaw": -1.5707963267948966},
+                       "TRANSPORTER": {"x": -8.2, "y": -6.35, "yaw": -1.5707963267948966}},
         "wait_location_id": ""
       },
       "charging_station_destination": {
         "location_revision": 1, "purpose": "STATION", "zone_id": "charging_station_destination",
         "capacity": 1, "allowed_object_classes": ["*"], "max_load_kg": 5.0, "active": true,
         "pose": {"x": 24.8, "y": -6.5, "yaw": -1.5707963267948966},
-        "stop_poses": {"MANIPULATOR": {"x": 24.8, "y": -6.5, "yaw": -1.5707963267948966},
-                       "TRANSPORTER": {"x": 24.8, "y": -6.5, "yaw": -1.5707963267948966}},
+        "stop_poses": {"MANIPULATOR": {"x": 24.8, "y": -6.35, "yaw": -1.5707963267948966},
+                       "TRANSPORTER": {"x": 24.8, "y": -6.35, "yaw": -1.5707963267948966}},
         "wait_location_id": ""
       },
       "recovery_wait_src": {

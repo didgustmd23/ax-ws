@@ -1,4 +1,5 @@
 """Exercise normal D3 service handling with directional TF, B3 and D2 inputs."""
+from copy import deepcopy
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -44,6 +45,73 @@ def test_frozen_clock_and_duplicate_state_do_not_extend_a_grant():
         evidence.receive(sample)
         wall.return_value = 53.0
         assert evidence.current() is None
+
+
+def test_future_state_waits_for_clock_without_discarding_fresh_authority():
+    now = Time(seconds=20)
+    node = SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: now))
+    evidence = Evidence(node, 'd3_corridor_manager', ttl=3.0)
+    accepted = CorridorStateList()
+    accepted.meta.source_id = 'd3_corridor_manager'
+    accepted.meta.source_session_id = 'current'
+    accepted.meta.schema_version = 1
+    accepted.meta.revision = 1
+    accepted.meta.valid = True
+    accepted.meta.header.stamp = now.to_msg()
+    future = deepcopy(accepted)
+    future.meta.revision = 2
+    future.meta.header.stamp = Time(seconds=20, nanoseconds=25_000_000).to_msg()
+    with patch('ax_corridor_manager.crossing.boottime', return_value=50.0) as wall:
+        evidence.receive(accepted)
+        wall.return_value = 50.1
+        evidence.receive(future)
+        assert evidence.current() is accepted
+        now = Time(seconds=20, nanoseconds=25_000_000)
+        assert evidence.current() is future
+        later = deepcopy(future)
+        later.meta.revision = 3
+        later.meta.header.stamp = Time(seconds=21).to_msg()
+        wall.return_value = 50.2
+        evidence.receive(later)
+        wall.return_value = 53.11
+        assert evidence.current() is None
+        now = Time(seconds=21)
+        assert evidence.current() is later
+        invalid = deepcopy(later)
+        invalid.meta.valid = False
+        evidence.receive(invalid)
+        assert evidence.current() is None
+        wall.return_value = 53.2
+        repeat_stamp = deepcopy(later)
+        repeat_stamp.meta.revision = 4
+        evidence.receive(repeat_stamp)
+        wall.return_value = 53.21
+        assert evidence.current() is None
+
+
+def test_new_session_cannot_keep_the_previous_sessions_authority():
+    now = Time(seconds=20)
+    node = SimpleNamespace(get_clock=lambda: SimpleNamespace(now=lambda: now))
+    evidence = Evidence(node, 'd3_corridor_manager', ttl=3.0)
+    accepted = CorridorStateList()
+    accepted.meta.source_id = 'd3_corridor_manager'
+    accepted.meta.source_session_id = 'old'
+    accepted.meta.schema_version = 1
+    accepted.meta.revision = 1
+    accepted.meta.valid = True
+    accepted.meta.header.stamp = now.to_msg()
+    restarted = deepcopy(accepted)
+    restarted.meta.source_session_id = 'new'
+    restarted.meta.header.stamp = Time(seconds=20, nanoseconds=25_000_000).to_msg()
+    evidence.receive(accepted)
+    assert evidence.current() is accepted
+    evidence.receive(restarted)
+    delayed = deepcopy(accepted)
+    delayed.meta.revision = 2
+    evidence.receive(delayed)
+    assert evidence.current() is None
+    now = Time(seconds=20, nanoseconds=25_000_000)
+    assert evidence.current() is restarted
 
 
 def test_look_up_current_pose_when_latest_transform_is_future_dated():

@@ -28,6 +28,8 @@ class Evidence:
         self.cursor = None
         self.retired = set()
         self.sample = None
+        self.sample_received = None
+        self.pending = None
 
     def fresh(self, meta):
         """Check provenance and sender time before accepting an observation."""
@@ -41,24 +43,52 @@ class Evidence:
         meta = message.meta
         if meta.source_id != self.source or meta.source_session_id in self.retired:
             return
-        if not self.fresh(meta):
-            self.sample = None
-            return
         cursor = meta.source_session_id, meta.revision, stamp_ns(meta)
-        if self.cursor and cursor[0] == self.cursor[0]:
-            if cursor[1] < self.cursor[1] or cursor[2] <= self.cursor[2]:
+        if not meta.valid or meta.schema_version != 1 or not cursor[0] or not cursor[1] or not cursor[2]:
+            self.sample = None
+            self.pending = None
+            return
+        if self.pending:
+            queued = self.pending[2]
+            if cursor[0] == queued[0] and (
+                cursor == queued or cursor[1] < queued[1] or cursor[2] < queued[2]
+            ):
                 return
-        elif self.cursor:
+        if self.cursor and cursor[0] == self.cursor[0]:
+            if cursor == self.cursor or cursor[1] < self.cursor[1] or cursor[2] < self.cursor[2]:
+                return
+        received = boottime()
+        if cursor[2] > self.node.get_clock().now().nanoseconds:
+            # Another node can see the next /clock tick before this executor does.
+            # Wait for that tick and keep only the independently fresh accepted sample.
+            if self.cursor and cursor[0] != self.cursor[0]:
+                self.retired.add(self.cursor[0])
+                self.sample = None
+            self.pending = message, received, cursor
+            return
+        self._accept(message, received, cursor)
+
+    def _accept(self, message, received, cursor):
+        self.pending = None
+        if self.cursor and cursor[0] != self.cursor[0]:
             self.retired.add(self.cursor[0])
+        elif self.cursor and cursor[2] == self.cursor[2]:
+            received = self.sample_received
         self.cursor = cursor
-        self.sample = message, boottime()
+        self.sample = message
+        self.sample_received = received
 
     def current(self):
         """Return a sample only while both freshness limits still hold."""
+        if self.pending:
+            message, received, cursor = self.pending
+            if boottime() - received >= self.ttl:
+                self.pending = None
+            elif cursor[2] <= self.node.get_clock().now().nanoseconds:
+                self._accept(message, received, cursor)
         if self.sample:
-            message, received = self.sample
-            if boottime() - received < self.ttl and self.fresh(message.meta):
-                return message
+            if boottime() - self.sample_received < self.ttl and self.fresh(self.sample.meta):
+                return self.sample
         return None
 
 

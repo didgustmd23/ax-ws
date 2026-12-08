@@ -59,5 +59,6 @@ Thumbs.db
 
 # C1 local Python environment, training images/labels and learned weights.
 /.venv-vision/
+/.venv-vision-cuda/
 /vision_data/
 /vision_models/

@@ -46,6 +46,15 @@ B1 노드와 센서 브리지는 큰 영상·점군 누락을 막기 위해 `ax_
 B1은 처리 점군을 구독하는 노드가 있을 때 RGB-D 영상에서 점군을 계산한다.
 컬러·깊이 영상과 CameraInfo 동기화, 깊이 유효성 진단은 점군 구독 여부와 관계없이 수행한다.
 
+Gazebo를 `AX_SIM_LAZY_CAMERAS=true`로 실행하고 B1에 `lazy_rgb:=true`를 지정하면,
+단독 RGB의 `processed/image_raw` 구독이 있을 때만 원본 영상을 연결한다.
+RGB-D 동기화와 깊이 진단은 계속 실행한다.
+
+팔 RGB-D는 `lazy_arm_rgbd:=true`로 요청 기반 처리를 선택할 수 있다.
+팔 카메라의 처리 컬러 영상, 깊이, 카메라 보정 또는 점군에 구독자가 생기면
+세 가지 원본 입력을 함께 연결한다. Gazebo의 카메라 중계도 요청 기반이어야
+구독이 없는 동안 렌더링 부하를 줄일 수 있다.
+
 ### W5 C1 RGB-D 연결
 
 ROS 설치 환경과 YOLO 실행 환경을 불러온 뒤 같은 ROS 도메인에서 B1과 아래 C1 런치를 실행한다.
@@ -57,6 +66,10 @@ ros2 launch ax_perception c1_detection.launch.py robot_id:=robot_2 camera:=front
 
 C1 RGB-D 런치의 기본 신뢰도 기준은 `0.60`이다. 비교 시험에서 이전 기준을 쓰려면
 런치에 `confidence:=0.25`를 넘긴다.
+
+CUDA 추론을 비교할 때는 `bash tools/setup_vision.sh cuda`로 별도 환경을 만든다.
+ROS 환경을 불러온 뒤 `.venv-vision-cuda/bin/activate`를 source하고, C1 런치에
+`device:=cuda:0`을 넘긴다. 기본 실행 장치는 `cpu`다.
 
 C2의 `camera`·`camera_frame`을 같은 카메라로 맞추고 `detection_topic:=perception/detections`를
 설정한다. 검출은 B1 컬러 영상의 원본 stamp와 optical frame을 유지한다. 클래스 검출은 작업의

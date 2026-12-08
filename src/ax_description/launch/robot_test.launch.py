@@ -72,6 +72,7 @@ WORLD_SPAWN_POSITIONS = {name: [tuple(xy) for xy in entry['spawn_positions']]
                          for name, entry in WORLD_CATALOG['worlds'].items()}
 # 큰 영상·점군 발행 노드에 줄 Fast DDS 프로필(config/fastdds_large_data.xml 주석 참고).
 DDS_PROFILE_ENV = 'FASTRTPS_DEFAULT_PROFILES_FILE'
+GZ_SDF_NAMESPACE = 'https://gazebosim.org'
 
 
 # 큰 메시지 발행 노드의 추가 환경을 만든다. 사용자가 프로필을 이미 지정했거나 파일이 없으면 비워 둔다.
@@ -85,18 +86,62 @@ def large_data_env(package_share):
     return {DDS_PROFILE_ENV: str(profile)}
 
 
-def performance_world(world, runtime_path):
-    """Keep the installed world intact when running the 2 ms development profile."""
+def performance_world(world, runtime_path, *, step_ms=2, profile=None, serial_postupdates=False):
+    """Write Gazebo overrides to a private copy of the installed world."""
     tree = ET.parse(world)
+    if serial_postupdates:
+        ET.register_namespace('gz', GZ_SDF_NAMESPACE)
+        world_element = tree.find('./world')
+        tag = f'{{{GZ_SDF_NAMESPACE}}}policies'
+        policies = world_element.find(tag)
+        if policies is None:
+            policies = ET.SubElement(world_element, tag)
+        postupdates = policies.find('parallel_postupdates')
+        if postupdates is None:
+            postupdates = ET.SubElement(policies, 'parallel_postupdates')
+        postupdates.text = 'false'
+
+    physics = tree.find('./world/physics')
     step = tree.find('./world/physics/max_step_size')
     rate = tree.find('./world/physics/real_time_update_rate')
     if step is None or rate is None or step.text != '0.001' or rate.text != '1000':
-        raise ValueError('The 2 ms profile requires a 1 ms, 1000 Hz warehouse world')
-    step.text = '0.002'
-    rate.text = '500'
+        raise ValueError('Development physics profiles require a 1 ms, 1000 Hz warehouse world')
+    step.text = f'{step_ms / 1000:g}'
+    rate.text = f'{1000 / step_ms:g}'
+    if profile:
+        if 'real_time_factor' in profile:
+            physics.find('real_time_factor').text = str(profile['real_time_factor'])
+        dart = physics.find('dart')
+        if dart is None:
+            dart = ET.SubElement(physics, 'dart')
+        detector = dart.find('collision_detector')
+        if detector is None:
+            detector = ET.SubElement(dart, 'collision_detector')
+        detector.text = profile['collision_detector']
+        solver = dart.find('solver')
+        if solver is None:
+            solver = ET.SubElement(dart, 'solver')
+        solver_type = solver.find('solver_type')
+        if solver_type is None:
+            solver_type = ET.SubElement(solver, 'solver_type')
+        solver_type.text = profile['solver_type']
     target = runtime_path / world.name
     tree.write(target, encoding='utf-8', xml_declaration=True)
     return target
+
+
+def add_battery_pose_publisher(robot_description, topic, rate_hz):
+    root = ET.fromstring(robot_description)
+    plugin = ET.SubElement(ET.SubElement(root, 'gazebo'), 'plugin', {
+        'filename': 'gz-sim-pose-publisher-system',
+        'name': 'gz::sim::systems::PosePublisher',
+    })
+    ET.SubElement(plugin, 'topic').text = topic
+    ET.SubElement(plugin, 'publish_link_pose').text = 'false'
+    ET.SubElement(plugin, 'publish_model_pose').text = 'true'
+    ET.SubElement(plugin, 'use_pose_vector_msg').text = 'true'
+    ET.SubElement(plugin, 'update_frequency').text = str(rate_hz)
+    return ET.tostring(root, encoding='unicode')
 
 
 # 실행 인자를 평가해 월드·모델·센서 브리지를 구성한다. 제어기 spawner는 만들지 않는다(ax_control 담당).
@@ -108,16 +153,25 @@ def setup(context):
     gui = LaunchConfiguration('gui').perform(context).lower() == 'true'
     controller_config_dir = LaunchConfiguration('controller_config_dir').perform(context)
     control = bool(controller_config_dir)
-    if control and not Path(controller_config_dir, COMMON_CONTROLLER_FILE).is_file():
+    common_controllers = Path(controller_config_dir) / COMMON_CONTROLLER_FILE
+    if control and not common_controllers.is_file():
         raise ValueError('controller_config_dir must contain ' + COMMON_CONTROLLER_FILE)
     tool_attach = LaunchConfiguration('tool_attach').perform(context).lower() == 'true'
     sensors_enabled = LaunchConfiguration('sensors').perform(context).lower() == 'true'
-    lazy_cameras = os.environ.get('AX_SIM_LAZY_CAMERAS', 'false').lower()
+    low_load = os.environ.get('AX_SIM_LOW_LOAD_PROFILE', 'false').lower()
+    profile_files = {'true': 'low_load_profile.yaml', 'standby': 'rtf1_standby_profile.yaml'}
+    profile = {}
+    if low_load != 'false':
+        if low_load not in profile_files:
+            raise ValueError('AX_SIM_LOW_LOAD_PROFILE must be false, true or standby')
+        profile_path = package_share / 'config' / profile_files[low_load]
+        profile = yaml.safe_load(profile_path.read_text(encoding='utf-8'))
+    lazy_cameras = 'true' if profile else os.environ.get('AX_SIM_LAZY_CAMERAS', 'false').lower()
     if lazy_cameras not in ('true', 'false'):
         raise ValueError('AX_SIM_LAZY_CAMERAS must be true or false')
-    camera_rate = float(os.environ.get('AX_SIM_CAMERA_RATE_HZ', '15'))
-    lidar_rate = float(os.environ.get('AX_SIM_LIDAR_RATE_HZ', '10'))
-    camera_width = os.environ.get('AX_SIM_CAMERA_WIDTH', '640')
+    camera_rate = float(profile.get('camera_rate_hz', os.environ.get('AX_SIM_CAMERA_RATE_HZ', '15')))
+    lidar_rate = float(profile.get('lidar_rate_hz', os.environ.get('AX_SIM_LIDAR_RATE_HZ', '10')))
+    camera_width = str(profile.get('camera_width', os.environ.get('AX_SIM_CAMERA_WIDTH', '640')))
     if camera_width not in ('320', '640'):
         raise ValueError('AX_SIM_CAMERA_WIDTH must be 320 or 640')
     wheel_slip_override = os.environ.get('AX_SIM_WHEEL_SLIP1')
@@ -140,6 +194,11 @@ def setup(context):
     # Fresh per-run files prevent concurrent launch instances overwriting configurations.
     runtime = tempfile.TemporaryDirectory(prefix='ax-w1-')
     runtime_path = Path(runtime.name)
+    if control and 'controller_rate_hz' in profile:
+        controllers = yaml.safe_load(common_controllers.read_text(encoding='utf-8'))
+        controllers['/**/controller_manager']['ros__parameters']['update_rate'] = profile['controller_rate_hz']
+        common_controllers = runtime_path / COMMON_CONTROLLER_FILE
+        common_controllers.write_text(yaml.safe_dump(controllers, sort_keys=False), encoding='utf-8')
     selected_world = LaunchConfiguration('world').perform(context)
     resources = os.pathsep.join([str(package_share.parent), str(Path(get_package_share_directory('robotiq_description')).parent),
                                  str(Path(get_package_share_directory('epick_description')).parent),
@@ -152,12 +211,18 @@ def setup(context):
     if not world.is_file():
         raise ValueError('Selected world is not installed; rebuild ax_description: ' + str(world))
     physics_step_ms = os.environ.get('AX_SIM_PHYSICS_STEP_MS', '1')
-    if physics_step_ms not in ('1', '2'):
+    if not profile and physics_step_ms not in ('1', '2'):
         raise ValueError('AX_SIM_PHYSICS_STEP_MS must be 1 or 2')
-    if physics_step_ms == '2':
+    serial_postupdates = os.environ.get('AX_SIM_SERIAL_POSTUPDATES', 'false').lower()
+    if serial_postupdates not in ('true', 'false'):
+        raise ValueError('AX_SIM_SERIAL_POSTUPDATES must be true or false')
+    serial_postupdates = serial_postupdates == 'true'
+    if profile or physics_step_ms == '2' or serial_postupdates:
         if test_fixture_world:
-            raise ValueError('The 2 ms profile applies only to a catalog warehouse world')
-        world = performance_world(world, runtime_path)
+            raise ValueError('Gazebo performance overrides apply only to catalog warehouse worlds')
+        step_ms = profile['physics_step_ms'] if profile else int(physics_step_ms)
+        world = performance_world(world, runtime_path, step_ms=step_ms, profile=profile,
+                                  serial_postupdates=serial_postupdates)
     actions.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(str(
         Path(get_package_share_directory('ros_gz_sim')) / 'launch' / 'gz_sim.launch.py')),
         launch_arguments={'gz_args': ('-r ' if gui else '-r -s --headless-rendering ') + shlex.quote(str(world)),
@@ -204,13 +269,18 @@ def setup(context):
             'wheel_slip1': format(wheel_slip, 'g'),
             'ros_namespace': robot_namespace,
             'ros2_control_params': str(Path(controller_config_dir, CONTROLLER_FILES[model_filename])) if control else '',
-            'ros2_control_common_params': str(Path(controller_config_dir, COMMON_CONTROLLER_FILE)) if control else ''}
+            'ros2_control_common_params': str(common_controllers) if control else ''}
         if manipulator:
             model_mappings.update({'gripper_model': tool, 'test_payload_mass': test_payload_mass,
                                    'speed_wheel_slip': ax1_speed_wheel_slip,
                                    'tool_attach': 'true' if tool_attach else 'false'})
         robot_description = xacro.process_file(str(package_share / 'urdf' / model_filename),
                                                mappings=model_mappings).toxml()
+        pose_topic = ''
+        if profile and station_xy:
+            pose_topic = f'{robot_namespace}/sim/battery_pose'
+            robot_description = add_battery_pose_publisher(
+                robot_description, pose_topic, profile['battery_pose_hz'])
         actions.append(Node(package='robot_state_publisher', executable='robot_state_publisher',
             namespace=robot_namespace, parameters=[{'robot_description': robot_description, 'use_sim_time': True,
                                       'frame_prefix': robot_id + '/'}],
@@ -225,7 +295,7 @@ def setup(context):
             actions.append(Node(package='ax_description', executable='sim_battery.py',
                 namespace=robot_namespace, parameters=[{'use_sim_time': True,
                     'robot_id': robot_id, 'world_name': world_name,
-                    'station_xy': station_xy}], output='screen'))
+                    'station_xy': station_xy, 'pose_topic': pose_topic}], output='screen'))
         if sensors_enabled:
             all_bridges.extend(bridges(robot_id, manipulator, tool, lazy_cameras=lazy_cameras == 'true'))
         if manipulator and sensors_enabled and tool in ('epick', 'suction'):

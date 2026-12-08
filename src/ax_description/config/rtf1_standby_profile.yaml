@@ -1,0 +1,10 @@
+# Four-robot development profile for WSL2.
+camera_width: 320
+camera_rate_hz: 3.0
+lidar_rate_hz: 10.0
+physics_step_ms: 25
+controller_rate_hz: 40
+real_time_factor: 0.0
+collision_detector: bullet
+solver_type: pgs
+battery_pose_hz: 60

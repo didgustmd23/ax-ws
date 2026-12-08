@@ -56,48 +56,66 @@ class ClockMonitor:
         self.max_rtf = max_rtf
         self._previous: Optional[tuple[float, float]] = None
         self._window_start: Optional[tuple[float, float]] = None
+        self._last_progress_wall: Optional[float] = None
+        self._verdict = ClockVerdict(TimeState.UNKNOWN, reason="CLOCK_WARMUP")
+
+    def check(self, wall_time: float) -> ClockVerdict:
+        """새 /clock 메시지가 없어도 벽시계로 진행 정체를 확인한다."""
+        if self._last_progress_wall is None:
+            self._last_progress_wall = wall_time
+        elif (self._verdict.state is not TimeState.PAUSED
+              and wall_time - self._last_progress_wall >= self.pause_s):
+            self._verdict = ClockVerdict(TimeState.PAUSED, reason="CLOCK_PAUSED")
+        return self._verdict
+
+    def _start_window(self, sample: tuple[float, float], verdict: ClockVerdict) -> ClockVerdict:
+        self._previous = self._window_start = sample
+        self._last_progress_wall = sample[1]
+        self._verdict = verdict
+        return verdict
 
     def observe(self, sim_time: float, wall_time: float) -> ClockVerdict:
         """새 시계 표본을 검사하고 현재 TimeValidity 상태를 반환한다."""
-        if not math.isfinite(sim_time) or not math.isfinite(wall_time) or sim_time <= 0:
-            return ClockVerdict(TimeState.UNKNOWN, reason="CLOCK_INVALID")
+        valid_wall = math.isfinite(wall_time)
+        if not math.isfinite(sim_time) or not valid_wall or sim_time <= 0:
+            self._previous = self._window_start = None
+            self._verdict = ClockVerdict(TimeState.UNKNOWN, reason="CLOCK_INVALID")
+            if valid_wall:
+                return self.check(wall_time)
+            self._last_progress_wall = None
+            return self._verdict
 
         current = (sim_time, wall_time)
-        if self._previous is not None and sim_time < self._previous[0]:
-            self._previous = current
-            self._window_start = current
-            return ClockVerdict(TimeState.REVERSED, reason="CLOCK_REVERSED")
-
         if self._previous is None:
-            self._previous = current
-            self._window_start = current
-            return ClockVerdict(TimeState.UNKNOWN, reason="CLOCK_WARMUP")
+            return self._start_window(current, ClockVerdict(TimeState.UNKNOWN, reason="CLOCK_WARMUP"))
+        previous_sim, previous_wall = self._previous
+        if wall_time < previous_wall:
+            return self._start_window(current, ClockVerdict(TimeState.UNKNOWN, reason="WALL_CLOCK_REVERSED"))
+        if sim_time < previous_sim:
+            return self._start_window(current, ClockVerdict(TimeState.REVERSED, reason="CLOCK_REVERSED"))
+
+        if self.check(wall_time).state is TimeState.PAUSED:
+            if sim_time > previous_sim:
+                return self._start_window(current, ClockVerdict(TimeState.UNKNOWN, reason="CLOCK_WARMUP"))
+            return self._verdict
+        if sim_time > previous_sim:
+            self._last_progress_wall = wall_time
+        self._previous = current
 
         assert self._window_start is not None
-        wall_delta = wall_time - self._previous[1]
-        sim_delta = sim_time - self._previous[0]
-        if wall_delta < 0:
-            return ClockVerdict(TimeState.UNKNOWN, reason="WALL_CLOCK_REVERSED")
-
         window_wall = wall_time - self._window_start[1]
-        window_sim = sim_time - self._window_start[0]
-        # 표본 간 간격이 짧아도 전체 관찰 창에서 sim 시간이 전혀 늘지
-        # 않았다면 PAUSED이다. 그래야 0.1초 주기 callback이 3초 정지를
-        # 누적해서 감지할 수 있다.
-        if window_wall >= self.pause_s and window_sim <= 0:
-            self._previous = current
-            return ClockVerdict(TimeState.PAUSED, 0.0, "CLOCK_PAUSED")
-
         if window_wall < self.window_s:
-            self._previous = current
-            return ClockVerdict(TimeState.UNKNOWN, reason="CLOCK_WINDOW_WARMUP")
+            if self._verdict.reason == "CLOCK_WARMUP":
+                self._verdict = ClockVerdict(TimeState.UNKNOWN, reason="CLOCK_WINDOW_WARMUP")
+            return self._verdict
 
-        measured = window_sim / window_wall if window_wall > 0 else 0.0
-        self._previous = current
+        measured = (sim_time - self._window_start[0]) / window_wall if window_wall > 0 else 0.0
         self._window_start = current
         if not math.isfinite(measured) or not self.min_rtf <= measured <= self.max_rtf:
-            return ClockVerdict(TimeState.RTF_OUT_OF_RANGE, measured, "RTF_OUT_OF_RANGE")
-        return ClockVerdict(TimeState.RUNNING, measured, "CLOCK_RUNNING")
+            self._verdict = ClockVerdict(TimeState.RTF_OUT_OF_RANGE, measured, "RTF_OUT_OF_RANGE")
+        else:
+            self._verdict = ClockVerdict(TimeState.RUNNING, measured, "CLOCK_RUNNING")
+        return self._verdict
 
 
 @dataclass
@@ -299,7 +317,7 @@ class SafetySupervisorRules:
             blockers.append("NOT_STOPPED")
         if self.time_verdict.state is not TimeState.RUNNING:
             blockers.append("TIME_INVALID")
-        if not root_cause_resolved:
+        if not root_cause_resolved or not self._safety_valid:
             blockers.append("CAUSE_ACTIVE")
         if self._local_task_active:
             blockers.append("CAUSE_ACTIVE")
@@ -309,6 +327,8 @@ class SafetySupervisorRules:
                     blockers.append("FAULT_LOCK")
                 else:
                     blockers.append("PEER_STATE_STALE" if name != "actuation_state" else "SENSOR_STALE")
+        if "FAULT_LOCK" not in blockers and self.missing_required_components(now):
+            blockers.append("FAULT_LOCK")
         if blockers:
             self.state = SupervisorState.FAULT_LATCHED
             return False, blockers[0], blockers

@@ -20,6 +20,7 @@ from ax_environment.regions import HEADING_TOLERANCE_RAD, load_regions, observe_
 from ax_interfaces.msg import CorridorObservation, CorridorObservationList, LocalizationHealth, StateMeta
 import rclpy
 from rclpy.clock import Clock, ClockType
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
@@ -101,7 +102,10 @@ class CorridorObserver(Node):
         default_share = share_dir('ax_environment') or Path('.')
         path = Path(regions_file) if regions_file else default_share / 'config/ax_warehouse_regions.json'
         try:
-            self.catalog = load_regions(path)
+            catalog = load_regions(path)
+            if catalog.get('simulation_only', False) and not self.get_parameter('use_sim_time').value:
+                raise ValueError('Gazebo 전용 영역은 시뮬레이션 시계가 필요합니다.')
+            self.catalog = catalog
         except (OSError, ValueError) as error:
             self.catalog_error = f'{type(error).__name__}: {error}'
         self.corridor_ids = [r['id'] for r in (self.catalog or {}).get('regions', []) if r['kind'] == 'corridor']
@@ -314,7 +318,7 @@ def main(args=None):
 
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         node.destroy_node()

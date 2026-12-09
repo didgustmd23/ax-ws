@@ -22,7 +22,7 @@ from ax_interfaces.msg import (
 )
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
 from lifecycle_msgs.srv import GetState
-from nav_msgs.msg import Odometry
+from nav_msgs.msg import OccupancyGrid, Odometry
 from nav2_msgs.action import ComputePathToPose
 from nav2_msgs.srv import ManageLifecycleNodes
 from rclpy.action import ActionClient
@@ -56,7 +56,7 @@ def stop_group(process):
 def verify(output, domain, outage, report, stack, *, four_robots=False, all_nav2=False,
            navigation_only=False, measure_idle_d2=False, waiting_fixture=None, dds_profile=None,
            benchmark_only=False, measure_stages=False, benchmark_seconds=60, waiting_map=None,
-           lazy_arm_rgbd=False):
+           lazy_arm_rgbd=False, waiting_plan_only=False, waiting_robot='robot_2'):
     launch_files = {
         'ax_control': 'simulation.launch.py',
         'ax_perception': 'sensors.launch.py',
@@ -118,11 +118,12 @@ def verify(output, domain, outage, report, stack, *, four_robots=False, all_nav2
         stack.callback(stop_group, process)
         return process
 
-    robot = 'robot_2'
+    robot = waiting_robot
     robot_ids = 'robot_1,robot_2,robot_3,robot_4' if four_robots else robot
     odom_robots = set(robot_ids.split(','))
     ros_base = '/ax/' + robot
-    role = Path(get_package_share_directory('ax_safety')) / 'config/stop_evidence_ax2.yaml'
+    stop_evidence = 'stop_evidence_ax1.yaml' if robot == 'robot_1' else 'stop_evidence_ax2.yaml'
+    role = Path(get_package_share_directory('ax_safety')) / 'config' / stop_evidence
     warehouse = ROOT / 'src/ax_localization/maps/ax_warehouse/map.yaml'
     if waiting_map is not None:
         baseline = yaml.safe_load(warehouse.read_text(encoding='utf-8'))
@@ -250,8 +251,9 @@ def verify(output, domain, outage, report, stack, *, four_robots=False, all_nav2
     measure_stage('with_b1')
     navigation_ids = robot_ids if all_nav2 else robot
     # Planned world spawn positions expressed in the warehouse map frame.
-    poses = ('robot_1=-3.2,-2.4,0;robot_2=0,0,0;robot_3=-10.2,-2.4,0;robot_4=-6.2,-2.4,0'
-             if all_nav2 else 'robot_2=0,0,0')
+    spawn_poses = {'robot_1': '-3.2,-2.4,0', 'robot_2': '0,0,0',
+                   'robot_3': '-10.2,-2.4,0', 'robot_4': '-6.2,-2.4,0'}
+    poses = ';'.join(f'{name}={spawn_poses[name]}' for name in navigation_ids.split(','))
     map_odom_received = set()
     def observe_localization_tf(message):
         for transform in message.transforms:
@@ -321,7 +323,7 @@ def verify(output, domain, outage, report, stack, *, four_robots=False, all_nav2
         raise RuntimeError('Nav2 startup failed')
     report['nav2_started'] = [robot]
     if all_nav2:
-        for peer in ('robot_1', 'robot_3', 'robot_4'):
+        for peer in (name for name in navigation_ids.split(',') if name != robot):
             launch('ax_navigation', 'navigation.launch.py', 'robot_ids:=' + peer,
                    label='ax_navigation_' + peer)
             manager_prefix = f'/ax/{peer}/lifecycle_manager_navigation'
@@ -360,29 +362,38 @@ def verify(output, domain, outage, report, stack, *, four_robots=False, all_nav2
                                      duration=benchmark_seconds if benchmark_only else 20)
         if benchmark_only:
             return
-    lock_ready = fresh_locked if four_robots else fresh_stopped
+    observe_drive_lock = four_robots or waiting_plan_only
+    lock_ready = fresh_locked if observe_drive_lock else fresh_stopped
     wait('real_nav2_and_disabled_gate_ready', lambda: adapter.client.server_is_ready()
          and not adapter._input_reason() and lock_ready())
-    gate = lock_observation[0] if four_robots else adapter.actuation[0]
+    gate = lock_observation[0] if observe_drive_lock else adapter.actuation[0]
     report['gate_block_reasons'] = list(gate.block_reasons)
     report['a4_stopped_before_goal'] = fresh_stopped()
     execution_id = 'w4-gazebo-loss'
     request = dict(execution_id=execution_id, assignment_id='isolated-gazebo-fixture',
                    assignment_generation=1)
     if waiting_fixture is not None:
-        location, regions, args = fixture_wait(waiting_fixture, report)
+        location, regions, args = fixture_wait(waiting_fixture, robot, report)
         if not regions['approved']:
             try:
-                adapter.submit_waiting(location, regions=regions, **args, **request)
+                if waiting_plan_only:
+                    waiting_goal(location, regions=regions, **args)
+                else:
+                    adapter.submit_waiting(location, regions=regions, **args, **request)
             except ValueError as error:
                 if 'Approved B3' not in str(error) or adapter.get_execution(execution_id) is not None:
                     raise
-                report['waiting_fixture']['unapproved_dispatch_rejected'] = True
+                check = 'unapproved_wait_rejected' if waiting_plan_only else 'unapproved_dispatch_rejected'
+                report['waiting_fixture'][check] = True
             else:
                 raise RuntimeError('An unapproved wait was dispatched')
         test_regions = regions | {'approved': True}
         x, y, yaw = waiting_goal(location, regions=test_regions, **args)
-        check_wait_plan(node, ros_base, x, y, wait, report)
+        check_wait_plan(node, ros_base, x, y, wait, report, location.stop_poses[0].position_tolerance_m)
+        if waiting_plan_only:
+            wait('a4_drive_locked_after_plan', fresh_locked)
+            report['drive_allowed_seen'] = drive_permission_seen
+            return
         row = dispatch_wait_through_d2(node, wait, adapter, location, regions, args, request)
         report['waiting_fixture']['d2_inventory_dispatch'] = True
     else:
@@ -454,15 +465,18 @@ def verify(output, domain, outage, report, stack, *, four_robots=False, all_nav2
                   unapproved_retry_blocked=True)
 
 
-def fixture_wait(location_id, report):
+def fixture_wait(location_id, robot, report):
     regions = json.loads((ROOT / 'src/ax_environment/config/ax_warehouse_regions.json')
                          .read_text(encoding='utf-8'))
     map_info = yaml.safe_load((ROOT / 'src/ax_localization/maps/ax_warehouse/map_info.yaml')
                               .read_text(encoding='utf-8'))
     mobility = yaml.safe_load((ROOT / 'src/ax_description/config/a1_validation.yaml')
                               .read_text(encoding='utf-8'))['mobility']
-    x, y = {'wait_src': (-1.2, 1.5), 'wait_dst': (14.3, 3.5)}[location_id]
-    stop = RobotStopPose(robot_role='TRANSPORTER', position_tolerance_m=.1, yaw_tolerance_rad=.1)
+    x, y = {'wait_src': (-1.05, 1.5), 'wait_dst': (14.3, 3.5)}[location_id]
+    role = 'MANIPULATOR' if robot == 'robot_1' else 'TRANSPORTER'
+    if location_id == 'wait_dst' and role == 'MANIPULATOR':
+        x -= .025  # AX1's wider footprint needs the documented offset at the destination.
+    stop = RobotStopPose(robot_role=role, position_tolerance_m=.1, yaw_tolerance_rad=.1)
     stop.pose.header.frame_id = 'map'
     stop.pose.pose.position.x, stop.pose.pose.position.y = x, y
     stop.pose.pose.orientation.w = 1.
@@ -470,9 +484,9 @@ def fixture_wait(location_id, report):
     location = RegisteredLocation(location_id=location_id, location_revision=1,
                                   map_revision=revision, purpose='WAIT',
                                   state=RegisteredLocation.AVAILABLE, stop_poses=[stop])
-    args = dict(map_revision=revision, location_revision=1, role='TRANSPORTER',
-                footprint=mobility['robot_2']['footprint_xy_m'])
-    report['waiting_fixture'] = dict(location_id=location_id, map_revision=revision, pose=(x, y, 0.),
+    args = dict(map_revision=revision, location_revision=1, role=role, footprint=mobility[robot]['footprint_xy_m'])
+    report['waiting_fixture'] = dict(location_id=location_id, robot_id=robot, robot_role=role,
+                                     map_revision=revision, pose=(x, y, 0.),
                                      b3_approved=regions['approved'], drive_locked=True)
     return location, regions, args
 
@@ -484,12 +498,16 @@ def dispatch_wait_through_d2(node, wait, adapter, location, regions, args, reque
     from ax_fleet_manager.ports import PortError
 
     clock = node.get_clock().now
-    mobility = {adapter.robot: {'footprint_xy_m': args['footprint']}}
+    manipulator = args['role'] == 'MANIPULATOR'
+    mobility_model = 'robot_1' if manipulator else 'robot_2'
+    mobility = {mobility_model: {'footprint_xy_m': args['footprint']}}
     raw_catalog = catalog_dict({location.location_id: 'WAIT'},
                                map_revision=location.map_revision,
                                revision=location.location_revision)
     catalog = parse_catalog(raw_catalog)
-    intent = SimpleNamespace(robot_id=adapter.robot, step_key='src_nav_transporter',
+    side = 'src' if location.location_id == 'wait_src' else 'dst'
+    role = 'manipulator' if manipulator else 'transporter'
+    intent = SimpleNamespace(robot_id=adapter.robot, step_key=f'{side}_nav_{role}',
                              args=dict(location_id=location.location_id,
                                        map_revision=location.map_revision,
                                        location_revision=location.location_revision),
@@ -532,31 +550,42 @@ def dispatch_wait_through_d2(node, wait, adapter, location, regions, args, reque
         node.destroy_publisher(publisher)
 
 
-def check_wait_plan(node, ros_base, x, y, wait, report):
+def check_wait_plan(node, ros_base, x, y, wait, report, position_tolerance):
     """Ask the active planner for a path without instructing the robot to move."""
+    wait_for_static_costmap(node, ros_base, wait)
     client = ActionClient(node, ComputePathToPose, ros_base + '/compute_path_to_pose')
     try:
         wait('wait_planner_ready', client.server_is_ready)
-        goal = ComputePathToPose.Goal(planner_id='GridBased')
+        goal = ComputePathToPose.Goal()
         goal.goal.header.frame_id = 'map'
-        goal.goal.header.stamp = node.get_clock().now().to_msg()
         goal.goal.pose.position.x, goal.goal.pose.position.y = x, y
         goal.goal.pose.orientation.w = 1.
-        request = client.send_goal_async(goal)
-        wait('wait_plan_accepted', request.done)
-        handle = request.result()
-        if not handle.accepted:
-            raise RuntimeError('The planner rejected the waiting goal')
-        future = handle.get_result_async()
-        wait('wait_plan_result', future.done)
-        result = future.result()
-        path = result.result.path.poses
+        attempts = report['waiting_fixture']['planner_attempts'] = []
+        for planner in ('GridBased', 'GridDijkstra'):
+            goal.planner_id = planner
+            goal.goal.header.stamp = node.get_clock().now().to_msg()
+            request = client.send_goal_async(goal)
+            wait('wait_plan_accepted', request.done)
+            handle = request.result()
+            if not handle.accepted:
+                attempts.append(dict(planner=planner, accepted=False))
+                continue
+            future = handle.get_result_async()
+            wait('wait_plan_result', future.done)
+            result = future.result()
+            attempts.append(dict(planner=planner, accepted=True, status=result.status))
+            path = result.result.path.poses
+            if result.status == GoalStatus.STATUS_SUCCEEDED and path:
+                break
+        else:
+            raise RuntimeError(f'Nav2 returned no usable waiting path: {attempts}')
+        report['waiting_fixture']['planner_id'] = planner
         report['waiting_fixture']['plan_status'] = result.status
         report['waiting_fixture']['path_pose_count'] = len(path)
-        if result.status != GoalStatus.STATUS_SUCCEEDED or not path:
-            raise RuntimeError(f'Nav2 returned no usable waiting path: {result.status}')
-        report['waiting_fixture']['path_end_xy'] = [
-            path[-1].pose.position.x, path[-1].pose.position.y]
+        end = [path[-1].pose.position.x, path[-1].pose.position.y]
+        report['waiting_fixture']['path_end_xy'] = end
+        if math.dist(end, (x, y)) > position_tolerance:
+            raise RuntimeError('Nav2 waiting path ends outside the registered position tolerance')
         samples = []
         for entry in path:
             position, orientation = entry.pose.position, entry.pose.orientation
@@ -566,6 +595,33 @@ def check_wait_plan(node, ros_base, x, y, wait, report):
         report['waiting_fixture']['path_xy_yaw'] = samples
     finally:
         client.destroy()
+
+
+def wait_for_static_costmap(node, ros_base, wait):
+    """Nav2 can activate before its global costmap has loaded the static map."""
+    received = {}
+    qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+
+    def geometry(message, key):
+        info = message.info
+        position = info.origin.position
+        received[key] = (message.header.frame_id, info.width, info.height,
+                         info.resolution, position.x, position.y)
+
+    def same_geometry():
+        source, current = received.get('map'), received.get('costmap')
+        return (source is not None and current is not None and source[:3] == current[:3]
+                and all(math.isclose(a, b, rel_tol=0, abs_tol=1e-6)
+                        for a, b in zip(source[3:], current[3:])))
+
+    source = node.create_subscription(OccupancyGrid, '/map', lambda msg: geometry(msg, 'map'), qos)
+    costmap = node.create_subscription(OccupancyGrid, ros_base + '/global_costmap/costmap',
+                                       lambda msg: geometry(msg, 'costmap'), qos)
+    try:
+        wait('Nav2 global costmap loaded its static map', same_geometry, 20)
+    finally:
+        node.destroy_subscription(costmap)
+        node.destroy_subscription(source)
 
 
 def measure_sensors_with_idle_d2(node, launch, output, robot_ids, report, wait, *, duration):
@@ -691,6 +747,10 @@ def main():
                         help='Measure each added workload before the idle D2 benchmark')
     parser.add_argument('--waiting-fixture', choices=('wait_src', 'wait_dst'),
                         help='Exercise a rev-matched development wait pose with drive locked')
+    parser.add_argument('--waiting-plan-only', action='store_true',
+                        help='Check the unapproved wait guard and compute a Nav2 path without dispatching a drive goal')
+    parser.add_argument('--waiting-robot', choices=('robot_1', 'robot_2'), default='robot_2',
+                        help='Use the AX1 manipulator or AX2 transporter wait pose')
     parser.add_argument('--waiting-map', type=Path,
                         help='Use a development map with the same geometry in a drive-locked waiting test')
     parser.add_argument('--dds-profile', type=Path,
@@ -704,12 +764,15 @@ def main():
         parser.error('--measure-stages requires --benchmark-only')
     if args.benchmark_seconds is not None and (not args.benchmark_only or args.benchmark_seconds < 5):
         parser.error('--benchmark-seconds requires --benchmark-only and at least five seconds')
-    if args.waiting_map is not None and args.waiting_fixture is None:
-        parser.error('--waiting-map requires --waiting-fixture')
+    if (args.waiting_map is not None or args.waiting_plan_only) and args.waiting_fixture is None:
+        parser.error('--waiting-map and --waiting-plan-only require --waiting-fixture')
+    if args.waiting_robot != 'robot_2' and not args.waiting_plan_only:
+        parser.error('--waiting-robot robot_1 requires --waiting-plan-only')
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     report = {'passed': False, 'benchmark_only': args.benchmark_only,
-              'outage': args.outage, 'observed': [], 'launches': []}
+              'outage': args.outage, 'observed': [], 'launches': [],
+              'waiting_plan_only': args.waiting_plan_only}
     try:
         with ExitStack() as stack:
             verify(output, args.domain, args.outage, report, stack,
@@ -717,7 +780,8 @@ def main():
                    navigation_only=args.navigation_only,
                    lazy_arm_rgbd=args.lazy_arm_rgbd,
                    measure_idle_d2=args.measure_idle_d2,
-                   waiting_fixture=args.waiting_fixture,
+                   waiting_fixture=args.waiting_fixture, waiting_plan_only=args.waiting_plan_only,
+                   waiting_robot=args.waiting_robot,
                    dds_profile=args.dds_profile, benchmark_only=args.benchmark_only,
                    measure_stages=args.measure_stages, benchmark_seconds=args.benchmark_seconds or 60,
                    waiting_map=args.waiting_map.resolve(strict=True) if args.waiting_map else None)

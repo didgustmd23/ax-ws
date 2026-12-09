@@ -1,5 +1,9 @@
 """김성민 담당 노드를 상대 파트의 공통 경로에 연결해 실행합니다."""
+from pathlib import Path
+
+from ament_index_python.packages import get_package_share_directory
 from ax_corridor_manager.task_inputs import checked_task_topic, OPERATIONAL_TASK_TOPIC
+from ax_environment.regions import load_regions
 from ax_task_executor.arm_retraction import load_retraction_profiles
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
@@ -24,6 +28,11 @@ def setup_nodes(context):
     revision = int(LaunchConfiguration('map_revision').perform(context))
     if revision <= 0:
         raise ValueError('map_revision must be positive')
+    region_path = regions or (Path(get_package_share_directory('ax_environment'))
+                              / 'config' / 'ax_warehouse_regions.json')
+    region_revision = load_regions(region_path)['map_revision']
+    if region_revision != revision:
+        raise ValueError(f'regions_file map_revision={region_revision} does not match launch map_revision={revision}')
     with_w3 = LaunchConfiguration('with_w3', default='false').perform(context).lower()
     if with_w3 not in ('true', 'false'):
         raise ValueError('with_w3 must be true or false')

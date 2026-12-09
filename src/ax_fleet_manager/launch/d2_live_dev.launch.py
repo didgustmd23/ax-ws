@@ -24,8 +24,9 @@ def launch_nodes(context):
     value = {name: LaunchConfiguration(name).perform(context) for name in (
         'store_path', 'd1_store_dir', 'live_file', 'robot_ids', 'map_revision', 'use_sim_time',
         'output_topic', 'sqlite_wal', 'waiting_regions_file', 'a3_goal_inputs_file',
-        'corridor_regions_file', 'corridor_policy_file',
-        'arm_retraction_profiles_file', 'sim_placement_file')}
+        'corridor_regions_file', 'corridor_policy_file', 'intake_file', 'intake_assignments_file',
+        'arm_retraction_profiles_file', 'sim_placement_file', 'intake_trajectories_file',
+        'require_intake_surface', 'require_intake_post_contact', 'transporter_first_at_destination')}
     sim = value['use_sim_time'].lower() == 'true'
     robots = [robot.strip() for robot in value['robot_ids'].split(',') if robot.strip()]
     live_kinds = LIVE_KINDS + (['LOCAL_TASK', 'HOLD', 'LOAD'] if value['a3_goal_inputs_file'] else [])
@@ -48,6 +49,12 @@ def launch_nodes(context):
                              'a3_goal_inputs_file': value['a3_goal_inputs_file'],
                              'arm_retraction_profiles_file': value['arm_retraction_profiles_file'],
                              'sim_placement_file': value['sim_placement_file'],
+                             'intake_file': value['intake_file'],
+                             'intake_assignments_file': value['intake_assignments_file'],
+                             'intake_trajectories_file': value['intake_trajectories_file'],
+                             'require_intake_surface': value['require_intake_surface'] == 'true',
+                             'require_intake_post_contact': value['require_intake_post_contact'] == 'true',
+                             'transporter_first_at_destination': value['transporter_first_at_destination'] == 'true',
                              'map_revision': int(value['map_revision']),
                              'use_sim_time': sim}])
     publisher = Node(package='ax_fleet_manager', executable='group_dev_publisher',
@@ -74,6 +81,12 @@ def generate_launch_description():
         DeclareLaunchArgument('a3_goal_inputs_file', default_value=''),
         DeclareLaunchArgument('arm_retraction_profiles_file', default_value=''),
         DeclareLaunchArgument('sim_placement_file', default_value=''),
+        DeclareLaunchArgument('intake_file', default_value=''),
+        DeclareLaunchArgument('intake_assignments_file', default_value=''),
+        DeclareLaunchArgument('intake_trajectories_file', default_value=''),
+        DeclareLaunchArgument('require_intake_surface', default_value='false', choices=['false', 'true']),
+        DeclareLaunchArgument('require_intake_post_contact', default_value='false', choices=['false', 'true']),
+        DeclareLaunchArgument('transporter_first_at_destination', default_value='false', choices=['false', 'true']),
         DeclareLaunchArgument('live_file', default_value=str(share / 'config' / 'dev_live.json')),
         DeclareLaunchArgument('robot_ids', default_value='robot_1,robot_2,robot_3,robot_4'),
         DeclareLaunchArgument('map_revision', default_value='3'),

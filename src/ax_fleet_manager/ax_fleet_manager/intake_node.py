@@ -127,8 +127,10 @@ class ReceiptIntakeDevNode(Node):
     """개발 입고 노드. 원장은 쓰기 가능하게 연다(작업 목록 출력 노드는 읽기 전용)."""
 
     # 매개변수·이름 검사 → 원장·접수기 준비 → 구독·서비스·발행자 생성 → 해석된 이름 재검사
-    def __init__(self):
-        super().__init__('d2_dev_intake')
+    def __init__(self, runtime=None, parameter_overrides=None):
+        self.owns_store = runtime is None
+        super().__init__('d2_dev_intake', use_global_arguments=self.owns_store,
+                         parameter_overrides=parameter_overrides)
         mode = self.declare_parameter('mode', gm.MODE_DEVELOPMENT_MOCK).value
         live_kinds = self.declare_parameter(
             'live_kinds', [], ParameterDescriptor(dynamic_typing=True)).value
@@ -142,17 +144,23 @@ class ReceiptIntakeDevNode(Node):
         live_kinds = node_mode(mode, live_kinds)
         for name in names.values():
             validate_output_topic(name)
-        if not store_path:
+        if self.owns_store and not store_path:
             raise ConfigError('store_path가 필요하다')
         if not 0.1 <= period <= 1.0:
             raise ConfigError('publish_period_s는 0.1~1.0')
 
         config, self.catalog = load_intake_file(intake_file)
-        self.store = TaskStore(store_path)
-        self.runtime = GroupRuntime(self.store, {}, self._intake_clock,
-                                    map_revision=self.catalog.map_revision,
-                                    locations=self.catalog.revisions(), mode=mode,
-                                    live_kinds=live_kinds)
+        if self.owns_store:
+            self.store = TaskStore(store_path)
+            self.runtime = GroupRuntime(self.store, {}, self._intake_clock,
+                                        map_revision=self.catalog.map_revision,
+                                        locations=self.catalog.revisions(), mode=mode,
+                                        live_kinds=live_kinds)
+        else:
+            if (self.catalog.map_revision != runtime.registry.map_revision
+                    or self.catalog.revisions() != runtime.registry.locations):
+                raise ConfigError('Intake and live catalogs must use the same registered location revisions')
+            self.runtime, self.store = runtime, runtime.store
         self.intake = ReceiptIntake(self.runtime, config, self.catalog)
         self.session_id = uuid.uuid4().hex
         # 이 세션에서 낸 가장 큰 재고 stamp(ns)와 ROS 시각 역행으로 세션을 새로 발급한 횟수
@@ -298,7 +306,8 @@ class ReceiptIntakeDevNode(Node):
 
     # 원장 닫기
     def close(self):
-        self.store.close()
+        if self.owns_store:
+            self.store.close()
 
 
 # 진입점. 설정 거부는 종료 코드 2

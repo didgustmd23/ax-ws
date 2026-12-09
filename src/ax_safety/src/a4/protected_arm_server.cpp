@@ -51,6 +51,7 @@ bool is_goal_id(const std::string &value) {
 constexpr double kRenewalLeadS = 0.25;
 constexpr double kMinRenewalIntervalS = 0.05;
 constexpr double kStopFeedbackTtlS = 0.3;
+constexpr double kMaxActuationClockLeadS = 0.05;
 constexpr std::size_t kMaxStopObservations = 64;
 }
 
@@ -127,16 +128,43 @@ void ProtectedArmServer::on_actuation(ax_interfaces::msg::ActuationState::Shared
   if (m->robot_id != robot_ || meta.schema_version != 2 || !meta.valid ||
       meta.source_id.empty() || meta.source_session_id.empty() || meta.revision == 0 ||
       !std::isfinite(stamp) || stamp <= 0.0) return;
+  const double sim_now = now().seconds();
+  promote_actuation(sim_now);
   if (retired_actuation_sessions_.count(meta.source_session_id) != 0) return;
   if (got_actuation_ && meta.source_session_id != actuation_session_)
     retired_actuation_sessions_.insert(actuation_session_);
   if (got_actuation_ && meta.source_session_id == actuation_session_ &&
       (meta.revision < actuation_revision_ || stamp < actuation_stamp_)) return;
-  actuation_=*m;
+  if (m->arm_allowed && pending_actuation_ && meta.source_session_id == actuation_session_ &&
+      (meta.revision < pending_actuation_->message->meta.revision ||
+       stamp < pending_actuation_->stamp)) return;
+  const double received = boot_now();
+  const double lead = stamp - sim_now;
+  // A slightly early grant cannot authorize movement. Preserve the original expiry of the last
+  // usable grant until /clock catches up. Revocations and new sessions take effect immediately.
+  if (got_actuation_ && actuation_.arm_allowed && m->arm_allowed &&
+      meta.source_session_id == actuation_session_ && lead > 0 && lead <= kMaxActuationClockLeadS) {
+    pending_actuation_ = ActuationObservation{std::move(m), stamp, received};
+    return;
+  }
+  pending_actuation_.reset();
+  accept_actuation(*m, stamp, received);
+}
+void ProtectedArmServer::accept_actuation(
+    const ax_interfaces::msg::ActuationState &msg, double stamp, double received) {
+  const auto &meta = msg.meta;
+  actuation_ = msg;
   actuation_session_ = meta.source_session_id;
   actuation_revision_ = meta.revision;
   actuation_stamp_ = stamp;
-  actuation_received_=boot_now(); got_actuation_=true;
+  actuation_received_=received; got_actuation_=true;
+}
+void ProtectedArmServer::promote_actuation(double sim_now) {
+  if (pending_actuation_ && pending_actuation_->stamp <= sim_now) {
+    accept_actuation(*pending_actuation_->message, pending_actuation_->stamp,
+                     pending_actuation_->received);
+    pending_actuation_.reset();
+  }
 }
 void ProtectedArmServer::on_joint_state(sensor_msgs::msg::JointState::SharedPtr m) {
   if (phase_ != Phase::WAIT_STOP_CONFIRM) return;
@@ -156,7 +184,7 @@ void ProtectedArmServer::on_joint_state(sensor_msgs::msg::JointState::SharedPtr 
   // establish a stop until the ROS clock reaches the sample's own stamp.
   stop_observations_.push_back({std::move(m), stamp, boot_now()});
 }
-bool ProtectedArmServer::safety_ready(std::string *why) const {
+bool ProtectedArmServer::safety_ready(std::string *why) {
   // 안전·구동 상태는 메시지 내용뿐 아니라 robot id, schema, revision, session,
   // 수신 경과 시간과 ROS timestamp를 모두 통과해야 최신 권한으로 인정한다.
   // arm_allowed가 false이면 실제 정지 여부와 무관하게 팔 명령을 거부한다.
@@ -168,6 +196,8 @@ bool ProtectedArmServer::safety_ready(std::string *why) const {
     if (why != nullptr) *why = reason;
     return false;
   };
+  const auto sim_time = now();
+  promote_actuation(sim_time.seconds());
   if (!enabled_) return fail("ARM_DISABLED");
   if (!got_safety_) return fail("SAFETY_NOT_RECEIVED");
   if (!got_actuation_) return fail("ACTUATION_NOT_RECEIVED");
@@ -192,8 +222,8 @@ bool ProtectedArmServer::safety_ready(std::string *why) const {
   const auto act_stamp = actuation_.meta.header.stamp;
   if (stamp.sec == 0 && stamp.nanosec == 0) return fail("SAFETY_STAMP_MISSING");
   if (act_stamp.sec == 0 && act_stamp.nanosec == 0) return fail("ACTUATION_STAMP_MISSING");
-  double age = (now()-rclcpp::Time(stamp,RCL_ROS_TIME)).seconds();
-  double act_age = (now()-rclcpp::Time(act_stamp,RCL_ROS_TIME)).seconds();
+  double age = (sim_time-rclcpp::Time(stamp,RCL_ROS_TIME)).seconds();
+  double act_age = (sim_time-rclcpp::Time(act_stamp,RCL_ROS_TIME)).seconds();
   if (!std::isfinite(age)) return fail("SAFETY_STAMP_NONFINITE");
   if (age < 0) return fail("SAFETY_STAMP_FUTURE");
   if (age > 0.5) return fail("SAFETY_STAMP_STALE");

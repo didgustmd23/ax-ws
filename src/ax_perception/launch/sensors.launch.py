@@ -32,6 +32,10 @@ def setup(context):
         raise ValueError('robot_ids: unique robot_1 through robot_4 required')
     tool = LaunchConfiguration('tool').perform(context)
     process_cameras = LaunchConfiguration('process_cameras').perform(context) == 'true'
+    selected_cameras = LaunchConfiguration('camera_robot_ids', default='').perform(context)
+    camera_robots = set(selected_cameras.split(',')) if selected_cameras else set(ids)
+    if camera_robots - set(ids):
+        raise ValueError('camera_robot_ids must be a subset of robot_ids')
     lazy_rgb = LaunchConfiguration('lazy_rgb').perform(context) == 'true'
     lazy_arm_rgbd = LaunchConfiguration('lazy_arm_rgbd').perform(context) == 'true'
     if tool not in ('epick', 'suction', 'robotiq', 'primitive', 'parallel_wide'):
@@ -41,7 +45,7 @@ def setup(context):
     return [Node(package='ax_perception', executable='sensor_processing.py',
                  namespace='/ax/' + robot, output='screen',
                  parameters=[{'use_sim_time': True, 'robot_id': robot,
-                              'process_cameras': process_cameras,
+                              'process_cameras': process_cameras and robot in camera_robots,
                               'lazy_rgb': lazy_rgb,
                               'lazy_arm_rgbd': lazy_arm_rgbd,
                               'manipulator': robot in ('robot_1', 'robot_3'),
@@ -55,6 +59,8 @@ def generate_launch_description():
                               DeclareLaunchArgument('tool', default_value='epick'),
                               DeclareLaunchArgument('process_cameras', default_value='true',
                                                     choices=['true', 'false']),
+        DeclareLaunchArgument('camera_robot_ids', default_value='',
+                              description='Robots with B1 image processing enabled; empty enables all'),
         DeclareLaunchArgument('lazy_rgb', default_value='false', choices=['true', 'false'],
                               description='Subscribe to standalone RGB on demand'),
         DeclareLaunchArgument('lazy_arm_rgbd', default_value='false', choices=['true', 'false'],

@@ -77,13 +77,17 @@ class W5PolicyLedger:
     범위가 아니며, 호출자는 계약 메시지를 이 정책에 변환해 전달해야 한다.
     """
 
-    def __init__(self, database_path: str | Path):
+    def __init__(self, database_path: str | Path, *, read_only=False):
         self.database_path = str(database_path)
-        Path(self.database_path).parent.mkdir(parents=True, exist_ok=True)
-        self._initialize()
+        self.read_only = read_only
+        if self.read_only:
+            self.database_path = Path(self.database_path).resolve(strict=True).as_uri() + '?mode=ro'
+        else:
+            Path(self.database_path).parent.mkdir(parents=True, exist_ok=True)
+            self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.database_path)
+        connection = sqlite3.connect(self.database_path, uri=self.read_only)
         connection.row_factory = sqlite3.Row
         return connection
 
@@ -389,6 +393,40 @@ class W5PolicyLedger:
                 (recovery_context_id,),
             ).fetchall()
         return [self.budget(row["budget_grant_id"]) for row in rows]
+
+    def budget_records(self, recovery_context_id="", task_id=""):
+        """Read grant definitions and their usage from one committed ledger snapshot."""
+        if not recovery_context_id and not task_id:
+            raise PolicyError("a recovery context or task ID is required")
+        with closing(self._connect()) as connection:
+            connection.execute("BEGIN")
+            if task_id:
+                contexts = [row[0] for row in connection.execute(
+                    "SELECT DISTINCT recovery_context_id FROM w5_holds "
+                    "WHERE task_id=? AND recovery_context_id<>'' ORDER BY recovery_context_id", (task_id,))]
+                if recovery_context_id:
+                    if recovery_context_id not in contexts:
+                        return ()
+                elif len(contexts) == 1:
+                    recovery_context_id = contexts[0]
+                else:
+                    return ()
+            rows = connection.execute(
+                """SELECT b.*, COUNT(a.execution_id) AS used,
+                          COALESCE(SUM(CASE WHEN a.state=? THEN 1 ELSE 0 END), 0) AS uncertain,
+                          COALESCE(SUM(a.elapsed_s), 0) AS elapsed
+                   FROM w5_budgets b LEFT JOIN w5_attempts a USING (budget_grant_id)
+                   WHERE b.recovery_context_id=? GROUP BY b.budget_grant_id
+                   ORDER BY b.budget_grant_id""",
+                (ATTEMPT_UNCERTAIN, recovery_context_id)).fetchall()
+        return tuple({
+            'grant': {'budget_grant_id': row['budget_grant_id'], 'recovery_context_id': row['recovery_context_id'],
+                      'kind': row['kind'], 'granted_attempts': row['granted_attempts'],
+                      'time_budget_s': row['time_budget_s'],
+                      'allowed_execution_ids': row['allowed_execution_ids'].splitlines()},
+            'used_attempts': row['used'], 'uncertain_attempts': row['uncertain'],
+            'used_time_s': row['elapsed'], 'frozen': bool(row['frozen']),
+        } for row in rows)
 
     @staticmethod
     def _context_has_remaining_budget(connection: sqlite3.Connection,

@@ -103,6 +103,13 @@ class NavigationClient:
     def _input_reason(self):
         return self.watchdog.reason(self.node.get_clock().now().nanoseconds * 1e-9, self._boot())
 
+    def readiness_reason(self):
+        """Report why new navigation is unavailable, without reserving or sending a goal."""
+        reason = self._input_reason()
+        if reason:
+            return reason
+        return '' if self.client.server_is_ready() else 'NAV2_SERVER_NOT_READY'
+
     def _stop_clock(self):
         now = self.node.get_clock().now().nanoseconds
         if now <= 0 or (self.last_stop_clock is not None and now < self.last_stop_clock):

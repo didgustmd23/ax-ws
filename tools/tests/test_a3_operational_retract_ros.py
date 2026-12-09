@@ -34,6 +34,7 @@ for relative in ('src/ax_task_executor', 'src/ax_d4', 'tools/tests'):
 from a3_operational_helpers import retract_goal, stamp_meta, tasks_for
 import ros_test_domain
 from ax_task_executor.local_task_executor import LocalTaskExecutor
+from ax_task_executor.arm_retraction import RetractionEvidence
 from ax_task_executor.operational_retract import checked_request, execution_id
 from ax_fleet_manager.a3_port import A3ActionPort
 from ax_fleet_manager.group_events import CommandIntent, GoalResponse as D2GoalResponse, StepResult
@@ -256,8 +257,22 @@ class OperationalRetractTests(unittest.TestCase):
         result = self.result(self.send())
         self.assertNotEqual(result.status.outcome, ResultStatus.SUCCEEDED)
 
+    def test_retract_waits_for_joint_sample_to_reach_ros_clock(self):
+        original = self.a3.arm_retraction_evidence
+        pending = [True]
+
+        def evidence():
+            if pending:
+                pending.pop()
+                return RetractionEvidence('UNKNOWN', 'JOINT_FEEDBACK_AWAITING_CLOCK')
+            return original()
+
+        self.a3.arm_retraction_evidence = evidence
+        self.addCleanup(setattr, self.a3, 'arm_retraction_evidence', original)
+        self.assertEqual(self.result(self.send()).status.outcome, ResultStatus.SUCCEEDED)
+
     def test_pick_and_stow_calls_c4_twice_and_requires_hold_evidence(self):
-        self.check_manipulation(ExecuteLocalTask.Goal.PICK_AND_STOW, True)
+        self.check_manipulation(ExecuteLocalTask.Goal.PICK_AND_STOW, True, pending_transfer=True)
 
     def test_unload_calls_c4_with_cargo_as_the_pick_frame(self):
         self.check_manipulation(ExecuteLocalTask.Goal.UNLOAD_AND_PLACE, True)
@@ -265,7 +280,7 @@ class OperationalRetractTests(unittest.TestCase):
     def test_c4_success_without_valid_hold_never_sends_place(self):
         self.check_manipulation(ExecuteLocalTask.Goal.PICK_AND_STOW, False)
 
-    def handoff_request(self, operation, on_transporter=False):
+    def handoff_request(self, operation, on_transporter=False, before_lock=False):
         goal = deepcopy(self.goal)
         goal.task_kind = getattr(ExecuteLocalTask.Goal, operation)
         ref = goal.execution
@@ -278,11 +293,14 @@ class OperationalRetractTests(unittest.TestCase):
         task.transfer_state = (GroupTaskStatus.TRANSFER_LOCKED
                                if on_transporter or operation == 'UNLOCK_HANDOFF'
                                else GroupTaskStatus.TRANSFER_UNKNOWN)
+        if before_lock:
+            task.transfer_state = GroupTaskStatus.TRANSFER_NONE
+            task.transfer_id = ''
         if on_transporter:
             task.manipulator_robot_id, task.transporter_robot_id = 'robot_2', 'robot_1'
         self.peer.tasks = tasks
         self.peer.revision += 1
-        self.wait(lambda: self.a3.operational.inputs.matches(goal))
+        self.wait(lambda: self.a3.operational.inputs.matches(goal, pending_transfer=before_lock))
         return goal
 
     def test_lock_requires_actual_a4_handoff_block(self):
@@ -299,6 +317,20 @@ class OperationalRetractTests(unittest.TestCase):
         self.assertTrue(handle.accepted)
         self.assertEqual(self.result(handle).status.outcome, ResultStatus.SUCCEEDED)
         self.assertFalse(self.peer.child_goals)
+
+    def test_lock_waits_for_fleet_transfer_to_catch_up(self):
+        self.peer.handoff_locked = True
+        goal = self.handoff_request('LOCK_HANDOFF', before_lock=True)
+        future = self.client.send_goal_async(goal)
+        self.wait(lambda: bool(self.a3.operational.waiters))
+        self.assertFalse(future.done())
+        self.peer.tasks.tasks[0].transfer_state = GroupTaskStatus.TRANSFER_UNKNOWN
+        self.peer.tasks.tasks[0].transfer_id = goal.execution.transfer_id
+        self.peer.revision += 1
+        self.wait(future.done)
+        handle = future.result()
+        self.assertTrue(handle.accepted)
+        self.assertEqual(self.result(handle).status.outcome, ResultStatus.SUCCEEDED)
 
     def test_confirm_load_accepts_only_observed_cargo(self):
         self.peer.handoff_locked = True
@@ -351,7 +383,7 @@ class OperationalRetractTests(unittest.TestCase):
         self.addCleanup(timer.cancel)
         self.assertEqual(self.result(handle).status.outcome, ResultStatus.SUCCEEDED)
 
-    def check_manipulation(self, kind, publish_valid):
+    def check_manipulation(self, kind, publish_valid, pending_transfer=False):
         goal = deepcopy(self.goal)
         goal.task_kind = kind
         ref = goal.execution
@@ -372,7 +404,8 @@ class OperationalRetractTests(unittest.TestCase):
         tasks = tasks_for(goal)
         tasks.tasks[0].transfer_id = ref.transfer_id
         tasks.tasks[0].object_id = goal.object_id
-        tasks.tasks[0].transfer_state = GroupTaskStatus.TRANSFER_LOCKED
+        tasks.tasks[0].transfer_state = (GroupTaskStatus.TRANSFER_UNKNOWN if pending_transfer
+                                         else GroupTaskStatus.TRANSFER_LOCKED)
         self.peer.tasks = tasks
         self.peer.revision += 1
         observed = []
@@ -420,7 +453,7 @@ class OperationalRetractTests(unittest.TestCase):
         server = ActionServer(self.peer, ManipulateObject, '/ax/robot_1/manipulation/execute',
                               execute_callback=execute_c4, callback_group=ReentrantCallbackGroup())
         self.addCleanup(server.destroy)
-        self.wait(lambda: self.a3.operational.inputs.matches(goal)
+        self.wait(lambda: self.a3.operational.inputs.matches(goal, pending_transfer=pending_transfer)
                   and self.a3.operational.manipulation.server_is_ready()
                   and lease_requests.get_subscription_count() > 0
                   and publisher.get_subscription_count() > 0)
@@ -434,8 +467,13 @@ class OperationalRetractTests(unittest.TestCase):
         intent = CommandIntent('LOCAL_TASK', ref.task_id, ref.step_key, ref.operation,
                                'robot_1', goal.peer_robot_id, execution, fields, '')
         self.wait(port.clients['robot_1'].server_is_ready)
-        reserved_uuid = uuid4().hex
+        reserved_uuid = str(uuid4())
         port.dispatch(intent, reserved_uuid)
+        if pending_transfer:
+            self.wait(lambda: bool(self.a3.operational.waiters))
+            self.assertFalse(events)
+            self.peer.tasks.tasks[0].transfer_state = GroupTaskStatus.TRANSFER_LOCKED
+            self.peer.revision += 1
         self.wait(lambda: any(isinstance(event, StepResult) for event in events))
         self.assertEqual(events[0], D2GoalResponse(reserved_uuid, True, 'LIVE'))
         self.assertEqual(events[-1].goal_uuid, reserved_uuid)

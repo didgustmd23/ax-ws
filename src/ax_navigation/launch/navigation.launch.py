@@ -91,6 +91,7 @@ def parameters(robot, mobility, tree):
 
 def setup(context):
     ids = LaunchConfiguration('robot_ids').perform(context).split(',')
+    autostart = LaunchConfiguration('autostart').perform(context) == 'true'
     if not ids or len(ids) != len(set(ids)):
         raise ValueError('Unique robot_ids required')
     share = Path(get_package_share_directory('ax_navigation'))
@@ -112,11 +113,13 @@ def setup(context):
                             ('cmd_vel', 'nav/cmd_vel')]))
         actions.append(Node(package='nav2_lifecycle_manager', executable='lifecycle_manager',
             name='lifecycle_manager_navigation', namespace=namespace, output='screen',
-            parameters=[{'use_sim_time': True, 'autostart': False,
+            parameters=[{'use_sim_time': True, 'autostart': autostart,
                 'node_names': ['controller_server', 'planner_server', 'bt_navigator']}]))
     return actions
 
 
 def generate_launch_description():
     return LaunchDescription([DeclareLaunchArgument('robot_ids', default_value='robot_1,robot_2'),
+                              DeclareLaunchArgument('autostart', default_value='false',
+                                                    choices=['true', 'false']),
                               OpaqueFunction(function=setup)])

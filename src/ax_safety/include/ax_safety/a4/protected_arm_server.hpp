@@ -43,6 +43,8 @@ private:
   void on_accept(std::shared_ptr<Handle> handle);
   void on_safety(ax_interfaces::msg::SafetyState::SharedPtr msg);
   void on_actuation(ax_interfaces::msg::ActuationState::SharedPtr msg);
+  void accept_actuation(const ax_interfaces::msg::ActuationState &msg, double stamp, double received);
+  void promote_actuation(double sim_now);
   void on_joint_state(sensor_msgs::msg::JointState::SharedPtr msg);
   void tick();
   // 목표의 authority, 관절 배열, 시간 순서, 위치·속도·가속도 한계를 검사한다.
@@ -53,7 +55,7 @@ private:
   // SafetyState와 ActuationState가 같은 로봇·schema·session·시간 창을 만족하는지 확인한다.
   // 안전 게이트를 통과하지 못한 구체적인 이유를 호출자에게 전달한다.
   // 반환값의 의미와 fail-closed 조건은 기존과 같고, 진단 문자열만 추가한다.
-  bool safety_ready(std::string *why = nullptr) const;
+  bool safety_ready(std::string *why = nullptr);
   bool actual_stop_confirmed(double sim_now);
   bool joints_at_target(const sensor_msgs::msg::JointState &joints) const;
   // A3 CheckCommandLease에 ACCEPT/CONTINUE 권한 확인을 요청한다.
@@ -74,6 +76,12 @@ private:
   std::vector<double> mins_, maxs_, max_velocities_, max_accelerations_;
   ax_interfaces::msg::SafetyState safety_;
   ax_interfaces::msg::ActuationState actuation_;
+  struct ActuationObservation {
+    ax_interfaces::msg::ActuationState::ConstSharedPtr message;
+    double stamp;
+    double received;
+  };
+  std::optional<ActuationObservation> pending_actuation_;
   struct JointObservation {
     sensor_msgs::msg::JointState::ConstSharedPtr joints;
     double stamp;

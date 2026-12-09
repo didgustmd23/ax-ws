@@ -1,6 +1,7 @@
 """Send D2's reserved local action UUID to A3 and return its outcome to D2."""
 
 from copy import deepcopy
+from uuid import UUID as PythonUUID
 
 from action_msgs.msg import GoalStatus
 from ax_interfaces.action import ExecuteLocalTask
@@ -31,6 +32,13 @@ class A3ActionPort(LocalTaskPort):
     def supported(self, mode, live_kinds=()):
         return mode == gm.MODE_DEVELOPMENT_MIXED and self.evidence_kind in live_kinds
 
+    @staticmethod
+    def complete_input(prepared):
+        return (isinstance(prepared, dict)
+                and set(prepared) == {'pick_pose', 'place_pose', 'budgets'}
+                and isinstance(prepared['pick_pose'], dict) and isinstance(prepared['place_pose'], dict)
+                and isinstance(prepared['budgets'], list) and bool(prepared['budgets']))
+
     def dispatch(self, intent, goal_uuid):
         if intent.operation not in self.physical_operations:
             raise PortError(f'A3_PHYSICAL_OPERATION_UNAVAILABLE:{intent.operation}', uncertain=False)
@@ -41,15 +49,13 @@ class A3ActionPort(LocalTaskPort):
                   if value is not None}
         if intent.operation in ('PICK_AND_STOW', 'UNLOAD_AND_PLACE'):
             prepared = self.inputs.get(intent.execution['execution_id'])
-            if (not isinstance(prepared, dict)
-                    or set(prepared) != {'pick_pose', 'place_pose', 'budgets'}
-                    or not isinstance(prepared['budgets'], list) or not prepared['budgets']):
+            if not self.complete_input(prepared):
                 raise PortError('A3_VERIFIED_TARGETS_AND_BUDGETS_REQUIRED', uncertain=False)
             fields.update(deepcopy(prepared))
         try:
             goal = ExecuteLocalTask.Goal()
             set_message_fields(goal, fields)
-            uuid = UUID(uuid=list(bytes.fromhex(goal_uuid)))
+            uuid = UUID(uuid=list(PythonUUID(goal_uuid).bytes))
         except (AttributeError, TypeError, ValueError, AssertionError) as error:
             raise PortError('A3_INVALID_GOAL_INPUT', uncertain=False) from error
         try:

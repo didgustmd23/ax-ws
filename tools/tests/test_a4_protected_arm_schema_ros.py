@@ -8,11 +8,12 @@ import unittest
 import rclpy
 from ax_interfaces.action import ProtectedArmTrajectory
 from ax_interfaces.msg import ActuationState, SafetyState
-from builtin_interfaces.msg import Duration
+from builtin_interfaces.msg import Duration, Time
 from rclpy.action import ActionClient
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rosgraph_msgs.msg import Clock
 from trajectory_msgs.msg import JointTrajectoryPoint
 
 import sys
@@ -41,9 +42,10 @@ def tearDownModule():
 
 class ProtectedArmSchemaRosTest(unittest.TestCase):
     def setUp(self):
-        binary = os.environ.get('AX_PROTECTED_ARM_BIN')
-        self.assertTrue(binary, 'AX_PROTECTED_ARM_BIN must point to the current ax_safety build')
-        self.assertTrue(Path(binary).is_file(), f'protected-arm executable not found: {binary}')
+        self.binary = os.environ.get('AX_PROTECTED_ARM_BIN')
+        self.assertTrue(self.binary, 'AX_PROTECTED_ARM_BIN must point to the current ax_safety build')
+        self.assertTrue(Path(self.binary).is_file(),
+                        f'protected-arm executable not found: {self.binary}')
 
         rclpy.init()
         self.node = Node('a4_protected_arm_schema_test_peer')
@@ -57,8 +59,12 @@ class ProtectedArmSchemaRosTest(unittest.TestCase):
             ActuationState, f'{base}/safety/actuation_state', qos)
         self.client = ActionClient(
             self.node, ProtectedArmTrajectory, f'{base}/arm/execute_trajectory')
+        self.addCleanup(self.cleanup)
+
+    def start_server(self, sim_time=False):
         self.process = subprocess.Popen([
-            binary, '--ros-args', '-p', f'robot_id:={ROBOT}',
+            self.binary, '--ros-args', '-p', f'robot_id:={ROBOT}',
+            '-p', f'use_sim_time:={str(sim_time).lower()}',
             '-p', 'enable_simulation_arm:=true',
             '-p', 'arm_joint_names:=[joint_1]',
             '-p', 'arm_position_min_rad:=[-2.0]',
@@ -67,7 +73,6 @@ class ProtectedArmSchemaRosTest(unittest.TestCase):
             '-p', 'arm_max_acceleration_rad_s2:=[2.0]',
             '-p', 'controller_action:=/unused/controller',
             '-p', 'stop_hold_s:=0.5'], env=os.environ.copy())
-        self.addCleanup(self.cleanup)
         self.assertTrue(self.client.wait_for_server(timeout_sec=3.0))
 
     def cleanup(self):
@@ -89,8 +94,8 @@ class ProtectedArmSchemaRosTest(unittest.TestCase):
         self.assertTrue(future.done(), 'ROS future did not complete')
         return future.result()
 
-    def publish_safety(self):
-        stamp = self.node.get_clock().now().to_msg()
+    def publish_safety(self, stamp=None):
+        stamp = stamp or self.node.get_clock().now().to_msg()
         message = SafetyState()
         message.robot_id = ROBOT
         message.level = SafetyState.CLEAR
@@ -110,11 +115,11 @@ class ProtectedArmSchemaRosTest(unittest.TestCase):
         self.safety_pub.publish(message)
 
     def publish_actuation(self, *, robot_id=ROBOT, session='actuation-session',
-                          revision=1, stamp=None, schema=2, valid=True):
+                          revision=1, stamp=None, schema=2, valid=True, arm_allowed=True):
         message = ActuationState()
         message.robot_id = robot_id
         message.state = ActuationState.STOPPED
-        message.arm_allowed = True
+        message.arm_allowed = arm_allowed
         message.drive_allowed = True
         message.meta.header.stamp = stamp or self.node.get_clock().now().to_msg()
         message.meta.schema_version = schema
@@ -144,21 +149,25 @@ class ProtectedArmSchemaRosTest(unittest.TestCase):
             self.executor.spin_once(timeout_sec=0.02)
 
     def test_schema1_rejected_and_schema2_accepted(self):
+        self.start_server()
         self.publish_safety()
         self.publish_actuation(schema=1)
         for _ in range(10):
             self.executor.spin_once(timeout_sec=0.02)
         self.assertFalse(self.send_goal().accepted)
 
-        self.publish_actuation(schema=2, revision=2)
-        for _ in range(10):
-            self.executor.spin_once(timeout_sec=0.02)
+        # Keep the valid observations inside the server's 300 ms receive deadline.
+        for _ in range(4):
+            self.publish_safety()
+            self.publish_actuation(schema=2, revision=2)
+            self.executor.spin_once(timeout_sec=0.01)
         goal_handle = self.send_goal()
         self.assertIsNotNone(goal_handle)
         self.assertTrue(goal_handle.accepted)
         self.spin_until(goal_handle.get_result_async())
 
     def test_robot_id_session_revision_and_timestamp_rejected(self):
+        self.start_server()
         invalid_messages = (
             {'robot_id': 'robot_other'},
             {'session': ''},
@@ -178,6 +187,7 @@ class ProtectedArmSchemaRosTest(unittest.TestCase):
             self.assertFalse(self.send_goal().accepted, invalid)
 
     def test_old_revision_and_retired_session_do_not_restore_stale_state(self):
+        self.start_server()
         self.prime_safety()
         self.publish_actuation(session='session-a', revision=1)
         for _ in range(10):
@@ -187,6 +197,42 @@ class ProtectedArmSchemaRosTest(unittest.TestCase):
         time.sleep(0.35)
         for _ in range(20):
             self.executor.spin_once(timeout_sec=0.02)
+        self.assertFalse(self.send_goal().accepted)
+
+    def test_early_grant_preserves_current_permission_and_early_denial_stops(self):
+        self.start_server(sim_time=True)
+        clock = self.node.create_publisher(Clock, '/clock', 10)
+        deadline = time.monotonic() + 2
+        while clock.get_subscription_count() == 0 and time.monotonic() < deadline:
+            self.executor.spin_once(timeout_sec=.02)
+        self.assertGreater(clock.get_subscription_count(), 0)
+        now = Time(sec=10)
+        # Discovery can finish before the simulated clock reader receives its first sample.
+        for _ in range(10):
+            clock.publish(Clock(clock=now))
+            self.executor.spin_once(timeout_sec=.02)
+        self.publish_safety(stamp=now)
+        self.publish_actuation(session='ahead-session', stamp=Time(sec=10, nanosec=20_000_000))
+        for _ in range(5):
+            self.executor.spin_once(timeout_sec=.01)
+        self.assertFalse(self.send_goal().accepted)
+
+        for _ in range(5):
+            clock.publish(Clock(clock=now))
+            self.publish_safety(stamp=now)
+            self.publish_actuation(stamp=now)
+            self.executor.spin_once(timeout_sec=.01)
+
+        self.publish_actuation(revision=2, stamp=Time(sec=10, nanosec=20_000_000))
+        for _ in range(5):
+            self.executor.spin_once(timeout_sec=.01)
+        handle = self.send_goal()
+        self.assertTrue(handle.accepted)
+        self.spin_until(handle.get_result_async())
+
+        self.publish_actuation(revision=3, stamp=Time(sec=10, nanosec=30_000_000), arm_allowed=False)
+        for _ in range(5):
+            self.executor.spin_once(timeout_sec=.01)
         self.assertFalse(self.send_goal().accepted)
 
 

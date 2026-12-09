@@ -428,10 +428,12 @@ def start_poses_for(path, map_path, robot_ids):
 
 # 로봇 하나의 위치 신뢰성 감독 노드(LocalizationHealth 발행·재위치 서비스·고정 출발 위치 최초 초기화)
 # expected_initial: initial_poses로 AMCL에 넣은 (x, y, yaw). 감독 노드는 보내지 않고 최초 초기화 확인 후보로만 쓴다.
-def supervisor_node(robot_id, health_config, start_pose, diagnostics_dir="", expected_initial=None, scan="filtered"):
+def supervisor_node(robot_id, health_config, start_pose, diagnostics_dir="", expected_initial=None, scan="filtered",
+                    anomaly_model_file=""):
     parameters = {"use_sim_time": True, "robot_id": robot_id, "config_file": str(health_config),
                   "start_pose_enabled": start_pose is not None,
-                  "expected_initial_enabled": expected_initial is not None}
+                  "expected_initial_enabled": expected_initial is not None,
+                  "anomaly_model_file": anomaly_model_file}
 
     if expected_initial is not None:
         parameters.update({f"expected_initial_{key}": float(value)
@@ -600,7 +602,9 @@ def setup(context):
                                        f"{namespace}/{SCAN_INPUTS['merged']}(이동 보정 없음)"))
 
         if health_enabled:
-            actions.append(supervisor_node(robot_id, health_config, start, diagnostics_dir, pose, scan))
+            actions.append(supervisor_node(
+                robot_id, health_config, start, diagnostics_dir, pose, scan,
+                LaunchConfiguration("anomaly_model_file", default="").perform(context)))
 
     # 시작 감시(전체 제한시간·전이 실패·프로세스 종료)
     monitored, _ = startup_actions(nodes, timeout_s, report)
@@ -630,6 +634,8 @@ def generate_launch_description():
                               description="로봇별 위치 신뢰성 감독(localization/health·reinitialize) 실행"),
         DeclareLaunchArgument("health_config", default_value="",
                               description="위치 신뢰성 판단 값 yaml(비우면 config/localization_health.yaml)"),
+        DeclareLaunchArgument("anomaly_model_file", default_value="",
+                              description="선택 B2 위치 이상 진단 모델 JSON"),
         DeclareLaunchArgument("health_diagnostics", default_value="",
                               description="감독 노드 진단 기록 폴더(시험 기록 전용, 비우면 끔. 판정 동작은 같음)"),
         OpaqueFunction(function=setup),

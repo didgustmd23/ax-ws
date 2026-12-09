@@ -78,6 +78,23 @@ def test_gap_restarts_stop_window():
     assert checker.update(sample(1.6), 1.6, 1.6).state == 'UNKNOWN'
 
 
+def test_joints_arriving_ahead_of_clock_only_count_after_their_stamp():
+    checker = observer()
+    for i in range(6):
+        stamp = 1.0 + i * 0.1
+        assert checker.update(sample(stamp), stamp - .01, stamp).state == 'UNKNOWN'
+    assert checker.snapshot(1.49, 1.5).state == 'UNKNOWN'
+    assert checker.snapshot(1.5, 1.51).state == 'RETRACTED'
+
+
+def test_future_movement_blocks_completion_and_resets_the_stop_window():
+    checker = observer()
+    confirm(checker)
+    assert checker.update(sample(1.71, velocity=.02), 1.7, 1.7).state == 'UNKNOWN'
+    assert checker.snapshot(1.71, 1.71).reason == 'ARM_MOVING'
+    assert checker.update(sample(1.8), 1.8, 1.8).state == 'UNKNOWN'
+
+
 @pytest.mark.parametrize('ros,steady', [(2, 2), (1.7, 2), (1, 1.7), (float('nan'), 1.7)])
 def test_stale_paused_or_reversed_clock_invalidates(ros, steady):
     checker = observer()

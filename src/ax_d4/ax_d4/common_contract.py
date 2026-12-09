@@ -39,7 +39,7 @@ _STANDARD_FIELDS = {
 }
 
 # 현재 A3가 사용하는 두 로봇의 번호
-ROBOT_IDS = ("robot_1", "robot_2")
+ROBOT_IDS = ("robot_1", "robot_2", "robot_3", "robot_4")
 
 
 # 2. 메시지에 어떤 항목이 있는지 읽기
@@ -222,7 +222,7 @@ def check_status(status):
  
     # 로봇 번호와 메시지 규칙 버전 검사
     if status["robot_id"] not in ROBOT_IDS:
-        raise ValueError("로봇 번호가 robot_1 또는 robot_2가 아니에요")
+        raise ValueError("등록된 로봇 ID가 아닙니다")
     if status["meta"]["schema_version"] != 1:
         raise ValueError("메시지 규칙 버전이 현재 지원하는 버전이 아니에요")
     # 무효인 초기 모의 heartbeat에는 실행 번호가 없습니다. 구조 검사는 위에서 이미 수행했습니다.

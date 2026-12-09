@@ -77,6 +77,14 @@ class OperationsConsole(Node):
         self.lock = threading.Lock()
         self.state = ConsoleState(robots, source, future_tolerance_s=future, display_grace_s=grace)
         self.topics = {'profile': profile, 'tasks': topics['tasks']}
+        self.task_versions = {}
+        self.eta = None
+        eta_store = self.declare_parameter('eta_store', '').value
+        eta_model = self.declare_parameter('eta_model_dir', '').value
+        eta_catalog = self.declare_parameter('eta_catalog_file', '').value
+        if any((eta_store, eta_model, eta_catalog)) and not (
+                profile == 'dev' and all((eta_store, eta_model, eta_catalog))):
+            raise cfg.ConfigError('ETA requires the development profile, model, catalog and read-only ledger')
 
         # 로봇별 6종 + 작업 목록 구독
         for robot in robots:
@@ -93,6 +101,14 @@ class OperationsConsole(Node):
                                allowed_hosts(bind, port),
                                lambda text: self.get_logger().error(text))
         self.server = make_server(bind, port, handler)
+        if eta_model:
+            from .travel_eta import TravelEta
+
+            try:
+                self.eta = TravelEta(eta_store, eta_model, eta_catalog, self.eta_task_ids,
+                                     lambda: self.clocks().sim, self.get_logger().warning)
+            except Exception as error:
+                self.get_logger().warning(f'ETA model unavailable: {error}')
         threading.Thread(target=self.server.serve_forever, name='console_http',
                          daemon=True).start()
 
@@ -124,18 +140,37 @@ class OperationsConsole(Node):
         sample = cm.tasks(msg)
 
         with self.lock:
-            self.state.update_tasks(sample, self.clocks())
+            accepted = self.state.update_tasks(sample, self.clocks())
+            if self.eta is not None and accepted:
+                self.task_versions = {task.task_id: (task.task_revision, task.assignment_generation)
+                                      for task in msg.tasks} if sample.valid else {}
+
+    def eta_task_ids(self):
+        with self.lock:
+            tasks = self.state.build_state(self.clocks())['tasks']
+            if tasks['display_status'] != 'ok':
+                return ()
+            return tuple(task['task_id'] for task in tasks['value'] if task['state'] == 'RUNNING')
 
     # HTTP 스레드에서 부르는 상태 조립
     def snapshot(self):
         with self.lock:
             state = self.state.build_state(self.clocks())
+            versions = self.task_versions.copy()
 
         state['topics'] = self.topics
+        if self.eta is not None and state['tasks']['display_status'] == 'ok':
+            visible = {task['task_id'] for task in state['tasks']['value'] if task['state'] == 'RUNNING'}
+            state['travel_eta'] = {
+                task_id: item['legs'] for task_id, item in self.eta.snapshot().items()
+                if task_id in visible and versions.get(task_id) == (
+                    item['task_revision'], item['assignment_generation'])}
         return state
 
     # 서버 정지
     def close(self):
+        if self.eta is not None:
+            self.eta.close()
         self.server.shutdown()
         self.server.server_close()
 

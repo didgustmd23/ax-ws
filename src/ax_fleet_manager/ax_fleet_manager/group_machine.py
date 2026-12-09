@@ -28,6 +28,7 @@ class EngineLimits:
     navigation_result_timeout_s: float = 180.0
     max_hold_ids: int = 16
     max_retired_sessions: int = 8
+    transporter_first_at_destination: bool = False
 
 
 INFLIGHT = ('STAGING', 'RESERVED', 'SENT', 'ACCEPTED')
@@ -285,6 +286,13 @@ def _gate(ctx, plan_step):
             return False
         if plan_step.robot_role == gm.TRANSPORTER:
             return _fresh_is(ctx, 'LOAD', t, gm.LOAD_STOWED, anchor, obj)
+        if ctx.limits.transporter_first_at_destination:
+            transporter_nav = ('dst_nav_transporter',)
+            if not _all_succeeded(s, transporter_nav):
+                return False
+            parked = _anchor(s, transporter_nav)
+            return (_fresh_is(ctx, 'ACTUATION', t, gm.ACTUATION_STOPPED, parked)
+                    and _fresh_is(ctx, 'LOAD', t, gm.LOAD_STOWED, parked, obj))
         return True
 
     if key in DST_LOCK:

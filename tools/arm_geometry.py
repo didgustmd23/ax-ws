@@ -38,10 +38,17 @@ def overlap(a, b):
 
 class ArmGeometry:
     # EPick 시험 모델을 펼치고 고정 링크 그룹·인접 관절·충돌 근사 형상을 준비한다.
-    def __init__(self, payload=0.0):
+    def __init__(self, payload=0.0, robot_model='AX_1'):
         share = Path(get_package_share_directory('ax_description'))
-        self.robot = ET.fromstring(xacro.process_file(str(share / 'urdf/ax.urdf.xacro'), mappings={
-            'gripper_model': 'epick', 'sensors_enabled': 'false', 'test_payload_mass': str(payload)}).toxml())
+        if robot_model == 'AX_1':
+            path = 'urdf/ax.urdf.xacro'
+            mappings = {'gripper_model': 'epick', 'sensors_enabled': 'false', 'test_payload_mass': str(payload)}
+        elif robot_model == 'AX_2':
+            path = 'urdf/ax_2.urdf.xacro'
+            mappings = {'sensors_enabled': 'false'}
+        else:
+            raise ValueError('Unknown AX model for collision geometry')
+        self.robot = ET.fromstring(xacro.process_file(str(share / path), mappings=mappings).toxml())
         self.joints = self.robot.findall('joint')
         self.links = {link.get('name'): link for link in self.robot.findall('link')}
         self.limits = {joint.get('name'): (float(joint.find('limit').get('lower')), float(joint.find('limit').get('upper')))
@@ -92,6 +99,16 @@ class ArmGeometry:
             if len(pending) == before:
                 raise ValueError('Disconnected model')
         return frames
+
+    def obstacle_shapes(self, positions):
+        frames = self.frames(positions)
+        return {
+            f'{name}-{index}': {'position': transform[:3, 3].tolist(),
+                                'orientation': Rotation.from_matrix(transform[:3, :3]).as_quat().tolist(),
+                                'size_xyz_m': (half * 2.).tolist()}
+            for index, (name, offset, half) in enumerate(self.shapes)
+            for transform in (frames[name] @ offset,)
+        }
 
     # 동일 고정 그룹과 인접 그룹을 제외한 겹침 및 지면 침범을 찾는다. 보수 근사 결과다.
     def collisions(self, positions):

@@ -110,7 +110,7 @@ class OperationalInputs:
                     and self._stamp(message.meta) > after_ns
                     and received > after_wall and 0 <= self.clock() - received < 0.5)
 
-    def matches(self, request):
+    def matches(self, request, *, pending_transfer=False):
         """현재 작업·배정·역할·상대 로봇이 Goal과 맞는지 수락과 실행 중에 확인합니다."""
         with self.lock:
             value = self.values.get('tasks')
@@ -128,6 +128,8 @@ class OperationalInputs:
             peer_ok = (request.peer_robot_id == task.transporter_robot_id
                        if request.peer_robot_id else not ref.transfer_id)
             role_ok = task.manipulator_robot_id == self.robot_id
+            handoff_phases = ((GroupTaskStatus.TRANSFER_UNKNOWN,) if pending_transfer else
+                              (GroupTaskStatus.TRANSFER_LOCKED, GroupTaskStatus.TRANSFER_IN_PROGRESS))
             if ref.operation in ('LOCK_HANDOFF', 'UNLOCK_HANDOFF', 'CONFIRM_LOAD'):
                 transporter = self.robot_id == task.transporter_robot_id
                 role_ok = transporter or (role_ok and ref.operation != 'CONFIRM_LOAD')
@@ -135,21 +137,24 @@ class OperationalInputs:
                 peer_ok = (bool(expected_peer) and request.peer_robot_id == expected_peer
                            and task.object_id == request.object_id)
                 if ref.operation == 'LOCK_HANDOFF':
-                    peer_ok = peer_ok and task.transfer_state in (
-                        GroupTaskStatus.TRANSFER_UNKNOWN, GroupTaskStatus.TRANSFER_LOCKED,
-                        GroupTaskStatus.TRANSFER_IN_PROGRESS)
+                    if pending_transfer:
+                        peer_ok = peer_ok and task.transfer_state in (
+                            GroupTaskStatus.TRANSFER_NONE, GroupTaskStatus.TRANSFER_UNLOCKED)
+                    else:
+                        peer_ok = peer_ok and task.transfer_state in (
+                            GroupTaskStatus.TRANSFER_UNKNOWN, GroupTaskStatus.TRANSFER_LOCKED,
+                            GroupTaskStatus.TRANSFER_IN_PROGRESS)
                 else:
-                    peer_ok = peer_ok and task.transfer_state in (
-                        GroupTaskStatus.TRANSFER_LOCKED, GroupTaskStatus.TRANSFER_IN_PROGRESS)
+                    peer_ok = peer_ok and task.transfer_state in handoff_phases
             if ref.operation in ('PICK_AND_STOW', 'UNLOAD_AND_PLACE'):
                 peer_ok = (peer_ok and bool(request.peer_robot_id)
                            and task.object_id == request.object_id
-                           and task.transfer_state in (GroupTaskStatus.TRANSFER_LOCKED,
-                                                       GroupTaskStatus.TRANSFER_IN_PROGRESS))
+                           and task.transfer_state in handoff_phases)
             return (task.team_id == ref.team_id and task.task_revision == ref.task_revision
                     and task.assignment_generation == ref.assignment_generation
                     and role_ok and peer_ok
-                    and (not ref.transfer_id or task.transfer_id == ref.transfer_id)
+                    and (not ref.transfer_id or task.transfer_id == ref.transfer_id
+                         or (pending_transfer and ref.operation == 'LOCK_HANDOFF'))
                     and task.state in (GroupTaskStatus.ASSIGNED, GroupTaskStatus.RUNNING)
                     and not task.hold_ids and not task.deferred)
 

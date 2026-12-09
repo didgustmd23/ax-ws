@@ -203,9 +203,21 @@ function renderTasks(snap) {
   $('no-source').textContent = `원천 없음(1단계): ${snap.no_source.join(', ')}`;
   if (shown(t) !== 'ok') { $('tasks').innerHTML = `<div style="padding:var(--pad)">${notValue(shown(t), t.reason)}</div>`; return; }
   if (!t.value.length) { $('tasks').innerHTML = '<div style="padding:var(--pad)" class="muted">작업 없음(빈 목록 수신)</div>'; return; }
-  $('tasks').innerHTML = '<table class="grid"><tr><th>작업</th><th>상태</th><th>인계</th><th>조작/운송</th></tr>' + t.value.map(x =>
+  const eta = snap.travel_eta || {};
+  const showEta = Object.keys(eta).length > 0;
+  function legEta(taskId) {
+    if (!showEta) return '';
+    const estimates = eta[taskId] || [];
+    return '<td class="small">' + (estimates.map(leg =>
+      `${esc(leg.robot_id)} ${esc(Math.round(leg.sim_s))}초 · ${esc(leg.source === 'MODEL' ? '모델' : '기준선')}`
+    ).join('<br>') || '—') + '</td>';
+  }
+  $('tasks').innerHTML = '<table class="grid"><tr><th>작업</th><th>상태</th><th>인계</th><th>조작/운송</th>'
+    + (showEta ? '<th title="현재 주행 구간의 전체 예상 소요 시간">주행 ETA (sim)</th>' : '')
+    + '</tr>' + t.value.map(x =>
     `<tr><td class="num">${esc(x.task_id)}</td><td>${badge(x.state)}</td><td>${badge(x.transfer)}</td>
-     <td class="small">${esc(x.manipulator || '—')} / ${esc(x.transporter || '—')}</td></tr>`).join('') + '</table>';
+     <td class="small">${esc(x.manipulator || '—')} / ${esc(x.transporter || '—')}</td>${legEta(x.task_id)}</tr>`
+  ).join('') + '</table>';
 }
 
 // 필드 값(표시 정상일 때만 값)

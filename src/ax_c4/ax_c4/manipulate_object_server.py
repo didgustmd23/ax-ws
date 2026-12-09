@@ -21,12 +21,15 @@ from rclpy.clock import Clock, ClockType
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.time import Time
 from sensor_msgs.msg import JointState
+from tf2_ros import Buffer, TransformException, TransformListener
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
 from ax_interfaces.action import ManipulateObject, ProtectedArmTrajectory
 from ax_interfaces.msg import (
     AttachState,
+    CandidateSetList,
     ExecutionLeaseGrant,
     ExecutionLeaseRequest,
     ExecutionLeaseRevoke,
@@ -82,7 +85,14 @@ class ManipulateObjectServer(Node):
         p = self.declare_parameter
         self.robot_id = str(p("robot_id", "robot_1").value)
         self.mock_execution = bool(p("mock_execution", False).value)
-        self.trajectory_catalog = TrajectoryCatalog(p("verified_trajectories_file", "").value)
+        self.execute_post_contact = bool(p("execute_post_contact", False).value)
+        if self.execute_post_contact and self.mock_execution:
+            raise ValueError("Post-contact trajectory execution requires the protected arm")
+        self.trajectory_catalog = TrajectoryCatalog(
+            p("verified_trajectories_file", "").value,
+            reload=p("reload_verified_trajectories", False).value)
+        self.base_tf = Buffer(node=self) if self.execute_post_contact else None
+        self.base_tf_listener = TransformListener(self.base_tf, self) if self.base_tf is not None else None
         self.joints = deque(maxlen=32)
         self._joints_lock = threading.Lock()
         self.feedback_period_s = float(p("feedback_period_s", 0.1).value)
@@ -98,6 +108,8 @@ class ManipulateObjectServer(Node):
         self._attach_history = deque(maxlen=16)
         self._retired_attach_sessions = set()
         self.fleet_tasks = _FleetTaskCache()
+        self.candidate_snapshot = None
+        self._candidate_lock = threading.Lock()
         self.hold_states = HoldStateTracker(
             ttl_s=self.hold_state_ttl_s, session_id=self.session_id)
         self._hold_attach_proof = None
@@ -141,6 +153,9 @@ class ManipulateObjectServer(Node):
         self.create_subscription(
             GroupTaskList, "/ax/fleet/tasks", self._on_fleet_tasks,
             state_qos, callback_group=self._callback_group)
+        self.create_subscription(
+            CandidateSetList, f"{base}/manipulation/candidates", self._on_candidates,
+            state_qos, callback_group=self._callback_group)
 
         # C4 → D2: 공구 보유 판정. 수락 응답만으로 HELD를 발행하지 않는다.
         self.hold_pub = self.create_publisher(
@@ -174,6 +189,52 @@ class ManipulateObjectServer(Node):
 
         from rclpy.action import ActionClient
         return ActionClient(self, action_type, name, callback_group=self._callback_group)
+
+    def _on_candidates(self, snapshot):
+        meta = snapshot.meta
+        if (snapshot.robot_id != self.robot_id or meta.source_id != "c3_candidate_publisher"
+                or meta.schema_version != 1 or not meta.source_session_id or meta.revision <= 0):
+            return
+        with self._candidate_lock:
+            previous = self.candidate_snapshot
+            if (previous is not None and previous[0].meta.source_session_id == meta.source_session_id
+                    and previous[0].meta.revision > meta.revision):
+                return
+            self.candidate_snapshot = snapshot, _boot_now()
+
+    def _candidate_hint_matches(self, request):
+        hint = request.candidate_preference
+        if not hint.proposal_id or not hint.candidate_id or not hint.candidate_set_id:
+            return False
+        with self._candidate_lock:
+            current = self.candidate_snapshot
+        if current is None or _boot_now() - current[1] >= 1.0:
+            return False
+        snapshot = current[0]
+        if not snapshot.meta.valid:
+            return False
+        target = request.target_pose
+        now = self.get_clock().now().nanoseconds
+        for group in snapshot.candidate_sets:
+            meta = group.meta
+            stamp = meta.header.stamp.sec * 10**9 + meta.header.stamp.nanosec
+            if (group.robot_id != self.robot_id or group.object_id != request.object_id
+                    or group.candidate_set_id != hint.candidate_set_id or group.scene_revision != hint.scene_revision
+                    or not meta.valid or meta.source_session_id != snapshot.meta.source_session_id
+                    or stamp <= 0 or not 0 <= now - stamp < 1_000_000_000):
+                continue
+            for item in group.candidates:
+                if (item.candidate_id != hint.candidate_id or not item.reachable or not item.collision_free
+                        or item.tool_target.header.frame_id != target.header.frame_id):
+                    continue
+                p, q = item.tool_target.pose.position, item.tool_target.pose.orientation
+                tp, tq = target.pose.position, target.pose.orientation
+                rotation = tq.x, tq.y, tq.z, tq.w
+                if (math.dist((p.x, p.y, p.z), (tp.x, tp.y, tp.z)) <= 1e-6
+                        and min(math.dist((q.x, q.y, q.z, q.w), rotation),
+                                math.dist((-q.x, -q.y, -q.z, -q.w), rotation)) <= 1e-6):
+                    return True
+        return False
 
     @staticmethod
     def _goal_id(goal_handle) -> str:
@@ -575,7 +636,28 @@ class ManipulateObjectServer(Node):
         except Exception as error:
             self.get_logger().error(f"A4 late acceptance cancellation failed: {error!r}")
 
-    def _call_arm(self, goal: GoalSnapshot, goal_handle, execution) -> tuple[bool, str]:
+    def _base_at_anchor(self, robot_id, anchor):
+        if self.base_tf is None or anchor is None:
+            return False
+        try:
+            stamped = self.base_tf.lookup_transform("map", f"{robot_id}/base_link", Time())
+        except TransformException:
+            return False
+        stamp = stamped.header.stamp.sec * 10**9 + stamped.header.stamp.nanosec
+        now = self.get_clock().now().nanoseconds
+        if stamp <= 0 or not 0 <= now - stamp <= int(self.state_ttl_s * 1e9):
+            return False
+        position, orientation = anchor
+        p, q = stamped.transform.translation, stamped.transform.rotation
+        current_rotation = (q.x, q.y, q.z, q.w)
+        if not math.isclose(math.hypot(*current_rotation), 1., abs_tol=1e-5):
+            return False
+        rotation_error = min(math.dist(current_rotation, orientation),
+                             math.dist(current_rotation, [-value for value in orientation]))
+        return math.dist((p.x, p.y), position[:2]) <= .025 and rotation_error <= .015
+
+    def _call_arm(self, goal: GoalSnapshot, goal_handle, execution, segment=None,
+                  *, expected_attachment=None, anchors=()) -> tuple[bool, str]:
         """A4 ProtectedArmTrajectory를 호출한다."""
 
         if execution.cancel_requested:
@@ -590,7 +672,7 @@ class ManipulateObjectServer(Node):
         if self.mock_execution:
             trajectory = self._make_mock_trajectory()
         else:
-            verified = self.trajectory_catalog.resolve(goal_handle.request)
+            verified = segment if segment is not None else self.trajectory_catalog.resolve(goal_handle.request)
             if verified is None:
                 return False, "TRAJECTORY_UNAVAILABLE"
             start, trajectory = verified
@@ -606,6 +688,12 @@ class ManipulateObjectServer(Node):
             return False, runtime.reason_code
         if goal_handle.is_cancel_requested:
             return False, "CANCELED"
+        if not all(self._base_at_anchor(robot, anchor) for robot, anchor in anchors):
+            return False, "PRECONDITION_FAILED"
+        if expected_attachment is not None:
+            trusted, reason = self._verify_attach(goal.object_id, expected_attachment)
+            if not trusted:
+                return False, reason
         arm_goal = ProtectedArmTrajectory.Goal()
         arm_goal.request_id = uuid.uuid4().hex
         arm_goal.authority = ProtectedArmTrajectory.Goal.AUTH_C_MANIPULATION
@@ -624,6 +712,7 @@ class ManipulateObjectServer(Node):
             return False, "A4_REJECTED"
         self.active_arm_goal = handle
         result_future = handle.get_result_async()
+        last_base_check = 0.
         try:
             while rclpy.ok() and not goal_handle.is_cancel_requested:
                 runtime = self._ensure_runtime(goal, execution)
@@ -632,6 +721,16 @@ class ManipulateObjectServer(Node):
                         f"Canceling A4 goal {goal.execution_id}: {runtime.reason_code}")
                     self._wait_future(handle.cancel_goal_async(), 1.0)
                     return False, "CANCEL_UNCERTAIN"
+                if expected_attachment is not None:
+                    trusted, reason = self._verify_attach(goal.object_id, expected_attachment)
+                    if not trusted:
+                        self._wait_future(handle.cancel_goal_async(), 1.0)
+                        return False, reason
+                if anchors and _boot_now() - last_base_check >= .05:
+                    last_base_check = _boot_now()
+                    if not all(self._base_at_anchor(robot, anchor) for robot, anchor in anchors):
+                        self._wait_future(handle.cancel_goal_async(), 1.0)
+                        return False, "CANCEL_UNCERTAIN"
                 if result_future.done():
                     break
                 time.sleep(0.01)
@@ -844,13 +943,37 @@ class ManipulateObjectServer(Node):
         self.active_goal = None
         return message
 
-    def _run_one_attempt(self, goal: GoalSnapshot, goal_handle, execution) -> ExecutionResult:
+    def _finish_contact(self, goal, goal_handle, execution, attached, sample, reason, retreat, anchors):
+        hold = C4StateMachine.HELD if attached else C4StateMachine.RELEASED
+        self._publish_hold(goal, hold, reason, evidence_valid=not self.mock_execution, sample=sample)
+        if retreat is None:
+            return ExecutionResult("SUCCEEDED", hold_state=hold)
+        ok, reason = self._call_arm(goal, goal_handle, execution, retreat,
+                                    expected_attachment=attached, anchors=anchors)
+        if not ok:
+            # Contact already happened. Do not retry PICK/PLACE or issue an automatic release.
+            trusted, evidence = self._verify_attach(goal.object_id, attached)
+            if not trusted:
+                hold = C4StateMachine.UNKNOWN_HOLD
+                self._publish_hold(goal, hold, evidence)
+            return ExecutionResult("UNCERTAIN", reason, "Post-contact retreat was not confirmed",
+                                   hold_state=hold)
+        return ExecutionResult("SUCCEEDED", hold_state=hold)
+
+    def _run_one_attempt(self, goal: GoalSnapshot, goal_handle, execution, plan=None) -> ExecutionResult:
         """현재 예산으로 PICK 또는 PLACE 한 번을 실행한다.
 
         부착 결과를 확인하지 못하면 성공으로 올리지 않고 UNCERTAIN으로 남긴다.
         이 함수는 차체를 움직이거나 자동 RELEASE를 수행하지 않는다.
         """
 
+        approach = plan.approach if plan is not None else None
+        retreat = plan.retreat if self.execute_post_contact and plan is not None else None
+        anchors = ()
+        if self.execute_post_contact and plan is not None:
+            anchors = ((self.robot_id, plan.base_anchor),)
+            if plan.peer_anchor is not None:
+                anchors += (plan.peer_anchor,)
         if not self.mock_execution:
             holding = goal.operation == ManipulateObject.Goal.PLACE
             trusted, reason = self._wait_tool_state(goal, goal_handle, execution, holding)
@@ -859,7 +982,7 @@ class ManipulateObjectServer(Node):
         if goal.operation == ManipulateObject.Goal.PICK:
             execution.phase = Phase.PICKING
             self._publish_feedback(goal_handle, Phase.PICKING, 0.3, execution)
-            ok, reason = self._call_arm(goal, goal_handle, execution)
+            ok, reason = self._call_arm(goal, goal_handle, execution, approach, anchors=anchors)
             if not ok:
                 outcome = "UNCERTAIN" if reason == "CANCEL_UNCERTAIN" else (
                     "CANCELED" if reason == "CANCELED" else "FAILED")
@@ -886,14 +1009,11 @@ class ManipulateObjectServer(Node):
                     need_reobservation_move=True,
                     observation_reason="NEED_REOBSERVATION_MOVE",
                 )
-            self._publish_hold(
-                goal, C4StateMachine.HELD, reason,
-                evidence_valid=not self.mock_execution, sample=sample)
-            return ExecutionResult("SUCCEEDED", hold_state=C4StateMachine.HELD)
+            return self._finish_contact(goal, goal_handle, execution, True, sample, reason, retreat, anchors)
 
         execution.phase = Phase.PLACING
         self._publish_feedback(goal_handle, Phase.PLACING, 0.45, execution)
-        ok, reason = self._call_arm(goal, goal_handle, execution)
+        ok, reason = self._call_arm(goal, goal_handle, execution, approach, anchors=anchors)
         if not ok:
             outcome = "UNCERTAIN" if reason == "CANCEL_UNCERTAIN" else (
                 "CANCELED" if reason == "CANCELED" else "FAILED")
@@ -920,10 +1040,7 @@ class ManipulateObjectServer(Node):
                 need_reobservation_move=True,
                 observation_reason="NEED_REOBSERVATION_MOVE",
             )
-        self._publish_hold(
-            goal, C4StateMachine.RELEASED, reason,
-            evidence_valid=not self.mock_execution, sample=sample)
-        return ExecutionResult("SUCCEEDED", hold_state=C4StateMachine.RELEASED)
+        return self._finish_contact(goal, goal_handle, execution, False, sample, reason, retreat, anchors)
 
     def _execute(self, goal_handle):
         """PICK/PLACE 전체 실행 순서.
@@ -957,13 +1074,21 @@ class ManipulateObjectServer(Node):
         self.active_goal = goal_handle
         self._publish_feedback(goal_handle, Phase.CHECKING, 0.05, execution)
         if goal.has_candidate_preference:
-            return self._finish(goal_handle, execution, ExecutionResult(
-                "FAILED", "CANDIDATE_NOT_CONNECTED",
-                "candidate preference validation is not connected to C3"))
-        if not self.mock_execution and self.trajectory_catalog.resolve(goal_handle.request) is None:
-            return self._finish(goal_handle, execution, ExecutionResult(
-                "FAILED", "TRAJECTORY_UNAVAILABLE",
-                "No verified trajectory matches this execution and target pose"))
+            if self._candidate_hint_matches(goal_handle.request):
+                self.get_logger().debug("Candidate preference matches the requested target")
+            else:
+                self.get_logger().info("Candidate preference ignored; checking the verified requested target")
+        plan = None
+        if not self.mock_execution:
+            plan = self.trajectory_catalog.resolve_plan(goal_handle.request)
+            incomplete = self.execute_post_contact and plan is not None and (
+                plan.retreat is None or plan.base_anchor is None
+                or bool(goal.peer_robot_id) != bool(plan.peer_anchor)
+                or (plan.peer_anchor is not None and plan.peer_anchor[0] != goal.peer_robot_id))
+            if plan is None or incomplete:
+                return self._finish(goal_handle, execution, ExecutionResult(
+                    "FAILED", "TRAJECTORY_UNAVAILABLE",
+                    "The verified segments for this execution and target pose are incomplete"))
 
         execution.phase = Phase.REQUESTING_LEASE
         self._publish_feedback(goal_handle, Phase.REQUESTING_LEASE, 0.1, execution)
@@ -1004,7 +1129,7 @@ class ManipulateObjectServer(Node):
                     self.attempt_started_ros_time.sec
                     + self.attempt_started_ros_time.nanosec / 1e9),
             )
-            result = self._run_one_attempt(goal, goal_handle, execution)
+            result = self._run_one_attempt(goal, goal_handle, execution, plan)
             if result.outcome != "FAILED":
                 return self._finish(goal_handle, execution, result)
 

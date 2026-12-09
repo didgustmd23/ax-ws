@@ -16,6 +16,7 @@ class C2MessageContext:
     collision: object = None
     max_text_len: int = 512
     frame: str = 'transformed'
+    draft: bool = False
 
 
 class C2MessageInput:
@@ -26,16 +27,19 @@ class C2MessageInput:
         self.robot_id = robot_id
         self.lock = threading.RLock()
         self.provider = self.adapter = None
+        self.defer_unmatched = False
+        self.ranker = None
         self.sources = {}
         self.retired = {}
         self.last_error = None
 
-    def configure(self, provider, adapter):
+    def configure(self, provider, adapter, *, defer_unmatched=False):
         """현재 관측에 대한 작업 근거 제공자와 C2 adapt_message를 명시적으로 연결합니다."""
         if not callable(provider) or not callable(adapter):
             raise ValueError('context provider and C2 message adapter must be callable')
         with self.lock:
             self.provider, self.adapter = provider, adapter
+            self.defer_unmatched = defer_unmatched
 
     def handle(self, message, now_ns):
         """정수 시각·출처·순서를 검사하고 기존 C2→C3 판정 경로로 전달합니다."""
@@ -78,10 +82,10 @@ class C2MessageInput:
         elif previous:
             if len(retired) >= 64:
                 return self._pending(message, 'C2_SESSION_LIMIT')
-            self.retired.setdefault(key, set()).add(previous[0])
         elif len(self.sources) >= 16:
             return self._pending(message, 'C2_SOURCE_LIMIT')
-        self.sources[key] = (meta.source_session_id, meta.revision, stamp)
+        if not self.defer_unmatched:
+            self._remember(key, previous, meta, stamp)
         if self.provider is None or self.adapter is None:
             return self._pending(message, 'C2_CONTEXT_UNAVAILABLE')
         context = self.provider(message)
@@ -89,8 +93,16 @@ class C2MessageInput:
             return self._pending(message, 'C2_CONTEXT_UNAVAILABLE')
         if not isinstance(context, C2MessageContext):
             return self._pending(message, 'C2_CONTEXT_INVALID')
+        if self.defer_unmatched and not context.draft:
+            self._remember(key, previous, meta, stamp)
         # 물체 ID·질량·대응 MATCH를 C2 평면으로 만들지 않는다. 상대 소유 어댑터가 검증한다.
         adapted = self.adapter(message, context.inputs, context.max_text_len, frame=context.frame)
         return prepare_c2_candidates(
             adapted, context.constraints, now_ns, robot_id=self.robot_id,
-            reachability=context.reachability, collision=context.collision)
+            reachability=context.reachability, collision=context.collision, draft=context.draft,
+            ranker=self.ranker)
+
+    def _remember(self, key, previous, meta, stamp):
+        if previous and previous[0] != meta.source_session_id:
+            self.retired.setdefault(key, set()).add(previous[0])
+        self.sources[key] = (meta.source_session_id, meta.revision, stamp)

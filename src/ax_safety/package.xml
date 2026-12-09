@@ -33,6 +33,8 @@
   <!-- safety.launch.py가 노드와 패키지 경로를 구성할 때 사용하는 실행 의존성이다. -->
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>diagnostic_msgs</exec_depend>
+  <exec_depend>ax_travel_time_ml</exec_depend>
 
 
   <!-- ament가 package.xml과 CMake 설치 결과를 검증할 때 사용하는 테스트 의존성이다. -->

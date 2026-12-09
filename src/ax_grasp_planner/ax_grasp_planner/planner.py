@@ -1,5 +1,5 @@
 """관측 표면에서 흡착 후보를 만들며 실제 도달성과 충돌 검증을 요구합니다."""
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import math
@@ -141,7 +141,7 @@ def checked(candidate, reachability, collision):
         return False
 
 
-def plan_candidates(surface, constraints, now_s, *, reachability=None, collision=None):
+def plan_candidates(surface, constraints, now_s, *, reachability=None, collision=None, draft=False, ranker=None):
     """관측 표면과 공구 조건에서 검증된 흡착 후보와 기본 순위를 만듭니다."""
     # 관측·공구 조건 → 후보 생성 → 도달·충돌 필터 → 규칙 점수 순으로 계산합니다.
     # C3 사유 코드는 공통 계약 추가 제안입니다. 재관측·전략 전환·작업 종료를 여기서 대신 결정하지 않습니다.
@@ -175,7 +175,7 @@ def plan_candidates(surface, constraints, now_s, *, reachability=None, collision
             or not 0 <= surface.mass_kg <= constraints.max_mass_kg
             or not 0 <= surface.flatness_error_m <= constraints.max_flatness_error_m):
         return invalid('TOOL_CONDITIONS_NOT_MET')
-    if reachability is None or collision is None:
+    if not draft and (reachability is None or collision is None):
         # C-07: 검증기 미제공과, 제공된 검증기가 후보를 불가능하다고 판정한 경우를 구분합니다.
         return invalid('VALIDATORS_UNAVAILABLE')
     try:
@@ -210,10 +210,22 @@ def plan_candidates(surface, constraints, now_s, *, reachability=None, collision
         candidate_data = [surface.object_id, surface.scene_revision,
                           asdict(target), asdict(constraints)]
         candidate_id = identifier('cand-', candidate_data)
-        candidate = Candidate(candidate_id, target, approach, retreat, score)
-        if checked(candidate, reachability, collision):
+        candidate = Candidate(candidate_id, target, approach, retreat, score,
+                              reachable=not draft, collision_free=not draft)
+        if draft or checked(candidate, reachability, collision):
             result.append(candidate)
-    result.sort(key=lambda candidate: (-candidate.rule_score, candidate.candidate_id))
+    if ranker is not None and result and not draft:
+        try:
+            scores = ranker(surface, result)
+            if (scores is not None and len(scores) == len(result)
+                    and all(math.isfinite(score) and 0 <= score <= 1 for score in scores)):
+                result = [replace(candidate, success_probability=score)
+                          for candidate, score in zip(result, scores)]
+        except (ValueError, TypeError, RuntimeError):
+            # An unusable model falls back to the deterministic verified-candidate order.
+            pass
+    result.sort(key=lambda candidate: (-candidate.success_probability,
+                                       -candidate.rule_score, candidate.candidate_id))
     # 학습 모델이 없으므로 성공 확률은 -1입니다. 같은 점수는 후보 ID로 정렬해 결과를 일정하게 합니다.
     if not result:
         # C-02: 검증 실패·예외로 후보가 전부 제거돼도 좌표를 만들어 실행 가능하다고 하지 않습니다.
@@ -222,7 +234,7 @@ def plan_candidates(surface, constraints, now_s, *, reachability=None, collision
         'cset-', [asdict(surface), asdict(constraints), [asdict(c) for c in result]])
     return Plan(surface.robot_id, surface.object_id, surface.scene_revision,
                 constraints.version, surface.frame_id, surface.stamp_s,
-                constraints.candidate_ttl_s, set_id, tuple(result))
+                constraints.candidate_ttl_s, set_id, tuple(result), 'UNSCREENED_GEOMETRY_DRAFT' if draft else '')
 
 
 def select_candidate(plan, now_s, *, scene_revision, constraint_version,

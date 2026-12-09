@@ -12,6 +12,12 @@ export AX_SIM_CAMERA_RATE_HZ=15
 export AX_SIM_LAZY_CAMERAS=true
 export AX_SIM_SERIAL_POSTUPDATES=true
 
+if [[ "${1:-}" == "--team" ]]; then
+    shift
+    runner="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/run_gazebo_team_session.py"
+    exec python3 "$runner" "$@"
+fi
+
 case "$#:${1:-}" in
     0:) ;;
     1:--rtf1)
@@ -30,7 +36,7 @@ case "$#:${1:-}" in
             export AX_SIM_CLOCK_MAX_HZ=50
         fi
         ;;
-    *) printf 'Usage: bash %s [--rtf1]\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: bash %s [--rtf1 | --team [launch arguments]]\n' "$0" >&2; exit 2 ;;
 esac
 
 exec ros2 launch ax_control simulation.launch.py \

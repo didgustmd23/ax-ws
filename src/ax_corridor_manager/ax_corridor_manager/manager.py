@@ -160,13 +160,16 @@ class CorridorManager:
             return side in ('west', 'east')
         return rule is None or side == rule
 
-    def _missing_entry_authority(self, corridor, robot):
+    def _entry_rejection(self, corridor, robot):
         rule = self.entry_rules.get(corridor)
         if not rule:
-            return False
+            return ''
+        if rule == 'emergency' and self.emergency_assignments.get(robot, 0.0) <= self.clock():
+            return 'AUTHORITY_INVALID'
         state, _, side = self._observation(robot, corridor)
-        return (state != APPROACHING or not self._authorized_side(corridor, side)
-                or (rule == 'emergency' and self.emergency_assignments.get(robot, 0.0) <= self.clock()))
+        if state != APPROACHING or side is None:
+            return 'CORRIDOR_BLOCKED'
+        return '' if self._authorized_side(corridor, side) else 'AUTHORITY_INVALID'
 
     def _refresh(self):
         # 대기표의 만료와 물리 점유 해제는 다릅니다. 관측이 끊겨도 기존 owner/grant는 보존합니다.
@@ -261,8 +264,8 @@ class CorridorManager:
                     return self._save('entry', request_id, fingerprint, {
                         'granted': True, 'grant_id': row['grant_id'], 'reason_code': '',
                         'corridor_revision': row['revision']})
-            elif self._missing_entry_authority(corridor, robot):
-                reason = 'AUTHORITY_INVALID'
+            elif entry_rejection := self._entry_rejection(corridor, robot):
+                reason = entry_rejection
             else:
                 self.db.execute("""INSERT INTO waiters(corridor, robot, deadline) VALUES (?, ?, ?)
                     ON CONFLICT(corridor, robot) DO UPDATE SET deadline=excluded.deadline""",

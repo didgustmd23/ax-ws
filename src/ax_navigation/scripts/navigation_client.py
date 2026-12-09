@@ -3,9 +3,11 @@
 import json
 import math
 import os
+from pathlib import Path
 import time
 
 from action_msgs.msg import GoalStatus
+from ament_index_python.packages import get_package_share_directory
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
 from unique_identifier_msgs.msg import UUID
@@ -83,16 +85,19 @@ class NavigationClient:
     def _health(self, message):
         valid = (message.robot_id == self.robot and message.meta.valid
                  and message.state == LocalizationHealth.OK)
-        self.watchdog.observe('localization', self._stamp(message.meta.header.stamp),
-                              self._boot(), valid)
-        self._supervise()
+        self._observe_input('localization', message.meta.header.stamp, valid)
 
     def _scan(self, source, message):
         valid = (message.header.frame_id.startswith(self.robot + '/')
                  and bool(message.ranges) and math.isfinite(message.range_min)
                  and math.isfinite(message.range_max) and 0 <= message.range_min < message.range_max
                  and all(not math.isnan(v) and v != -math.inf and v >= 0 for v in message.ranges))
-        self.watchdog.observe(source, self._stamp(message.header.stamp), self._boot(), valid)
+        self._observe_input(source, message.header.stamp, valid)
+
+    def _observe_input(self, source, stamp, valid):
+        clock = self.node.get_clock()
+        sim_now = clock.now().nanoseconds * 1e-9 if clock.ros_time_is_active else None
+        self.watchdog.observe(source, self._stamp(stamp), self._boot(), valid, sim_now=sim_now)
         self._supervise()
 
     def _input_reason(self):
@@ -176,10 +181,24 @@ class NavigationClient:
             except Exception as error:
                 self._unknown(self.current, error)
 
-    def submit(self, *, execution_id, assignment_id, assignment_generation, x, y, yaw):
+    def submit(self, *, execution_id, assignment_id, assignment_generation, x, y, yaw, precise_stop=False,
+               staging_for=''):
         return self.manager.submit(self._send, execution_id=execution_id, robot=self.robot,
             assignment_id=assignment_id, assignment_generation=assignment_generation,
-            x=x, y=y, yaw=yaw, check_ready=self._check_ready)
+            x=x, y=y, yaw=yaw, check_ready=self._check_ready, precise_stop=precise_stop,
+            staging_for=staging_for)
+
+    def submit_corridor_crossing(self, *, execution_id, assignment_id, assignment_generation,
+                                 x, y, yaw, previous_execution_id, grant_id, permit_current):
+        """Start the planned crossing after an intentional approach cancellation and new proof."""
+        def ready():
+            self._check_ready()
+            if not permit_current() or not self.recovery_status(previous_execution_id)['drive_allowed']:
+                raise RuntimeError('Current D3 reservation and post-stop A4 drive permission required')
+
+        return self.manager.submit(self._send, execution_id=execution_id, robot=self.robot,
+            assignment_id=assignment_id, assignment_generation=assignment_generation,
+            x=x, y=y, yaw=yaw, check_ready=ready, corridor_handoff=(previous_execution_id, grant_id))
 
     def submit_waiting(self, location, *, map_revision, location_revision, role, regions, footprint,
                        execution_id, assignment_id, assignment_generation):
@@ -187,8 +206,11 @@ class NavigationClient:
         x, y, yaw = waiting_goal(location, map_revision=map_revision,
                                 location_revision=location_revision, role=role,
                                 regions=regions, footprint=footprint)
+        stop_profile = ('destination' if self.robot in ('robot_1', 'robot_3')
+                        and map_revision == 3 and location.location_id == 'wait_dst' else True)
         return self.submit(execution_id=execution_id, assignment_id=assignment_id,
-                           assignment_generation=assignment_generation, x=x, y=y, yaw=yaw)
+                           assignment_generation=assignment_generation, x=x, y=y, yaw=yaw,
+                           precise_stop=stop_profile)
 
     def _check_ready(self):
         reason = self._input_reason()
@@ -217,6 +239,8 @@ class NavigationClient:
         """Trusted D dispatch only: D pairs the release and its reserved grant with this failure."""
         approval = RetryApproval.from_dispatch(self.robot, previous_execution_id, released_hold,
                                                grant, authorized_until_boot)
+        previous = self.get_execution(previous_execution_id)
+        precise_stop = previous is not None and json.loads(previous['request']).get('precise_stop', False)
 
         def ready():
             self._check_ready()
@@ -225,7 +249,7 @@ class NavigationClient:
 
         return self.manager.submit(self._send, execution_id=execution_id, robot=self.robot,
             assignment_id=assignment_id, assignment_generation=assignment_generation,
-            x=x, y=y, yaw=yaw, retry=approval, check_ready=ready)
+            x=x, y=y, yaw=yaw, retry=approval, check_ready=ready, precise_stop=precise_stop)
 
     def get_execution(self, execution_id):
         """Read this robot's persisted execution, or return None if absent."""
@@ -323,6 +347,11 @@ class NavigationClient:
         goal.pose.pose.position.x, goal.pose.pose.position.y = request['x'], request['y']
         goal.pose.pose.orientation.z = math.sin(request['yaw'] / 2)
         goal.pose.pose.orientation.w = math.cos(request['yaw'] / 2)
+        if request.get('precise_stop'):
+            share = Path(get_package_share_directory('ax_navigation'))
+            tree = ('navigate_wait_destination.xml' if request['precise_stop'] == 'destination'
+                    else 'navigate_wait.xml')
+            goal.behavior_tree = str(share / 'config' / tree)
         future = self.client.send_goal_async(goal,
             goal_uuid=UUID(uuid=list(bytes.fromhex(row['goal_uuid']))))
         future.add_done_callback(lambda done: self._accepted(row['execution_id'], done))

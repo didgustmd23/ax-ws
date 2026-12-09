@@ -6,6 +6,7 @@ Nav2·ROS는 쓰지 않는다. 조작·적재·배치·팔 후퇴·로컬 작업
       tools/tests/test_d2_live_bridge.py
 """
 import importlib.util
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,7 +23,7 @@ from ax_fleet_manager.dev_fixtures import (  # noqa: E402
     MockObservationSource, catalog_dict, make_assignment, make_spec,
 )
 from ax_fleet_manager.group_events import (  # noqa: E402
-    GoalResponse, ObservationReceived, StepResult, Tick,
+    CancelRequested, GoalResponse, ObservationReceived, StepResult, Tick,
 )
 from ax_fleet_manager.group_machine import EngineLimits  # noqa: E402
 from ax_fleet_manager.inventory import parse_catalog  # noqa: E402
@@ -30,7 +31,7 @@ from ax_fleet_manager.live_adapters import (  # noqa: E402
     D1NavigationPort, WaitingInput, actuation_fields, actuation_rejection,
 )
 from ax_fleet_manager.live_bridge import (  # noqa: E402
-    LiveBridge, admit_fixture_once, d1_events,
+    LiveBridge, admit_fixture_once, d1_events, parse_live_config,
 )
 from ax_fleet_manager.ports import MockLocalTaskPort, PortError  # noqa: E402
 from ax_fleet_manager.runtime import GroupRuntime  # noqa: E402
@@ -63,6 +64,92 @@ def load_d1_execution():
 
 
 D1 = load_d1_execution()
+
+
+class StagedRoute:
+    def __init__(self):
+        self.phase = 'approaching'
+        self.failure = ''
+        self.closed = False
+
+    def abort(self, reason):
+        self.failure = self.failure or reason
+
+    def advance(self):
+        return self.phase
+
+    def close(self):
+        self.closed = True
+
+
+def setup_staged_route(tmp_path):
+    world = World(tmp_path)
+    staged = StagedRoute()
+    world.nav.corridor_router = SimpleNamespace(
+        prepare=lambda client, _intent, _pose: staged if client.robot == 'robot_1' else None)
+    world.begin('staged_task', 'staged_box', 'robot_1', 'robot_2')
+    return world, staged
+
+
+def test_final_d1_goal_waits_for_completed_staging(tmp_path):
+    world, staged = setup_staged_route(tmp_path)
+    try:
+        run = world.runtime.registry.states['staged_task'].steps['src_nav_manipulator']
+        assert run.status == 'STAGING' and not run.goal_uuid
+        assert world.store.dispatch_row(run.execution_id)['status'] == 'SUBMITTING'
+        world.runtime.poll_navigation_routes()
+        assert not world.clients['robot_1'].sent
+        staged.phase = 'ready'
+        world.runtime.poll_navigation_routes()
+        state = world.runtime.registry.states['staged_task'].steps['src_nav_manipulator']
+        assert staged.closed and state.status == 'SENT'
+        assert world.clients['robot_1'].sent == [run.execution_id]
+        assert state.goal_uuid == world.clients['robot_1'].get_execution(run.execution_id)['goal_uuid']
+    finally:
+        world.close()
+
+
+def test_cancel_during_staging_never_sends_final_goal(tmp_path):
+    world, staged = setup_staged_route(tmp_path)
+    try:
+        world.runtime.handle('staged_task', CancelRequested())
+        assert staged.failure == 'D3_ROUTE_CANCELED'
+        world.runtime.poll_navigation_routes()
+        assert not staged.closed and not world.clients['robot_1'].sent
+        staged.phase = 'failed'
+        world.runtime.poll_navigation_routes()
+        run = world.runtime.registry.states['staged_task'].steps['src_nav_manipulator']
+        assert staged.closed and run.status == 'UNCERTAIN'
+        assert not world.clients['robot_1'].sent
+    finally:
+        world.close()
+
+
+def test_restart_during_staging_inhibits_final_goal_without_resend(tmp_path):
+    world, _ = setup_staged_route(tmp_path)
+    restarted = world.restart()
+    try:
+        restored = restarted.runtime.registry.states['staged_task']
+        assert restored.steps['src_nav_manipulator'].status == 'UNCERTAIN'
+        assert restored.inhibit and not restarted.runtime.navigation_routes
+        restarted.runtime.poll_navigation_routes()
+        assert not restarted.clients['robot_1'].sent
+    finally:
+        restarted.close()
+
+
+def test_default_live_fixture_uses_rev3_wait_locations_and_execution_ids():
+    path = ROOT / 'src' / 'ax_fleet_manager' / 'config' / 'dev_live.json'
+    _, catalog, specs, _ = parse_live_config(json.loads(path.read_text(encoding='utf-8')), ROBOTS)
+
+    assert catalog.map_revision == 3
+    assert all(spec.map_revision == 3 and spec.root_execution_id.endswith('_rev3') for spec in specs)
+    for station, wait_id in (('station_src', 'wait_src'), ('station_dst', 'wait_dst')):
+        assert catalog.get(station)['wait_location_id'] == wait_id
+        assert catalog.get(station + '_b')['wait_location_id'] == wait_id
+        wait = catalog.get(wait_id)
+        assert wait['purpose'] == 'WAIT'
+        assert set(wait['stop_poses']) == {'MANIPULATOR', 'TRANSPORTER'}
 
 
 def test_wait_destination_uses_d1_wait_validation_and_current_inventory():
@@ -269,11 +356,14 @@ class World:
     def state(self, task_id):
         return self.runtime.registry.states[task_id]
 
-    # 재시작: D2 원장과 D1 흉내를 닫고 같은 파일로 다시 연다
-    def restart(self):
+    def close(self):
         self.store.close()
         for client in self.clients.values():
             client.close()
+
+    # 재시작: D2 원장과 D1 흉내를 닫고 같은 파일로 다시 연다
+    def restart(self):
+        self.close()
         clients = {robot: FakeLiveD1(str(self.tmp_path / f'{robot}.sqlite'), robot)
                    for robot in ROBOTS}
         world = World(self.tmp_path, clients=clients)

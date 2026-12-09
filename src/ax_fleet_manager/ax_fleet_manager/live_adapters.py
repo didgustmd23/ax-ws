@@ -56,11 +56,12 @@ class D1NavigationPort:
     generates_goal_uuid = True
 
     # D1 클라이언트·카탈로그를 받는다. enabled=False면 지원하지 않는다(runtime이 보내지 않음)
-    def __init__(self, clients, catalog, enabled=False, waiting_input=None):
+    def __init__(self, clients, catalog, enabled=False, waiting_input=None, corridor_router=None):
         self.clients = dict(clients)
         self.catalog = catalog
         self.enabled = enabled
         self.waiting_input = waiting_input
+        self.corridor_router = corridor_router
         self.submitted = {}
 
     # 명시적으로 켜고, 혼합 개발 모드에서 NAVIGATION을 live로 연 경우에만 사용한다.
@@ -88,6 +89,26 @@ class D1NavigationPort:
             raise PortError('STOP_POSE_MISSING', uncertain=False)
 
         return pose
+
+    def prepare_route(self, intent):
+        """Optionally stage a cross-warehouse route before the final D1 submission."""
+        if self.corridor_router is None:
+            return None
+        client = self.clients.get(intent.robot_id)
+        if client is None:
+            raise PortUnsupported(f'D1_CLIENT_MISSING:{intent.robot_id}')
+        pose = self.stop_pose(intent)
+        if self._location_info(intent).get('purpose') == 'WAIT':
+            if self.waiting_input is None:
+                raise PortError('WAIT_INVENTORY_UNAVAILABLE', uncertain=False)
+            from ax_navigation.waiting_location import waiting_goal
+            location, options = self.waiting_input.resolve(intent)
+            try:
+                x, y, yaw = waiting_goal(location, **options)
+            except ValueError as error:
+                raise PortError('WAIT_GOAL_UNAVAILABLE', uncertain=False) from error
+            pose = dict(x=x, y=y, yaw=yaw)
+        return self.corridor_router.prepare(client, intent, pose)
 
     # D1 submit(같은 execution_id). D2 UUID는 받지 않고 D1 goal UUID를 돌려준다.
     # D1 예외는 예약 전 거절과 전송 실패를 밖에서 구분할 수 없어 모두 미확정으로 본다(보수적)

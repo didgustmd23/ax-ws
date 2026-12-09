@@ -67,6 +67,30 @@ class WatchdogTest(unittest.TestCase):
         self.assertEqual(guard.reason(9, 100), 'ROS_TIME_REWIND')
         self.assertEqual(guard.reason(9, 100), 'LOCALIZATION_MISSING')
 
+    def test_sim_input_waits_for_clock_and_retains_original_receipt_time(self):
+        guard = self.ready()
+        guard.observe('localization', 10.1, 100.05, sim_now=10.02)
+        self.assertEqual(guard.reason(10.02, 100.05), '')
+        self.assertEqual(guard.samples['localization'][0], 10.)
+        self.assertEqual(guard.reason(10.1, 100.10), '')
+        self.assertEqual(guard.samples['localization'][:2], (10.1, 100.05))
+
+    def test_future_scan_does_not_extend_old_sample_and_invalid_input_clears_queue(self):
+        guard = self.ready()
+        guard.observe('front', 10.1, 100.48, sim_now=10.02)
+        self.assertEqual(guard.reason(10.02, 100.51), 'FRONT_STALE')
+        guard.observe('front', 10.02, 100.52, False, sim_now=10.02)
+        self.assertEqual(guard.reason(10.1, 100.53), 'FRONT_INVALID')
+
+    def test_sim_input_cannot_start_navigation_from_future_or_survive_clock_rewind(self):
+        guard = watchdog.InputWatchdog()
+        guard.observe('localization', 10.1, 100., sim_now=10.0)
+        self.assertEqual(guard.reason(10.0, 100.), 'LOCALIZATION_TIME_INVALID')
+        self.assertEqual(guard.reason(9., 100.1), 'ROS_TIME_REWIND')
+        self.assertEqual(guard.reason(10.1, 100.2), 'LOCALIZATION_MISSING')
+        guard.observe('localization', 12., 100.2, sim_now=10.1)
+        self.assertEqual(guard.reason(10.1, 100.2), 'LOCALIZATION_TIME_INVALID')
+
     def test_persistent_first_cause_blocks_new_goals_after_cancel(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'ledger.sqlite'

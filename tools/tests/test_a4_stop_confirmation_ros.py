@@ -6,7 +6,10 @@ import time
 import unittest
 
 import rclpy
-from ax_interfaces.msg import ActuationState, SafetyState
+from ax_interfaces.msg import (
+    ActuationState, CorridorObservation, CorridorObservationList, CorridorState,
+    CorridorStateList, GroupTaskList, SafetyState, StateMeta,
+)
 from geometry_msgs.msg import TwistStamped
 from nav_msgs.msg import Odometry
 from rclpy.executors import SingleThreadedExecutor
@@ -57,6 +60,10 @@ class A4StopConfirmationRosTest(unittest.TestCase):
         self.states = []
         self.node.create_subscription(
             ActuationState, f'{base}/safety/actuation_state', self.states.append, 10)
+        self.addCleanup(self.cleanup)
+        self.start_gate()
+
+    def start_gate(self, *parameters):
         executable_value = os.environ.get('AX_GATE_BIN')
         self.assertTrue(executable_value, 'AX_GATE_BIN must point to the current ax_safety build')
         executable = Path(executable_value)
@@ -65,9 +72,9 @@ class A4StopConfirmationRosTest(unittest.TestCase):
             str(executable), '--ros-args', '-p', f'robot_id:={ROBOT}',
             '-p', 'use_sim_time:=false', '-p', 'stop_hold_s:=0.5',
             # 이 fixture의 joint_states는 바퀴 관절 하나뿐이라 팔 없음 역할을 명시한다(역할 미정이면 STOPPED 미확인).
-            '-p', 'stop_arm_presence:=absent'],
+            '-p', 'stop_arm_presence:=absent',
+            *[argument for value in parameters for argument in ('-p', value)]],
             env=os.environ.copy())
-        self.addCleanup(self.cleanup)
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline and self.safety_pub.get_subscription_count() == 0:
             self.executor.spin_once(timeout_sec=0.05)
@@ -188,6 +195,66 @@ class A4StopConfirmationRosTest(unittest.TestCase):
                                 for state in self.states[before:]))
             self.assertFalse(self.states[-1].drive_allowed)
             self.assertFalse(self.states[-1].arm_allowed)
+
+    def test_live_corridor_permit_reaches_the_drive_output_and_expires(self):
+        self.process.terminate()
+        self.process.wait(timeout=3)
+        self.start_gate('enable_simulation_drive:=true', 'operational_permits_verified:=true',
+                        'travel_envelope_verified:=true', 'fixed_body_travel_verified:=true',
+                        'require_corridor_permit:=true')
+        base = f'/ax/{ROBOT}'
+        qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        tasks = self.node.create_publisher(GroupTaskList, '/ax/fleet/tasks', qos)
+        observations = self.node.create_publisher(
+            CorridorObservationList, f'{base}/perception/corridor_observation', qos)
+        permits = self.node.create_publisher(CorridorStateList, '/ax/fleet/corridor/state', qos)
+        commands = []
+        self.node.create_subscription(TwistStamped, f'{base}/diff_drive_controller/cmd_vel',
+                                      commands.append, 10)
+
+        def drive_for(seconds, revision, owner, status, publish_permit=True):
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                self.publish_feedback(joint_feedback=False)
+                stamp = self.node.get_clock().now().to_msg()
+
+                def meta(source):
+                    fields = StateMeta(schema_version=1, valid=True, revision=revision,
+                                       source_id=source, source_session_id=source)
+                    fields.header.stamp, fields.header.frame_id = stamp, 'map'
+                    return fields
+
+                tasks.publish(GroupTaskList(meta=meta('d2-corridor-gate-test')))
+                b3 = meta('b3_corridor_observer')
+                observations.publish(CorridorObservationList(meta=b3, robot_id=ROBOT, observations=[
+                    CorridorObservation(meta=b3, robot_id=ROBOT, corridor_id='corridor_2',
+                                        observation=CorridorObservation.APPROACHING, position_valid=True),
+                ]))
+                if publish_permit:
+                    row = CorridorState(corridor_id='corridor_2', corridor_revision=revision,
+                                        state=status, owner_robot_id=owner, active_grant_id='grant-test')
+                    permits.publish(CorridorStateList(meta=meta('d3_corridor_manager'), corridors=[row]))
+                cmd = TwistStamped()
+                cmd.header.stamp = stamp
+                cmd.twist.linear.x = 0.15
+                self.cmd_pub.publish(cmd)
+                self.executor.spin_once(timeout_sec=0.005)
+                time.sleep(0.025)
+
+        drive_for(0.8, 1, 'robot_other', CorridorState.RESERVED)
+        self.assertFalse(self.states[-1].drive_allowed)
+        self.assertTrue(commands and all(c.twist.linear.x == 0.0 for c in commands))
+        drive_for(0.8, 2, ROBOT, CorridorState.RESERVED)
+        self.assertTrue(self.states[-1].drive_allowed)
+        self.assertTrue(any(c.twist.linear.x > 0.0 for c in commands))
+        drive_for(0.5, 3, ROBOT, CorridorState.BLOCKED_UNKNOWN)
+        self.assertFalse(self.states[-1].drive_allowed)
+        self.assertEqual(commands[-1].twist.linear.x, 0.0)
+        drive_for(0.6, 4, ROBOT, CorridorState.OCCUPIED)
+        self.assertTrue(self.states[-1].drive_allowed)
+        drive_for(3.5, 4, ROBOT, CorridorState.OCCUPIED, publish_permit=False)
+        self.assertFalse(self.states[-1].drive_allowed)
+        self.assertEqual(commands[-1].twist.linear.x, 0.0)
 
 
 if __name__ == '__main__':

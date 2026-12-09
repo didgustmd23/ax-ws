@@ -8,6 +8,7 @@ from launch import LaunchContext
 from launch.actions import DeclareLaunchArgument
 
 ROOT = Path(__file__).resolve().parents[2]
+WAREHOUSE_REGIONS = str(ROOT / 'src/ax_environment/config/ax_warehouse_regions.json')
 
 
 class KimTeamLaunchTests(unittest.TestCase):
@@ -33,7 +34,7 @@ class KimTeamLaunchTests(unittest.TestCase):
 
     def test_w3_uses_one_fleet_manager_and_manipulator_candidates(self):
         """같은 시계·로봇·영역을 전달하되 영역이나 허가 정책을 승인하지 않습니다."""
-        nodes = self.build(with_w3='true', regions_file='/tmp/regions.json',
+        nodes = self.build(with_w3='true', regions_file=WAREHOUSE_REGIONS,
                            corridor_database='/tmp/isolated-corridors.db')
         self.assertEqual(len(nodes), 6)
         self.assertTrue(all(node['parameters'][0]['use_sim_time'] for node in nodes))
@@ -45,12 +46,18 @@ class KimTeamLaunchTests(unittest.TestCase):
         self.assertEqual(len(managers), 1)
         config = managers[0]['parameters'][0]
         self.assertEqual(config['robot_ids'], ['robot_1', 'robot_2'])
-        self.assertEqual(config['regions_file'], '/tmp/regions.json')
+        self.assertEqual(config['regions_file'], WAREHOUSE_REGIONS)
         self.assertEqual(config['database'], '/tmp/isolated-corridors.db')
         self.assertEqual(config['fleet_tasks_topic'], '/ax/fleet/tasks')
         self.assertNotIn('grant_policy_file', config)
         self.assertNotIn('grant_policy_approved', config)
         self.assertNotIn('approved', config)
+
+    def test_regions_from_another_revision_are_rejected(self):
+        for regions_file in ('', WAREHOUSE_REGIONS):
+            with self.subTest(regions_file=regions_file), self.assertRaisesRegex(
+                    ValueError, 'regions_file map_revision=3.*launch map_revision=2'):
+                self.build(with_w3='true', regions_file=regions_file, map_revision='2')
 
     def test_explicit_grant_policy_goes_only_to_corridor_manager(self):
         policy = '/tmp/corridor-policy.json'

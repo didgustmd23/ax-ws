@@ -1,17 +1,17 @@
 {
   "fixture_id": "dev_live_four_robots",
-  "note": "미검증 가정값(시험 전용): 정차 자세는 B3 개발 영역(ax_environment/config/ax_warehouse_regions.json, approved=false)의 작업대 경계 안에서 고른 map 좌표다. 등록 지점 원장·B3 승인·실측으로 확인하지 않았다. 지도 revision 2 적용 근거 월드(6c78d56c)와 현재 월드(ed592550, 적용 보류)가 다르다. 운영·정차 정확도 근거로 쓰지 않는다.",
+  "note": "채택 지도 rev3용 개발 지점. 기존 작업대 자세는 채택 지도와 월드의 정적 겹침을 확인했다. 대기 자세는 로봇별 격리 주행을 확인했으며 실제 사용에는 승인된 B3 영역과 최신 재고가 필요하다.",
   "catalog": {
     "catalog_id": "d2_dev_live_catalog",
-    "map_revision": 2,
+    "map_revision": 3,
     "locations": {
       "station_src": {
-        "location_revision": 1, "purpose": "STATION", "zone_id": "station_src",
+        "location_revision": 2, "purpose": "STATION", "zone_id": "station_src",
         "capacity": 1, "allowed_object_classes": ["*"], "max_load_kg": 5.0, "active": true,
-        "pose": {"x": -2.2, "y": -3.8, "yaw": 0.0},
-        "stop_poses": {"MANIPULATOR": {"x": -2.2, "y": -3.0, "yaw": 0.0},
-                       "TRANSPORTER": {"x": -2.2, "y": -4.6, "yaw": 0.0}},
-        "wait_location_id": ""
+        "pose": {"x": -2.7, "y": -3.8, "yaw": 0.0},
+        "stop_poses": {"MANIPULATOR": {"x": -2.7, "y": -3.0, "yaw": 0.0},
+                       "TRANSPORTER": {"x": -2.7, "y": -4.6, "yaw": 0.0}},
+        "wait_location_id": "wait_src"
       },
       "station_src_b": {
         "location_revision": 1, "purpose": "STATION", "zone_id": "station_src",
@@ -19,7 +19,7 @@
         "pose": {"x": -0.2, "y": -3.8, "yaw": 0.0},
         "stop_poses": {"MANIPULATOR": {"x": -0.2, "y": -3.0, "yaw": 0.0},
                        "TRANSPORTER": {"x": -0.2, "y": -4.6, "yaw": 0.0}},
-        "wait_location_id": ""
+        "wait_location_id": "wait_src"
       },
       "station_dst": {
         "location_revision": 1, "purpose": "STATION", "zone_id": "station_dst",
@@ -27,14 +27,70 @@
         "pose": {"x": 14.8, "y": 0.0, "yaw": 0.0},
         "stop_poses": {"MANIPULATOR": {"x": 14.8, "y": 1.0, "yaw": 0.0},
                        "TRANSPORTER": {"x": 14.8, "y": -1.0, "yaw": 0.0}},
-        "wait_location_id": ""
+        "wait_location_id": "wait_dst"
       },
       "station_dst_b": {
-        "location_revision": 1, "purpose": "STATION", "zone_id": "station_dst",
+        "location_revision": 2, "purpose": "STATION", "zone_id": "station_dst",
         "capacity": 1, "allowed_object_classes": ["*"], "max_load_kg": 5.0, "active": true,
-        "pose": {"x": 16.8, "y": 0.0, "yaw": 0.0},
-        "stop_poses": {"MANIPULATOR": {"x": 16.8, "y": 1.0, "yaw": 0.0},
-                       "TRANSPORTER": {"x": 16.8, "y": -1.0, "yaw": 0.0}},
+        "pose": {"x": 17.5, "y": 0.0, "yaw": 0.0},
+        "stop_poses": {"MANIPULATOR": {"x": 17.5, "y": 1.0, "yaw": 0.0},
+                       "TRANSPORTER": {"x": 17.5, "y": -1.0, "yaw": 0.0}},
+        "wait_location_id": "wait_dst"
+      },
+      "wait_src": {
+        "location_revision": 1, "purpose": "WAIT", "zone_id": "wait_src",
+        "capacity": 1, "allowed_object_classes": ["*"], "max_load_kg": 5.0, "active": true,
+        "pose": {"x": -1.05, "y": 1.5, "yaw": 0.0},
+        "stop_poses": {"MANIPULATOR": {"x": -1.05, "y": 1.5, "yaw": 0.0,
+                                       "position_tolerance_m": 0.1, "yaw_tolerance_rad": 0.1},
+                       "TRANSPORTER": {"x": -1.05, "y": 1.5, "yaw": 0.0,
+                                       "position_tolerance_m": 0.1, "yaw_tolerance_rad": 0.1}},
+        "wait_location_id": ""
+      },
+      "wait_dst": {
+        "location_revision": 1, "purpose": "WAIT", "zone_id": "wait_dst",
+        "capacity": 1, "allowed_object_classes": ["*"], "max_load_kg": 5.0, "active": true,
+        "pose": {"x": 14.3, "y": 3.5, "yaw": 0.0},
+        "stop_poses": {"MANIPULATOR": {"x": 14.275, "y": 3.5, "yaw": 0.0,
+                                       "position_tolerance_m": 0.1, "yaw_tolerance_rad": 0.1},
+                       "TRANSPORTER": {"x": 14.3, "y": 3.5, "yaw": 0.0,
+                                       "position_tolerance_m": 0.1, "yaw_tolerance_rad": 0.1}},
+        "wait_location_id": ""
+      },
+      "charging_station_source": {
+        "location_revision": 1, "purpose": "STATION", "zone_id": "charging_station_source",
+        "capacity": 1, "allowed_object_classes": ["*"], "max_load_kg": 5.0, "active": true,
+        "pose": {"x": -8.2, "y": -6.5, "yaw": -1.5707963267948966},
+        "stop_poses": {"MANIPULATOR": {"x": -8.2, "y": -6.18, "yaw": -1.5707963267948966},
+                       "TRANSPORTER": {"x": -8.2, "y": -6.18, "yaw": -1.5707963267948966}},
+        "wait_location_id": ""
+      },
+      "charging_station_destination": {
+        "location_revision": 1, "purpose": "STATION", "zone_id": "charging_station_destination",
+        "capacity": 1, "allowed_object_classes": ["*"], "max_load_kg": 5.0, "active": true,
+        "pose": {"x": 24.8, "y": -6.5, "yaw": -1.5707963267948966},
+        "stop_poses": {"MANIPULATOR": {"x": 24.8, "y": -6.35, "yaw": -1.5707963267948966},
+                       "TRANSPORTER": {"x": 24.8, "y": -6.35, "yaw": -1.5707963267948966}},
+        "wait_location_id": ""
+      },
+      "recovery_wait_src": {
+        "location_revision": 1, "purpose": "WAIT", "zone_id": "recovery_wait_src",
+        "capacity": 1, "allowed_object_classes": ["*"], "max_load_kg": 5.0, "active": true,
+        "pose": {"x": -1.0, "y": 3.65, "yaw": 0.0},
+        "stop_poses": {"MANIPULATOR": {"x": -1.0, "y": 3.65, "yaw": 0.0,
+                                       "position_tolerance_m": 0.1, "yaw_tolerance_rad": 0.1},
+                       "TRANSPORTER": {"x": -1.0, "y": 3.65, "yaw": 0.0,
+                                       "position_tolerance_m": 0.1, "yaw_tolerance_rad": 0.1}},
+        "wait_location_id": ""
+      },
+      "recovery_wait_dst": {
+        "location_revision": 1, "purpose": "WAIT", "zone_id": "recovery_wait_dst",
+        "capacity": 1, "allowed_object_classes": ["*"], "max_load_kg": 5.0, "active": true,
+        "pose": {"x": 17.0, "y": 5.1, "yaw": 0.0},
+        "stop_poses": {"MANIPULATOR": {"x": 17.0, "y": 5.1, "yaw": 0.0,
+                                       "position_tolerance_m": 0.1, "yaw_tolerance_rad": 0.1},
+                       "TRANSPORTER": {"x": 17.0, "y": 5.1, "yaw": 0.0,
+                                       "position_tolerance_m": 0.1, "yaw_tolerance_rad": 0.1}},
         "wait_location_id": ""
       }
     }
@@ -43,9 +99,9 @@
     {
       "team_id": "team_dev", "task_id": "task_live_a", "object_id": "box_live_a",
       "inventory_revision": 1,
-      "source_location_id": "station_src", "source_location_revision": 1,
+      "source_location_id": "station_src", "source_location_revision": 2,
       "destination_location_id": "station_dst", "destination_location_revision": 1,
-      "map_revision": 2, "root_execution_id": "root_task_live_a", "task_revision": 1,
+      "map_revision": 3, "root_execution_id": "root_task_live_a_rev3", "task_revision": 1,
       "schedule_revision": 0, "priority": 5,
       "source_transfer_id": "task_live_a_xfer_src",
       "destination_transfer_id": "task_live_a_xfer_dst",
@@ -55,8 +111,8 @@
       "team_id": "team_dev", "task_id": "task_live_b", "object_id": "box_live_b",
       "inventory_revision": 1,
       "source_location_id": "station_src_b", "source_location_revision": 1,
-      "destination_location_id": "station_dst_b", "destination_location_revision": 1,
-      "map_revision": 2, "root_execution_id": "root_task_live_b", "task_revision": 1,
+      "destination_location_id": "station_dst_b", "destination_location_revision": 2,
+      "map_revision": 3, "root_execution_id": "root_task_live_b_rev3", "task_revision": 1,
       "schedule_revision": 0, "priority": 5,
       "source_transfer_id": "task_live_b_xfer_src",
       "destination_transfer_id": "task_live_b_xfer_dst",

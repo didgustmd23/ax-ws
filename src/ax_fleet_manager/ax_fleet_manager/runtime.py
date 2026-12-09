@@ -17,7 +17,7 @@ from dataclasses import asdict, is_dataclass, replace
 from . import group_model as gm
 from .group_events import (
     Decision, DispatchFailed, DispatchReserved, DispatchSent, GoalResponse, ObservationReceived,
-    StepResult, StoreFault, Tick,
+    RouteStaging, StepResult, StoreFault, Tick,
 )
 from .group_machine import EngineLimits, content_view, mark_lock_reserved, restore_state
 from .ports import PortError
@@ -104,6 +104,7 @@ class GroupRuntime:
                                       live_kinds=live_kinds, limits=limits)
         self.fault = None
         self.notes = []
+        self.navigation_routes = {}
         # 관측·Tick 판정 축약으로 원장 쓰기를 생략한 횟수와 그 판정 사유별 횟수((작업, 사유) → 횟수)
         self.skipped_observation_writes = 0
         self.skipped_observation_reasons = Counter()
@@ -214,6 +215,10 @@ class GroupRuntime:
 
         if intent.kind == 'CANCEL':
             if intent.operation == 'NAVIGATE_TO':
+                route = self.navigation_routes.get(intent.execution['execution_id'])
+                if route:
+                    route[3].abort('D3_ROUTE_CANCELED')
+                    return
                 port = self.ports.get('NAVIGATION')
             try:
                 if port is None or not port.supported(mode, live_kinds):
@@ -279,6 +284,10 @@ class GroupRuntime:
     def _submit_navigation(self, task_id, intent, port):
         execution_id = intent.execution['execution_id']
 
+        if any(pending.robot_id == intent.robot_id for _, pending, _, _ in self.navigation_routes.values()):
+            self.handle(task_id, DispatchFailed(execution_id, False, 'D3_ROBOT_ROUTE_BUSY'))
+            return
+
         try:
             self.store.begin_submit(execution_id)
         except DispatchAlreadyReserved as error:
@@ -288,16 +297,57 @@ class GroupRuntime:
             self._enter_fault(task_id, f'STORE_WRITE_FAILED:{error}')
             return
 
+        prepare = getattr(port, 'prepare_route', None)
+        try:
+            route = prepare(intent) if prepare else None
+        except PortError as error:
+            self._navigation_failed(task_id, execution_id, error.uncertain, error.reason)
+            return
+        if route is not None:
+            self.handle(task_id, RouteStaging(execution_id))
+            if not self.fault:
+                self.navigation_routes[execution_id] = (task_id, intent, port, route)
+            else:
+                route.close()
+            return
+        self._send_final_navigation(task_id, intent, port)
+
+    def poll_navigation_routes(self):
+        """Complete staged passages before committing the final D1 goal UUID."""
+        for execution_id, (task_id, intent, port, route) in tuple(self.navigation_routes.items()):
+            state = self.registry.states[task_id]
+            run = state.steps[intent.step_key]
+            assignment = state.assignment
+            allowed = not (self.fault or state.inhibit or state.cancel_requested or state.hold_ids)
+            allowed = (allowed and run.status == 'STAGING' and assignment is not None
+                       and assignment.assignment_id == intent.execution['assignment_id']
+                       and assignment.assignment_generation == intent.execution['assignment_generation'])
+            if not allowed:
+                route.abort('D3_ROUTE_NO_LONGER_AUTHORIZED')
+            phase = route.advance()
+            if phase not in ('ready', 'failed'):
+                continue
+            del self.navigation_routes[execution_id]
+            route.close()
+            if phase == 'ready' and allowed:
+                self._send_final_navigation(task_id, intent, port)
+            elif not self.fault:
+                self._navigation_failed(task_id, execution_id, True, route.failure or 'D3_ROUTE_FAILED')
+
+    def _navigation_failed(self, task_id, execution_id, uncertain, reason):
+        try:
+            self.store.update_dispatch(execution_id, 'UNCERTAIN' if uncertain else 'NOT_SENT')
+        except StoreError as error:
+            self._enter_fault(task_id, f'STORE_WRITE_FAILED:{error}')
+            return
+        self.handle(task_id, DispatchFailed(execution_id, uncertain, reason))
+
+    def _send_final_navigation(self, task_id, intent, port):
+        execution_id = intent.execution['execution_id']
         try:
             goal_uuid = port.dispatch(intent, None)
         except PortError as error:
-            status = 'UNCERTAIN' if error.uncertain else 'NOT_SENT'
-            try:
-                self.store.update_dispatch(execution_id, status)
-            except StoreError as store_error:
-                self._enter_fault(task_id, f'STORE_WRITE_FAILED:{store_error}')
-                return
-            self.handle(task_id, DispatchFailed(execution_id, error.uncertain, error.reason))
+            self._navigation_failed(task_id, execution_id, error.uncertain, error.reason)
             return
 
         # D1이 UUID를 돌려주지 않으면 보냈는지 알 수 없다(미확정)

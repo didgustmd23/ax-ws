@@ -350,7 +350,7 @@ class D2LiveNodeRosTest(unittest.TestCase):
             'hold_kind': {'live_kinds': '[ACTUATION,NAVIGATION,HOLD]'},
             'nav_only': {'live_kinds': '[NAVIGATION]'},
             'operational': {'mode': 'OPERATIONAL'},
-            'map_revision': {'map_revision': '3'},
+            'map_revision': {'map_revision': '2'},
             'robot_5': {'robot_ids': '[robot_1,robot_5]'},
             'same_store': {'store_path': str(self.d1_dir / 'robot_1.sqlite')},
             'nav_timeout_low': {'navigation_result_timeout_s': '29.9'},

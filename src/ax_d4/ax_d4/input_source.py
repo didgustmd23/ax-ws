@@ -45,7 +45,8 @@ def run(on_status):
             # Node 내부 목록과 분리해 보관하여 destroy_node()가 구독을 안전하게 정리하게 한다.
             self._status_subscriptions = []
             # 두 로봇의 결과를 각각 받음.
-            for robot_id in ("robot_1", "robot_2"):
+            robot_ids = self.declare_parameter("robot_ids", ["robot_1", "robot_2"]).value
+            for robot_id in robot_ids:
                 topic = f"/ax/{robot_id}/executor/status"
                 subscription = self.create_subscription(
                     RobotTaskStatus,

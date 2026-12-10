@@ -3,7 +3,9 @@ from dataclasses import asdict
 import hashlib
 import json
 import math
+from pathlib import Path
 import sqlite3
+from tempfile import NamedTemporaryFile
 import threading
 import uuid
 
@@ -36,7 +38,46 @@ class CandidatePublisher(Node):
         self.previous_content = None
         # 새 계약의 C2 입력을 기존 후보 판정에 연결한다. 작업 근거를 관측만으로 추정하지 않는다.
         self.c2_input = C2MessageInput(self.robot_id)
+        model_dir = self.declare_parameter('ranking_model_dir', '').value
+        if model_dir:
+            from .ranking import CandidateRanker
+
+            try:
+                self.c2_input.ranker = CandidateRanker(model_dir)
+            except (ImportError, OSError, ValueError, RuntimeError) as error:
+                self.get_logger().warning(f'C3 verified candidates use rule ranking: {error}')
         self.last_c2_result = None
+        evidence_dir = self.declare_parameter('gazebo_surface_evidence_dir', '').value
+        self.pending_c2 = {}
+        self.surface_evidence_enabled = bool(evidence_dir)
+        draft_dir = self.declare_parameter('gazebo_candidate_drafts_dir', '').value
+        self.draft_dir = Path(draft_dir).resolve() if draft_dir else None
+        self.last_draft = None
+        self.last_draft_wall = float('-inf')
+        if self.draft_dir is not None:
+            if not evidence_dir:
+                raise ValueError('Candidate drafts require Gazebo observation evidence')
+            self.draft_dir.mkdir(parents=True, exist_ok=True)
+        boxes_file = self.declare_parameter('gazebo_association_boxes', '').value
+        map_info_file = self.declare_parameter('gazebo_association_map_info', '').value
+        self.gazebo_association = None
+        if boxes_file or map_info_file:
+            if not (boxes_file and map_info_file and evidence_dir):
+                raise ValueError('Gazebo association requires object, map and path evidence inputs')
+            from .gazebo_association import GazeboAssociation
+
+            self.gazebo_association = GazeboAssociation(self, boxes_file, map_info_file)
+        if self.surface_evidence_enabled:
+            from c2_surface_message import adapt_message
+
+            from .prepared_surface import PreparedSurface
+
+            associate = self.gazebo_association.match if self.gazebo_association else None
+            draft_provider = self.gazebo_association.draft_inputs if self.gazebo_association else None
+            provider = PreparedSurface(evidence_dir, associate, offer_drafts=self.draft_dir is not None,
+                                       draft_provider=draft_provider)
+            self.c2_input.configure(provider, adapt_message, defer_unmatched=True)
+            self.create_timer(0.1, self.retry_c2_surface, clock=Clock(clock_type=ClockType.STEADY_TIME))
         # C2는 EVENT reliable/depth50이다. 센서 QoS나 STATE 재발행으로 취급하지 않는다.
         self.c2_subscription = self.create_subscription(
             SurfaceObservation, f'/ax/{self.robot_id}/perception/surfaces',
@@ -60,6 +101,33 @@ class CandidatePublisher(Node):
 
     def on_c2_surface(self, message):
         """C2 토픽을 받아 근거를 통과한 후보만 기존 게시 경로로 전달합니다."""
+        if not self.surface_evidence_enabled:
+            self._accept_c2_surface(message)
+            return
+        previous = self.pending_c2.get(message.camera)
+        if (previous and previous[0].meta.source_session_id == message.meta.source_session_id
+                and (message.stamp_ns, message.meta.revision) <= (
+                    previous[0].stamp_ns, previous[0].meta.revision)):
+            return
+        result = self._accept_c2_surface(message)
+        if result.reasons in (('C2_CONTEXT_UNAVAILABLE',), ('UNSCREENED_GEOMETRY_DRAFT',)):
+            if previous or len(self.pending_c2) < 4:
+                self.pending_c2[message.camera] = (message, self._steady_seconds())
+        elif previous:
+            self.pending_c2.pop(message.camera, None)
+
+    def retry_c2_surface(self):
+        now_sim = self.get_clock().now().nanoseconds
+        now_wall = self._steady_seconds()
+        for camera, (message, received) in list(self.pending_c2.items()):
+            if not 0 <= now_sim - message.stamp_ns < 1_000_000_000 or now_wall - received >= 1.:
+                self.pending_c2.pop(camera, None)
+                continue
+            if self._accept_c2_surface(message).reasons not in (
+                    ('C2_CONTEXT_UNAVAILABLE',), ('UNSCREENED_GEOMETRY_DRAFT',)):
+                self.pending_c2.pop(camera, None)
+
+    def _accept_c2_surface(self, message):
         result = self.c2_input.handle(message, self.get_clock().now().nanoseconds)
         self.last_c2_result = result
         if result.ready:
@@ -72,14 +140,37 @@ class CandidatePublisher(Node):
                 self.get_logger().error(f'C2 candidate publish rejected: {error!r}')
         elif self.c2_input.last_error:
             self.get_logger().error(f'C2 message input held: {self.c2_input.last_error}')
+        elif self.draft_dir is not None and result.reasons == ('UNSCREENED_GEOMETRY_DRAFT',):
+            self._write_candidate_draft(message, result)
+        return self.last_c2_result
+
+    def _write_candidate_draft(self, message, result):
+        identity = message.meta.source_session_id, message.meta.revision
+        now = self._steady_seconds()
+        if identity == self.last_draft or now - self.last_draft_wall < .25:
+            return
+        temporary = None
+        try:
+            with NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.draft_dir, delete=False) as output:
+                temporary = Path(output.name)
+                json.dump({'simulation_only': True, 'approved': False, 'observation_id': message.observation_id,
+                           'stamp_ns': result.stamp_ns, 'plan': asdict(result.plan)}, output, allow_nan=False)
+            temporary.replace(self.draft_dir / f'{self.robot_id}.json')
+            self.last_draft = identity
+            self.last_draft_wall = now
+        except (OSError, ValueError) as error:
+            self.get_logger().error(f'Gazebo candidate draft could not be saved: {error}')
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def publish_c2_result(self, adapted, constraints, now_ns, *,
-                          reachability=None, collision=None):
+                          reachability=None, collision=None, ranker=None):
         """C2 어댑터 결과를 검사하고 실행 가능한 후보만 기존 게시 경로에 전달합니다."""
         # 내부 호출 입구다. 노드 실행만으로 C2 결과를 구독하거나 실제 IK 검증기가 연결되지는 않는다.
         result = prepare_c2_candidates(
             adapted, constraints, now_ns, robot_id=self.robot_id,
-            reachability=reachability, collision=collision)
+            reachability=reachability, collision=collision, ranker=ranker)
         if result.ready:
             # 보류 입력은 새 후보나 성공 상태를 만들지 않는다. 기존 후보의 TTL·역순 방어는 유지한다.
             self.publish_plan(result.plan)
@@ -232,6 +323,8 @@ class CandidatePublisher(Node):
         """게시 작업과 겹치지 않게 임시 이력을 닫고 노드를 정리합니다."""
         with self._plan_lock:
             self._plan_history.close()
+        if self.gazebo_association:
+            self.gazebo_association.close()
         return super().destroy_node()
 
 

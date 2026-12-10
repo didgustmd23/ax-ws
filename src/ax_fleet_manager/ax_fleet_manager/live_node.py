@@ -16,6 +16,7 @@
 - 정차 자세·기한·주기는 개발 가정값이다. 실제 집기·적재·배치를 확인하지 않으므로 COMPLETED는 종단 완료가 아니다.
 """
 import json
+import math
 import sqlite3
 import sys
 import time
@@ -26,7 +27,7 @@ from uuid import uuid4
 
 import rclpy
 from ament_index_python.packages import get_package_share_directory
-from ax_interfaces.msg import ActuationState, InventorySnapshot, LoadState, ToolHoldState
+from ax_interfaces.msg import ActuationState, CandidateSetList, InventorySnapshot, LoadState, ToolHoldState
 from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.clock import Clock, ClockType
 from rclpy.executors import (
@@ -42,7 +43,7 @@ from sensor_msgs.msg import JointState
 from . import group_model as gm
 from .dev_counterpart import MockCounterpart
 from .group_machine import EngineLimits
-from .group_events import ObservationReceived, StartTask, Tick
+from .group_events import AssignRoles, ObservationReceived, StartTask, Tick
 from .live_adapters import D1NavigationPort, WaitingInput, actuation_fields, hold_fields, hold_observation
 from .live_bridge import LiveBridge, admit_fixture_once, parse_live_config
 from .node_config import ConfigError, node_mode, shutdown_in_progress
@@ -215,6 +216,18 @@ class LiveDevNode(Node):
         a3_goal_inputs_file = declare('a3_goal_inputs_file', '').value
         arm_profiles_file = declare('arm_retraction_profiles_file', '').value
         placement_file = declare('sim_placement_file', '').value
+        self.intake_file = declare('intake_file', '').value
+        self.intake_assignments_file = declare('intake_assignments_file', '').value
+        self.intake_trajectories_file = declare('intake_trajectories_file', '').value
+        self.require_intake_surface = declare('require_intake_surface', False).value
+        self.require_intake_post_contact = declare('require_intake_post_contact', False).value
+        self.intake_candidates = {}
+        if self.require_intake_surface and not self.intake_assignments_file:
+            raise ConfigError('C3 evidence requires prepared intake assignment')
+        if self.intake_assignments_file and not all(
+                (self.intake_file, a3_goal_inputs_file, arm_profiles_file, placement_file,
+                 corridor_regions_file, corridor_policy_file, self.intake_trajectories_file)):
+            raise ConfigError('Intake auto-assignment requires live intake, handoff and corridor inputs')
         default_file = str(Path(get_package_share_directory('ax_fleet_manager'))
                            / 'config' / 'dev_live.json')
         live_file = declare('live_file', default_file).value
@@ -227,6 +240,9 @@ class LiveDevNode(Node):
         # 주행 결과 대기 시간초과(s, 개발 가정값). 기본은 엔진 기본값 그대로
         nav_timeout = declare('navigation_result_timeout_s',
                               EngineLimits().navigation_result_timeout_s).value
+        transporter_first = declare('transporter_first_at_destination', False).value
+        if transporter_first and not (self.get_parameter('use_sim_time').value and a3_goal_inputs_file):
+            raise ConfigError('Sequential approach requires simulated time and live load evidence')
         self.stats_file = declare('stats_file', '').value
 
         live_kinds, robots, d1_dir = check_live_parameters(
@@ -262,13 +278,9 @@ class LiveDevNode(Node):
             self.arm_sessions = {robot: uuid4().hex for robot in self.arm_proofs}
 
         a3_inputs = None
+        self.a3_inputs_file = Path(a3_goal_inputs_file) if a3_goal_inputs_file else None
         if a3_goal_inputs_file:
-            inputs_file = Path(a3_goal_inputs_file)
-            if inputs_file.stat().st_size > MAX_LIVE_FILE_BYTES:
-                raise ConfigError('A3 goal inputs file too large')
-            a3_inputs = json.loads(inputs_file.read_text(encoding='utf-8'))
-            if not isinstance(a3_inputs, dict):
-                raise ConfigError('A3 goal inputs must be an object keyed by execution ID')
+            a3_inputs = self._read_intake_object(self.a3_inputs_file)
 
         waiting_input = None
         waiting_regions_file = waiting_regions_file or corridor_regions_file
@@ -314,7 +326,8 @@ class LiveDevNode(Node):
                                     locations=catalog.revisions(), mode=mode,
                                     live_kinds=live_kinds,
                                     limits=EngineLimits(
-                                        navigation_result_timeout_s=float(nav_timeout)))
+                                        navigation_result_timeout_s=float(nav_timeout),
+                                        transporter_first_at_destination=transporter_first))
         self.mock = (MockCounterpart(self.runtime, self.local, None, self._engine_clock,
                                      live_kinds=live_kinds) if self.a3 is None else None)
         self.placement = None
@@ -326,6 +339,10 @@ class LiveDevNode(Node):
                                  reconcile_timeout_s=reconcile_timeout)
 
         for robot in robots:
+            if self.require_intake_surface and robot in ('robot_1', 'robot_3'):
+                self.create_subscription(
+                    CandidateSetList, f'/ax/{robot}/manipulation/candidates',
+                    lambda msg, target=robot: self._observe_intake_candidates(target, msg), STATE_QOS)
             if robot in self.arm_proofs:
                 self.create_subscription(JointState, f'/ax/{robot}/joint_states',
                                          lambda msg, target=robot: self._on_arm(target, msg),
@@ -491,15 +508,11 @@ class LiveDevNode(Node):
         self.stats.record('cb:mock', time.perf_counter() - mark)
         self.stats.record('cb:poll_total', time.perf_counter() - started)
 
-    # D1 클라이언트 준비(입력 감시 통과 + Nav2 Action 서버 준비). 공개 API가 없어 비공개 값을 읽기만 한다
+    # D1 클라이언트 준비와 통로 경로 조회에 사용할 현재 위치를 확인한다.
     def _d1_ready(self, robot):
         if self.corridor_router is not None and self.corridor_router.robot_x(robot) is None:
             return False
-        client = self.d1_clients[robot]
-        try:
-            return not client._input_reason() and client.client.server_is_ready()
-        except Exception:  # noqa: BLE001 - 준비 확인 실패는 미준비로 본다
-            return False
+        return not self._ready_reason(robot)
 
     # 이번 실행에서 수용한 작업 중 배정 로봇 D1이 모두 준비된 작업을 시작한다. 기한을 넘기면 로그 1회
     def _start_ready_tasks(self):
@@ -508,13 +521,16 @@ class LiveDevNode(Node):
 
         for task_id in list(self.pending_start):
             state = self.runtime.registry.states[task_id]
-            if state.assignment is None:
+            if state.assignment is None or state.task_state != gm.TASK_ASSIGNED or state.cancel_requested:
                 self.pending_start.remove(task_id)
                 continue
-            if all(self._d1_ready(robot) for robot in state.assignment.robots()):
-                self.runtime.handle(task_id, StartTask())
-                self.pending_start.remove(task_id)
-                self.get_logger().info(f'작업 시작: {task_id} {state.assignment.robots()}')
+            if state.inhibit or state.hold_ids:
+                continue
+            if all(self._d1_ready(robot) for robot in state.assignment.robots()) and not self.runtime.fault:
+                decision = self.runtime.handle(task_id, StartTask())
+                if decision.next_state.task_state == gm.TASK_RUNNING:
+                    self.pending_start.remove(task_id)
+                    self.get_logger().info(f'작업 시작: {task_id} {state.assignment.robots()}')
 
         expired = time.monotonic() > self.start_deadline
         if self.pending_start and not self.start_timed_out and expired:
@@ -522,10 +538,144 @@ class LiveDevNode(Node):
             reasons = {robot: self._ready_reason(robot) for robot in self.d1_clients}
             self.get_logger().error(f'D1 준비 기한 초과, 시작 보류: {self.pending_start} {reasons}')
 
+    @staticmethod
+    def _read_intake_object(path, max_bytes=MAX_LIVE_FILE_BYTES):
+        with Path(path).open('rb') as stream:
+            raw = stream.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ConfigError('Intake inputs file too large')
+        value = json.loads(raw)
+        if not isinstance(value, dict):
+            raise ConfigError('Intake inputs must be a JSON object')
+        return value
+
+    def _ready_manipulation_inputs(self, spec, assignment, inputs, trajectories):
+        selected = {}
+        for step in spec.steps:
+            if step.operation not in ('PICK_AND_STOW', 'UNLOAD_AND_PLACE'):
+                continue
+            source = step.operation == 'PICK_AND_STOW'
+            identifier = gm.build_execution(spec, assignment, step)[0]['execution_id']
+            prepared = inputs.get(identifier)
+            if not self.a3.complete_input(prepared):
+                return {}
+            if source and self.require_intake_surface and not self._matches_intake_pick(
+                    assignment.manipulator_robot_id, spec.object_id, prepared['pick_pose']):
+                return {}
+            for operation, name, frame in (
+                    ('PICK', 'pick_pose', 'map' if source else f'{assignment.transporter_robot_id}/cargo_link'),
+                    ('PLACE', 'place_pose', f'{assignment.transporter_robot_id}/cargo_link' if source else 'map')):
+                child = gm.make_execution_id(spec.root_execution_id, step.step_key, operation, 0)
+                entry = trajectories.get(child)
+                header = prepared[name].get('header')
+                if (not isinstance(entry, dict) or entry.get('object_id') != spec.object_id
+                        or entry.get('operation') != operation or not isinstance(entry.get('target'), dict)
+                        or entry['target'].get('frame_id') != frame
+                        or not isinstance(header, dict) or header.get('frame_id') != frame
+                        or not any(isinstance(grant, dict) and isinstance(grant.get('allowed_execution_ids'), list)
+                                   and child in grant['allowed_execution_ids'] for grant in prepared['budgets'])):
+                    return {}
+                if self.require_intake_post_contact and (
+                        not isinstance(entry.get('post_contact'), dict)
+                        or not isinstance(entry.get('base_anchor'), dict)
+                        or not isinstance(entry.get('peer_anchor'), dict)
+                        or entry['peer_anchor'].get('robot_id') != assignment.transporter_robot_id):
+                    return {}
+            selected[identifier] = prepared
+        return selected
+
+    def _observe_intake_candidates(self, robot, message):
+        meta = message.meta
+        if (message.robot_id == robot and meta.schema_version == 1 and meta.revision > 0
+                and meta.source_id == 'c3_candidate_publisher' and meta.source_session_id):
+            self.intake_candidates[robot] = (message, time.monotonic())
+
+    def _matches_intake_pick(self, robot, object_id, pick):
+        snapshot = self.intake_candidates.get(robot)
+        if snapshot is None or time.monotonic() - snapshot[1] >= 1.:
+            return False
+        now = self.get_clock().now().nanoseconds
+        try:
+            pose = pick['pose']
+            position = [float(pose['position'][axis]) for axis in 'xyz']
+            orientation = [float(pose['orientation'].get(axis, 0.)) for axis in 'xyzw']
+            frame = pick['header']['frame_id']
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return False
+        for candidate_set in snapshot[0].candidate_sets:
+            meta = candidate_set.meta
+            stamp = meta.header.stamp.sec * 10**9 + meta.header.stamp.nanosec
+            if (candidate_set.object_id != object_id or candidate_set.robot_id != robot
+                    or not meta.valid or meta.source_session_id != snapshot[0].meta.source_session_id
+                    or stamp <= 0 or not 0 <= now - stamp < 1_000_000_000):
+                continue
+            for candidate in candidate_set.candidates:
+                target = candidate.tool_target
+                p, q = target.pose.position, target.pose.orientation
+                if (candidate.reachable and candidate.collision_free and target.header.frame_id == frame
+                        and math.dist(position, (p.x, p.y, p.z)) <= 1e-6
+                        and min(math.dist(orientation, (q.x, q.y, q.z, q.w)),
+                                math.dist(orientation, (-q.x, -q.y, -q.z, -q.w))) <= 1e-6):
+                    return True
+        return False
+
+    def _assign_queued_intake(self):
+        if not self.intake_assignments_file or self.runtime.fault:
+            return
+        queued = [state for state in self.runtime.registry.states.values()
+                  if state.task_state == gm.TASK_QUEUED and state.assignment is None
+                  and state.spec.input_source_id.startswith(('d2_receipt:', 'd2_register:'))
+                  and not (state.cancel_requested or state.inhibit or state.hold_ids)]
+        if not queued:
+            return
+        try:
+            prepared = self._read_intake_object(self.intake_assignments_file)
+            inputs = self._read_intake_object(self.a3_inputs_file)
+            catalog = self._read_intake_object(self.intake_trajectories_file, max_bytes=512 * 1024)
+        except (OSError, ValueError, ConfigError):
+            return
+        trajectories = catalog.get('executions')
+        if catalog.get('approved') is not True or not isinstance(trajectories, dict):
+            return
+        for state in sorted(queued, key=lambda state: -state.spec.priority):
+            spec = state.spec
+            record = prepared.get(spec.task_id)
+            if not isinstance(record, dict) or any(record.get(key) != getattr(spec, key)
+                    for key in ('root_execution_id', 'task_revision', 'map_revision', 'object_id')):
+                continue
+            if spec.destination_location_id not in self.placement.locations:
+                continue
+            manipulator = record.get('manipulator_robot_id')
+            transporter = record.get('transporter_robot_id')
+            if (manipulator not in ('robot_1', 'robot_3') or manipulator not in self.arm_proofs
+                    or transporter not in ('robot_2', 'robot_4') or transporter not in self.d1_clients):
+                continue
+            assignment = gm.Assignment('assign-' + uuid4().hex, 1, manipulator, transporter)
+            if self.runtime.registry.assignment_conflict(spec.task_id, assignment):
+                continue
+            if not all(self._d1_ready(robot) and self.a3.clients[robot].server_is_ready()
+                       for robot in assignment.robots()):
+                continue
+            required = self._ready_manipulation_inputs(spec, assignment, inputs, trajectories)
+            if not required:
+                continue
+            if any(identifier in self.a3.inputs and self.a3.inputs[identifier] != inputs[identifier]
+                   for identifier in required):
+                continue
+            self.a3.inputs.update(required)
+            decision = self.runtime.handle(spec.task_id, AssignRoles(assignment))
+            if decision.next_state.assignment == assignment and not self.runtime.fault:
+                self.pending_start.append(spec.task_id)
+                self.get_logger().info(f'입고 작업 자동 배정: {spec.task_id} {assignment.robots()}')
+
     # 로봇 D1 미준비 사유(로그용)
     def _ready_reason(self, robot):
         client = self.d1_clients[robot]
         try:
+            readiness = getattr(client, 'readiness_reason', None)
+            if readiness is not None:
+                return readiness()
+            # 개발 시험에서 이전 D1 설치본과 기존 가짜 클라이언트를 함께 허용한다.
             reason = client._input_reason()
             server = client.client.server_is_ready()
         except Exception as error:  # noqa: BLE001
@@ -536,6 +686,7 @@ class LiveDevNode(Node):
     # 진행 중 작업마다 Tick(시간초과 판정). 아무것도 바꾸지 않는 Tick은 원장에 쓰지 않는다
     def _on_tick(self):
         started = time.perf_counter()
+        self._assign_queued_intake()
         for task_id, state in list(self.runtime.registry.states.items()):
             if state.task_state not in gm.TERMINAL_TASK_STATES:
                 self.runtime.handle(task_id, Tick())
@@ -655,6 +806,7 @@ class LiveDevNode(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = None
+    intake = None
     code = 0
     stats = CallbackStats()
 
@@ -662,6 +814,14 @@ def main(args=None):
         node = LiveDevNode(stats)
         executor = TimedExecutor(stats, node.label_of)
         executor.add_node(node)
+        if node.intake_file:
+            from rclpy.parameter import Parameter
+            from .intake_node import ReceiptIntakeDevNode
+            intake = ReceiptIntakeDevNode(runtime=node.runtime, parameter_overrides=[
+                Parameter('intake_file', value=node.intake_file),
+                Parameter('use_sim_time', value=node.get_parameter('use_sim_time').value),
+            ])
+            executor.add_node(intake)
         executor.spin()
     except (ConfigError, gm.SpecError, StoreError, ValueError, OSError) as error:
         print(f'[d2_dev_live] 시작 거부: {error}', file=sys.stderr)
@@ -674,6 +834,8 @@ def main(args=None):
             raise
         get_logger('d2_dev_live').info(f'종료 신호 처리 중 spin RuntimeError를 정상 종료로 처리: {error}')
     finally:
+        if intake is not None:
+            intake.destroy_node()
         if node is not None:
             try:
                 node.write_stats()

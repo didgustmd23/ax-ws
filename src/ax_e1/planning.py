@@ -33,6 +33,9 @@ def validate_draft(draft, context):
         role, robot = step['robot_role'], step['robot_id']
         if robot and context['robot_roles'].get(robot) != role:
             raise ValueError('Robot is outside the snapshot role roster')
+        assignment = task.get('assignment', {})
+        if robot and assignment.get(role) and robot != assignment[role]:
+            raise ValueError('An existing assignment cannot be changed through a plan step')
         location = locations.get(step['location_id'])
         if (step['location_id'] and location is None
                 or step['operation'] == 'WAIT' and location != 'WAIT'

@@ -26,6 +26,7 @@ setup(
             'group_dev_publisher = ax_fleet_manager.group_node:main',
             'd2_dev_intake = ax_fleet_manager.intake_node:main',
             'd2_dev_live = ax_fleet_manager.live_node:main',
+            'd2_gazebo_receipt = ax_fleet_manager.gazebo_receipt_node:main',
         ],
     },
 )

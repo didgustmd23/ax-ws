@@ -84,6 +84,15 @@ class LocalizationSupervisor(Node):
         config_file = self.declare_parameter("config_file", "").value
         user = yaml.safe_load(Path(config_file).read_text(encoding="utf-8")) if config_file else None
         self.config = lh.merge_config(user)
+        self.anomaly_model = None
+        model_file = self.declare_parameter("anomaly_model_file", "").value
+        if model_file:
+            from localization_anomaly import DiagnosticForest
+
+            try:
+                self.anomaly_model = DiagnosticForest(model_file)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                self.get_logger().warning(f"위치 진단 모델 비활성: {error}")
         self.config_source = config_file or "기본값(localization_health.py DEFAULTS)"
         self.start_pose = None
 
@@ -497,8 +506,13 @@ class LocalizationSupervisor(Node):
         message.state = health.state
         message.position_std_m = float(health.position_std_m)
         message.yaw_std_rad = float(health.yaw_std_rad)
-        message.anomaly_score = 0.0
-        message.anomaly_model_available = False
+        anomaly = None
+        if (self.anomaly_model is not None and self.anomaly_model.map_id == self.map_id
+                and self.clock_valid and health.valid and self.inputs.amcl_stamp):
+            anomaly = self.anomaly_model.score(
+                (health.position_std_m, health.yaw_std_rad, now - self.inputs.amcl_stamp))
+        message.anomaly_score = 0.0 if anomaly is None else anomaly
+        message.anomaly_model_available = anomaly is not None
         self.publisher.publish(message)
 
     # D의 재위치 요청. 접수하면 진행 상태를 먼저 발행하고 응답한다.

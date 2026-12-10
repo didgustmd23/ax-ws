@@ -193,7 +193,7 @@ class OperationalRetract:
             set_message_fields(result, recovered['result'])
             self.phase(execution, 'UNCERTAIN', result=result, persist=False)
 
-    def accept(self, request):
+    async def accept(self, request):
         """실제 요청을 먼저 영속화하고 동일 실행 ID의 인자 변경·모의 원장 충돌을 거절합니다."""
         claimed = False
         try:
@@ -210,8 +210,18 @@ class OperationalRetract:
                 enabled = self.enabled and self.node.arm_retraction.approved
             if not replay and (not enabled or self.closed or self.failed
                                or self.store.blocked()
-                               or not isinstance(self.node.authority, RuntimeAuthority)
-                               or not self.inputs.matches(request)):
+                               or not isinstance(self.node.authority, RuntimeAuthority)):
+                return GoalResponse.REJECT
+            if not replay and request.task_kind != ExecuteLocalTask.Goal.RETRACT_ARM:
+                # Action과 FleetTasks의 도착 순서는 다를 수 있다. 새 인계가 확인되기 전에는 수락하지 않는다.
+                deadline = time.monotonic() + self.assignment_wait
+                while (not self.closed and not self.failed and time.monotonic() < deadline
+                       and not self.inputs.matches(request)
+                       and self.inputs.matches(request, pending_transfer=True)):
+                    await self.pause()
+            if not replay and (self.closed or self.failed or not self.inputs.matches(request)):
+                self.node.get_logger().warn(
+                    f'Operational goal rejected: no matching fleet state for {request.execution.step_key}')
                 return GoalResponse.REJECT
             if self.node.store.contains(request.execution.execution_id):
                 return GoalResponse.REJECT
@@ -366,9 +376,16 @@ class OperationalRetract:
                 return self.finish(handle, await self.execute_manipulation(handle))
             if handle.request.task_kind in HANDOFF_CHECKS:
                 return self.finish(handle, await self.confirm_handoff(handle))
-            fresh = self.node.arm_retraction_evidence().reason in (
+            evidence = self.node.arm_retraction_evidence()
+            while (evidence.reason == 'JOINT_FEEDBACK_AWAITING_CLOCK'
+                   and not self.closed and not self.failed and time.monotonic() < end):
+                if self.cancel_requested(handle):
+                    return self.finish(handle, task_result(ResultStatus.CANCELED))
+                await self.pause()
+                evidence = self.node.arm_retraction_evidence()
+            fresh = evidence.reason in (
                 'CONFIRMED', 'POSE_MISMATCH', 'ARM_MOVING', 'STOP_WINDOW_INCOMPLETE')
-            if (self.failed or not fresh or not self.inputs.matches(handle.request)
+            if (self.closed or self.failed or not fresh or not self.inputs.matches(handle.request)
                     or not self.client.server_is_ready()):
                 return self.finish(handle, task_result(
                     ResultStatus.FAILED, 'AUTHORITY_INVALID', '현재 관절·작업 목록·A4 서버를 확인하지 못했습니다.'))

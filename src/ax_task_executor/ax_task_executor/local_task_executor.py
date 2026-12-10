@@ -183,13 +183,11 @@ class LocalTaskExecutor(MockExecutor):
             return bool(operational and operational.handoff_enabled)
         return request.task_kind in OPERATIONAL_KINDS
 
-    def accept_goal(self, request):
+    async def accept_goal(self, request):
         """실제 작업과 모의 작업의 실행 ID가 충돌하지 않게 합니다."""
         operational = getattr(self, 'operational', None)
         if self.uses_operational_dispatch(request):
-            return operational.accept(request) if operational else GoalResponse.REJECT
-        if request.task_kind in self.manipulation.TASK_OPERATIONS:
-            return self.manipulation.accept(request)
+            return await operational.accept(request) if operational else GoalResponse.REJECT
         if operational:
             try:
                 if operational.store.lookup(request.execution.execution_id) is not None:

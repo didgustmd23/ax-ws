@@ -1,5 +1,6 @@
 """A3가 실제 관절 피드백으로 후퇴 자세와 연속 정지를 함께 확인한다."""
 
+from collections import deque
 from dataclasses import dataclass
 import json
 import math
@@ -20,6 +21,10 @@ class RetractionEvidence:
 class ArmRetractionObserver:
     """승인된 후퇴 자세가 없거나 피드백이 불명확하면 완료를 확정하지 않는다."""
 
+    FEEDBACK_TTL_S = 0.3
+    MAX_CLOCK_LEAD_S = 0.05
+    MAX_PENDING_SAMPLES = 32
+
     def __init__(self, names=(), positions=(), approved=False, tolerance=0.02):
         # 목표 관절값을 임의의 0으로 채우지 않는다. 실제 모델 담당자의 승인값이 필요하다.
         self.names = tuple(names)
@@ -37,6 +42,7 @@ class ArmRetractionObserver:
         self.since = None
         self.last_stamp = None
         self.received = None
+        self.pending = deque()
         self.evidence = RetractionEvidence('UNKNOWN', 'NO_JOINT_FEEDBACK')
 
     def update(self, message, ros_now, steady_now):
@@ -50,9 +56,12 @@ class ArmRetractionObserver:
             return self._reset('POSE_NOT_APPROVED')
         stamp = message.header.stamp.sec + message.header.stamp.nanosec * 1e-9
         if (not all(math.isfinite(x) for x in (stamp, ros_now, steady_now))
-                or stamp <= 0 or stamp > ros_now or ros_now - stamp > 0.3):
+                or stamp <= 0 or not 0 <= message.header.stamp.nanosec < 1_000_000_000
+                or stamp - ros_now > self.MAX_CLOCK_LEAD_S or ros_now - stamp > self.FEEDBACK_TTL_S
+                or (self.last_stamp is not None and ros_now < self.last_stamp)):
             return self._reset('JOINT_STAMP_INVALID')
-        if self.last_stamp is not None and stamp <= self.last_stamp:
+        previous = self.pending[-1][0] if self.pending else self.last_stamp
+        if previous is not None and stamp <= previous:
             return self._reset('JOINT_STAMP_NOT_INCREASING')
         names = tuple(message.name)
         if (len(set(names)) != len(names) or len(message.position) != len(names)
@@ -63,18 +72,24 @@ class ArmRetractionObserver:
                   for n in self.names]
         if any(not math.isfinite(x) for pair in values for x in pair):
             return self._reset('JOINT_VALUE_INVALID')
+        reason = ('POSE_MISMATCH' if any(abs(p - target) > self.tolerance
+                                         for (p, _), target in zip(values, self.positions)) else
+                  'ARM_MOVING' if any(abs(v) > 0.01 for _, v in values) else '')
+        if len(self.pending) >= self.MAX_PENDING_SAMPLES:
+            return self._reset('JOINT_FEEDBACK_STALE')
+        # /joint_states가 /clock보다 먼저 도착할 수 있다. ROS 시간이 표본에 도달할 때까지 보류한다.
+        self.pending.append((stamp, steady_now, reason))
+        return self._evaluate(ros_now, steady_now)
+
+    def _apply_sample(self, stamp, steady, reason):
         # 표본 누락 구간까지 정지한 것으로 계산하지 않는다.
-        if (self.last_stamp is None or stamp - self.last_stamp > 0.3
-                or self.received is None or steady_now - self.received > 0.3):
+        if (self.last_stamp is None or stamp - self.last_stamp > self.FEEDBACK_TTL_S
+                or self.received is None or steady - self.received > self.FEEDBACK_TTL_S):
             self.since = None
-        self.last_stamp, self.received = stamp, steady_now
-        if any(abs(p - target) > self.tolerance
-               for (p, _), target in zip(values, self.positions)):
+        self.last_stamp, self.received = stamp, steady
+        if reason:
             self.since = None
-            self.evidence = RetractionEvidence('NOT_RETRACTED', 'POSE_MISMATCH')
-        elif any(abs(v) > 0.01 for _, v in values):
-            self.since = None
-            self.evidence = RetractionEvidence('NOT_RETRACTED', 'ARM_MOVING')
+            self.evidence = RetractionEvidence('NOT_RETRACTED', reason)
         else:
             # D-06: 자세 일치와 팔 속도 ≤ 0.01 rad/s가 함께 0.5초 이어져야 한다.
             if self.since is None:
@@ -83,6 +98,26 @@ class ArmRetractionObserver:
             self.evidence = RetractionEvidence(
                 'RETRACTED' if complete else 'UNKNOWN',
                 'CONFIRMED' if complete else 'STOP_WINDOW_INCOMPLETE')
+
+    def _evaluate(self, ros_now, steady_now):
+        if (not math.isfinite(ros_now) or not math.isfinite(steady_now)
+                or (self.last_stamp is not None and ros_now < self.last_stamp)
+                or (self.pending and not 0 <= steady_now - self.pending[0][1] <= self.FEEDBACK_TTL_S)):
+            return self._reset('JOINT_FEEDBACK_STALE')
+        while self.pending and self.pending[0][0] <= ros_now:
+            stamp, received, reason = self.pending.popleft()
+            if (ros_now - stamp > self.FEEDBACK_TTL_S
+                    or steady_now - received > self.FEEDBACK_TTL_S):
+                return self._reset('JOINT_FEEDBACK_STALE')
+            self._apply_sample(stamp, received, reason)
+        if self.last_stamp is None and self.pending:
+            return RetractionEvidence('UNKNOWN', 'JOINT_FEEDBACK_AWAITING_CLOCK')
+        if (self.received is None or self.last_stamp is None
+                or not 0 <= steady_now - self.received <= self.FEEDBACK_TTL_S
+                or not 0 <= ros_now - self.last_stamp <= self.FEEDBACK_TTL_S):
+            return self._reset('JOINT_FEEDBACK_STALE')
+        if any(reason for _, _, reason in self.pending):
+            return RetractionEvidence('UNKNOWN', 'JOINT_FEEDBACK_AWAITING_CLOCK')
         return self.evidence
 
     def snapshot(self, ros_now, steady_now):
@@ -90,12 +125,7 @@ class ArmRetractionObserver:
         with self.lock:
             if not self.approved:
                 return self._reset('POSE_NOT_APPROVED')
-            if (self.received is None or self.last_stamp is None
-                    or not math.isfinite(ros_now) or not math.isfinite(steady_now)
-                    or not 0 <= steady_now - self.received <= 0.3
-                    or not 0 <= ros_now - self.last_stamp <= 0.3):
-                return self._reset('JOINT_FEEDBACK_STALE')
-            return self.evidence
+            return self._evaluate(ros_now, steady_now)
 
     def restart_window(self):
         """새 후퇴 명령 이전의 완료 관측을 새 명령의 성공 근거로 재사용하지 않습니다."""
@@ -105,6 +135,7 @@ class ArmRetractionObserver:
     def _reset(self, reason):
         """잘못된 표본은 이전의 완료 판정과 연속 정지 구간을 모두 무효화한다."""
         self.since = self.last_stamp = self.received = None
+        self.pending.clear()
         self.evidence = RetractionEvidence('UNKNOWN', reason)
         return self.evidence
 

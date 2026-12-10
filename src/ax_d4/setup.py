@@ -24,5 +24,6 @@ setup(
         "d4_main = ax_d4.d4_main:main",
         "d4_assignment_publisher = ax_d4.assignment_publisher:main",
         "d4_assignment_checks = ax_d4.assignment_checks:main",
+        "d4_team_advisory = ax_d4.advisory_node:main",
     ]},
 )

@@ -38,6 +38,17 @@ def test_clear_wait_removes_cycle_edge(tmp_path):
     assert ledger.cycles() == ()
 
 
+def test_replacing_observed_waits_preserves_unchanged_edges_and_clears_missing_ones(tmp_path):
+    ledger = DeadlockLedger(tmp_path / "d4.sqlite3")
+    ledger.replace_snapshot({"robot_1": "robot_2", "robot_2": "robot_1"}, 10.0)
+    assert ledger.cycles() == (("robot_1", "robot_2"),)
+    ledger.replace_snapshot({"robot_1": "robot_2"}, 11.0)
+    assert [(edge.waiter_id, edge.started_boottime) for edge in ledger.relations()] == [("robot_1", 10.0)]
+    assert ledger.cycles() == ()
+    ledger.replace_snapshot({}, 12.0)
+    assert ledger.relations() == ()
+
+
 def test_invalid_time_or_identifier_is_rejected(tmp_path):
     ledger = DeadlockLedger(tmp_path / "d4.sqlite3")
     with pytest.raises(DeadlockLedgerError):

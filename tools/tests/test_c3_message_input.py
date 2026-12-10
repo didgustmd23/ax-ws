@@ -113,9 +113,11 @@ def test_adapter_exception_is_held_not_propagated(connection):
 def test_actual_publisher_callback_uses_existing_plan_path(connection):
     router, message, _ = connection
     node = SimpleNamespace(c2_input=router, last_c2_result=None, publish_plan=Mock(),
+                           surface_evidence_enabled=False, draft_dir=None,
                            get_clock=lambda: SimpleNamespace(
                                now=lambda: SimpleNamespace(nanoseconds=now(message))),
                            get_logger=Mock())
+    node._accept_c2_surface = CandidatePublisher._accept_c2_surface.__get__(node)
     CandidatePublisher.on_c2_surface(node, message)
     assert node.last_c2_result.ready
     node.publish_plan.assert_called_once_with(node.last_c2_result.plan)

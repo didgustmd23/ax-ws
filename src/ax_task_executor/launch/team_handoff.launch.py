@@ -1,7 +1,8 @@
 """김성민 담당 노드를 상대 파트의 공통 경로에 연결해 실행합니다."""
 from pathlib import Path
+import os
 
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import get_package_prefix, get_package_share_directory
 from ax_corridor_manager.task_inputs import checked_task_topic, OPERATIONAL_TASK_TOPIC
 from ax_environment.regions import load_regions
 from ax_task_executor.arm_retraction import load_retraction_profiles
@@ -52,6 +53,31 @@ def setup_nodes(context):
     assignment_source = LaunchConfiguration('assignment_fleet_source').perform(context)
     with_c4 = LaunchConfiguration('with_c4').perform(context) == 'true'
     trajectories = LaunchConfiguration('c4_verified_trajectories_file').perform(context)
+    reload_trajectories = LaunchConfiguration('reload_verified_trajectories').perform(context) == 'true'
+    execute_post_contact = LaunchConfiguration('execute_post_contact').perform(context) == 'true'
+    if reload_trajectories and not task_topic.startswith('/ax/dev/'):
+        raise ValueError('Reloading trajectories requires a development task topic')
+    if execute_post_contact and not (task_topic.startswith('/ax/dev/') and trajectories and with_c4):
+        raise ValueError('Post-contact execution requires a development C4 trajectory catalog')
+    surface_evidence = LaunchConfiguration('gazebo_surface_evidence_dir').perform(context)
+    candidate_drafts = LaunchConfiguration('gazebo_candidate_drafts_dir').perform(context)
+    ranking_model = LaunchConfiguration('c3_ranking_model_dir').perform(context)
+    association_boxes = LaunchConfiguration('gazebo_association_boxes').perform(context)
+    association_map_info = LaunchConfiguration('gazebo_association_map_info').perform(context)
+    if (association_boxes or association_map_info) and not (association_boxes and association_map_info and surface_evidence):
+        raise ValueError('Gazebo association needs box geometry, map metadata and surface evidence')
+    if candidate_drafts and not surface_evidence:
+        raise ValueError('Gazebo geometry drafts need surface evidence')
+    candidate_env = {}
+    if surface_evidence:
+        if not task_topic.startswith('/ax/dev/') or with_w3 != 'true':
+            raise ValueError('Prepared Gazebo surface evidence requires the development candidate nodes')
+        adapter_path = Path(get_package_prefix('ax_perception')) / 'lib' / 'ax_perception'
+        inherited = os.environ.get('PYTHONPATH', '')
+        candidate_env['PYTHONPATH'] = os.pathsep.join(filter(None, (str(adapter_path), inherited)))
+    arm_timing = {key: float(LaunchConfiguration(key).perform(context))
+                  for key in ('retraction_duration_s', 'retraction_timeout_s', 'pick_and_place_timeout_s')
+                  if LaunchConfiguration(key).perform(context)}
     if bool(assignment_store) != bool(assignment_source):
         raise ValueError('assignment checks require both the D2 store path and exact source ID')
     remap = [(OPERATIONAL_TASK_TOPIC, task_topic)] if assignment_store else []
@@ -81,6 +107,7 @@ def setup_nodes(context):
                  parameters=[dict(common, policy='operational',
                                   enable_handoff_checks=handoff_checks == 'true',
                                   enable_pick_and_place=manipulation == 'true' and model == 'AX_1',
+                                  **(arm_timing if model == 'AX_1' else {}),
                                   **retraction)]),
             Node(package='ax_environment', executable='corridor_observer',
                  namespace=f'/ax/{robot}', name='corridor_observer', output='screen',
@@ -100,13 +127,20 @@ def setup_nodes(context):
                 package='ax_c4', executable='manipulate_object_server',
                 namespace=f'/ax/{robot}', name='manipulate_object_server', output='screen',
                 remappings=remap, parameters=[dict(common, mock_execution=False,
+                                                   reload_verified_trajectories=reload_trajectories,
+                                                   execute_post_contact=execute_post_contact,
                                                    verified_trajectories_file=trajectories)]))
         if with_w3 == 'true' and model == 'AX_1':
             # C3는 조작 역할 모델에만 시작한다. 실제 C2/C4 호출·검증기가 없으면 후보는 비어 있다.
             nodes.append(Node(
                 package='ax_grasp_planner', executable='candidate_publisher',
                 namespace=f'/ax/{robot}', name='candidate_publisher', output='screen',
-                parameters=[common]))
+                additional_env=candidate_env,
+                parameters=[dict(common, gazebo_surface_evidence_dir=surface_evidence,
+                                 gazebo_candidate_drafts_dir=candidate_drafts,
+                                 ranking_model_dir=ranking_model,
+                                 gazebo_association_boxes=association_boxes,
+                                 gazebo_association_map_info=association_map_info)]))
     if with_d4 == 'true':
         nodes.append(Node(
             package='ax_d4', executable='d4_assignment_publisher',
@@ -149,6 +183,13 @@ def generate_launch_description():
         DeclareLaunchArgument('with_w3', default_value='false'),
         DeclareLaunchArgument('with_c4', default_value='false', choices=['false', 'true']),
         DeclareLaunchArgument('c4_verified_trajectories_file', default_value=''),
+        DeclareLaunchArgument('reload_verified_trajectories', default_value='false', choices=['false', 'true']),
+        DeclareLaunchArgument('execute_post_contact', default_value='false', choices=['false', 'true']),
+        DeclareLaunchArgument('gazebo_surface_evidence_dir', default_value=''),
+        DeclareLaunchArgument('gazebo_candidate_drafts_dir', default_value=''),
+        DeclareLaunchArgument('c3_ranking_model_dir', default_value=''),
+        DeclareLaunchArgument('gazebo_association_boxes', default_value=''),
+        DeclareLaunchArgument('gazebo_association_map_info', default_value=''),
         DeclareLaunchArgument('assignment_d2_store_path', default_value=''),
         DeclareLaunchArgument('assignment_fleet_source', default_value=''),
         DeclareLaunchArgument('enable_pick_and_place', default_value='false',
@@ -161,6 +202,9 @@ def generate_launch_description():
         DeclareLaunchArgument('sim_world_name', default_value='ax_test'),
         DeclareLaunchArgument('arm_retraction_profiles_file', default_value=''),
         DeclareLaunchArgument('with_d4', default_value='false'),
+        DeclareLaunchArgument('retraction_duration_s', default_value=''),
+        DeclareLaunchArgument('retraction_timeout_s', default_value=''),
+        DeclareLaunchArgument('pick_and_place_timeout_s', default_value=''),
         DeclareLaunchArgument('corridor_database', default_value=''),
         DeclareLaunchArgument('grant_policy_file', default_value=''),
         DeclareLaunchArgument('fleet_tasks_topic', default_value=OPERATIONAL_TASK_TOPIC),

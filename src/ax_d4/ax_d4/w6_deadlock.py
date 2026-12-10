@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import math
 import sqlite3
 from dataclasses import dataclass
@@ -126,10 +127,32 @@ class DeadlockLedger:
         with self._connect() as connection:
             connection.execute("DELETE FROM wait_relations WHERE waiter_id = ?", (waiter_id,))
 
+    def replace_snapshot(self, relations: dict[str, str], now: float) -> None:
+        """Atomically replace observed relations, preserving the age of an unchanged edge."""
+        stamp = self._validate_time(now, "stamp")
+        desired = {self._validate_id(waiter, "waiter_id"): self._validate_id(target, "target_id")
+                   for waiter, target in relations.items() if waiter != target}
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            previous = {row["waiter_id"]: row for row in connection.execute("SELECT * FROM wait_relations")}
+            for waiter in previous.keys() - desired.keys():
+                connection.execute("DELETE FROM wait_relations WHERE waiter_id=?", (waiter,))
+            for waiter, target in desired.items():
+                row = previous.get(waiter)
+                if (row is not None and row["target_id"] == target
+                        and row["last_progress_boottime"] <= stamp):
+                    continue
+                connection.execute(
+                    """INSERT INTO wait_relations VALUES (?, ?, ?, ?)
+                        ON CONFLICT(waiter_id) DO UPDATE SET target_id=excluded.target_id,
+                        started_boottime=excluded.started_boottime,
+                        last_progress_boottime=excluded.last_progress_boottime""",
+                    (waiter, target, stamp, stamp))
+
     def relations(self) -> tuple[WaitRelation, ...]:
         """SQLite에 남아 있는 대기 관계를 정렬된 불변 결과로 복원한다."""
 
-        with self._connect() as connection:
+        with closing(self._connect()) as connection:
             rows = connection.execute(
                 """
                 SELECT waiter_id, target_id, started_boottime, last_progress_boottime

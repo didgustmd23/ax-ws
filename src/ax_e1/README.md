@@ -40,3 +40,24 @@ D4는 현재 스냅샷과 배정 근거를 확인한 뒤 결과를 SQLite에 남
 ```bash
 python3 -m unittest discover -s tools/tests -p test_w6_jongsu.py
 ```
+
+
+## 빌드·시험 환경
+
+ROS 2 Jazzy와 Ubuntu 24.04의 시스템 Python을 사용한다. WSL에서 Windows `.venv`의
+`Lib/site-packages`가 `PYTHONPATH`에 섞이면 NumPy가 `os.add_dll_directory`를 호출하다
+실패할 수 있으므로, 시험 전에는 ROS 환경만 초기화한다.
+
+```bash
+export PATH=/opt/ros/jazzy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+unset CMAKE_PREFIX_PATH AMENT_PREFIX_PATH PYTHONPATH PYTHONHOME
+unset CPATH CPLUS_INCLUDE_PATH C_INCLUDE_PATH LIBRARY_PATH
+source /opt/ros/jazzy/setup.bash
+rosdep install --from-paths src --ignore-src --rosdistro jazzy -r -y
+colcon build --build-base build_nosym --install-base install_nosym
+source install_nosym/setup.bash
+```
+
+`jsonschema`는 `package.xml`의 `python3-jsonschema`와 Python 패키지 의존성으로
+설치한다. 외부 inference 명령이나 Ollama를 연결하지 않은 시험은 fail-closed
+`NO_ACTION` 경로를 사용한다.

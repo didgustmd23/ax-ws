@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>ax_e3</name>
+  <version>0.1.0</version>
+  <description>E3 inference adapter for contract-safe Agent messages.</description>
+  <maintainer email="team@example.com">AX Team</maintainer>
+  <license>Apache-2.0</license>
+  <buildtool_depend>ament_python</buildtool_depend>
+  <exec_depend>python3</exec_depend>
+  <exec_depend>python3-jsonschema</exec_depend>
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

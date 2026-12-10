@@ -1,4 +1,5 @@
 """통로 원장과 요청 이력을 보존하며 정책 미합의 상태에서는 새 허가를 보류합니다."""
+
 from contextlib import contextmanager
 import hashlib
 import json
@@ -26,13 +27,26 @@ class CorridorManager:
 
     # D3는 통로 허가·점유만 관리합니다. 작업 배정·실제 주행·안전 정지는 상대 파트 책임입니다.
 
-    def __init__(self, database, corridor_ids, robot_ids, *, enabled=False, clock=boottime,
-                 grant_policy_approved=False, grant_corridors=None, entry_rules=None):
+    def __init__(
+        self,
+        database,
+        corridor_ids,
+        robot_ids,
+        *,
+        enabled=False,
+        clock=boottime,
+        grant_policy_approved=False,
+        grant_corridors=None,
+        entry_rules=None,
+    ):
         # 역할: 설정과 내부 상태를 준비합니다.
-        if (not corridor_ids or len(set(corridor_ids)) != len(corridor_ids)
-                or not robot_ids or len(set(robot_ids)) != len(robot_ids)
-                or any(not isinstance(item, str) or not item
-                       for item in (*corridor_ids, *robot_ids))):
+        if (
+            not corridor_ids
+            or len(set(corridor_ids)) != len(corridor_ids)
+            or not robot_ids
+            or len(set(robot_ids)) != len(robot_ids)
+            or any(not isinstance(item, str) or not item for item in (*corridor_ids, *robot_ids))
+        ):
             raise ValueError('unique nonempty corridor and robot IDs required')
         self.corridor_ids = tuple(corridor_ids)
         self.robot_ids = tuple(robot_ids)
@@ -40,7 +54,9 @@ class CorridorManager:
         # 영역 승인과 허가 정책 합의는 별개입니다. 합의 전에는 기존 원장만 보존합니다.
         # 기본값 False는 발급 보류입니다. True를 쓰는 회귀 시험은 실제 팀 합의를 대신하지 않습니다.
         self.grant_policy_approved = grant_policy_approved
-        self.grant_corridors = frozenset(self.corridor_ids if grant_corridors is None else grant_corridors)
+        self.grant_corridors = frozenset(
+            self.corridor_ids if grant_corridors is None else grant_corridors
+        )
         self.entry_rules = dict(entry_rules or {})
         self.clock = clock
         self.lock = threading.RLock()
@@ -73,9 +89,10 @@ class CorridorManager:
             if existing and existing != set(corridor_ids):
                 raise ValueError('corridor IDs differ from ledger; do not discard old grants')
             for corridor in corridor_ids:
-                self.db.execute('INSERT OR IGNORE INTO corridors '
-                                'VALUES (?, ?, ?, ?, 1, 0, 0)',
-                                (corridor, BLOCKED_UNKNOWN, '', ''))
+                self.db.execute(
+                    'INSERT OR IGNORE INTO corridors ' 'VALUES (?, ?, ?, ?, 1, 0, 0)',
+                    (corridor, BLOCKED_UNKNOWN, '', ''),
+                )
                 # 재시작은 점유 해제가 아닙니다. owner/grant를 보존하고 새 관측을 기다립니다.
                 self._state(corridor, BLOCKED_UNKNOWN)
             self.db.execute('UPDATE corridors SET grant_serial=0')
@@ -102,16 +119,27 @@ class CorridorManager:
         # 실제 상태가 달라질 때만 영속 revision을 올립니다. 단순 재발행은 새 상태가 아닙니다.
         # 역할: 통로 내용이 바뀔 때만 상태와 영속 수정 번호를 갱신합니다.
         row = self._row(corridor)
-        values = (state, row['owner'] if owner is None else owner,
-                  row['grant_id'] if grant is None else grant,
-                  row['entered'] if entered is None else int(entered),
-                  row['grant_serial'] if serial is None else serial)
-        previous = (row['state'], row['owner'], row['grant_id'],
-                    row['entered'], row['grant_serial'])
+        values = (
+            state,
+            row['owner'] if owner is None else owner,
+            row['grant_id'] if grant is None else grant,
+            row['entered'] if entered is None else int(entered),
+            row['grant_serial'] if serial is None else serial,
+        )
+        previous = (
+            row['state'],
+            row['owner'],
+            row['grant_id'],
+            row['entered'],
+            row['grant_serial'],
+        )
         if values == previous:
             return
-        self.db.execute("""UPDATE corridors SET state=?, owner=?, grant_id=?, entered=?,
-                           grant_serial=?, revision=revision+1 WHERE id=?""", (*values, corridor))
+        self.db.execute(
+            """UPDATE corridors SET state=?, owner=?, grant_id=?, entered=?,
+                           grant_serial=?, revision=revision+1 WHERE id=?""",
+            (*values, corridor),
+        )
         self.db.execute("UPDATE metadata SET value=value+1 WHERE key='revision'")
 
     def observe(self, robot, states, valid_for_s=1.0, *, entry_sides=None):
@@ -129,8 +157,11 @@ class CorridorManager:
                 if not complete or not valid or state not in (OUTSIDE, APPROACHING, INSIDE):
                     state = UNKNOWN
                 self.observations[robot, corridor] = (
-                    state, self.clock() + max(0.0, duration), self.observation_serial,
-                    entry_sides.get(corridor) if state in (OUTSIDE, APPROACHING) else None)
+                    state,
+                    self.clock() + max(0.0, duration),
+                    self.observation_serial,
+                    entry_sides.get(corridor) if state in (OUTSIDE, APPROACHING) else None,
+                )
             self._refresh()
 
     def assign(self, robots, valid_for_s=3.0, *, emergency_robots=()):
@@ -138,10 +169,16 @@ class CorridorManager:
         # D2가 배정한 로봇 목록을 받아 유효기간만 관리합니다. D3가 새 작업을 배정하지 않습니다.
         with self.lock:
             duration = min(3.0, valid_for_s) if math.isfinite(valid_for_s) else 0.0
-            self.assignments = {robot: self.clock() + max(0.0, duration) for robot in robots
-                                if robot in self.robot_ids}
-            self.emergency_assignments = {robot: self.assignments[robot] for robot in emergency_robots
-                                          if robot in self.assignments}
+            self.assignments = {
+                robot: self.clock() + max(0.0, duration)
+                for robot in robots
+                if robot in self.robot_ids
+            }
+            self.emergency_assignments = {
+                robot: self.assignments[robot]
+                for robot in emergency_robots
+                if robot in self.assignments
+            }
 
     def stopped(self, robot, confirmed, valid_for_s=0.3):
         # 역할: 로봇의 정지 확인 여부와 확인 기한을 보관합니다.
@@ -151,7 +188,9 @@ class CorridorManager:
 
     def _observation(self, robot, corridor):
         # 역할: 기한이 남은 통로 관측과 관측 순번을 읽습니다.
-        state, deadline, serial, side = self.observations.get((robot, corridor), (UNKNOWN, 0.0, 0, None))
+        state, deadline, serial, side = self.observations.get(
+            (robot, corridor), (UNKNOWN, 0.0, 0, None)
+        )
         return (state, serial, side) if self.clock() < deadline else (UNKNOWN, serial, None)
 
     def _authorized_side(self, corridor, side):
@@ -178,30 +217,45 @@ class CorridorManager:
         for corridor in self.corridor_ids:
             row = self._row(corridor)
             observed = {robot: self._observation(robot, corridor)[0] for robot in self.robot_ids}
-            if (not self.enabled or not self.grant_policy_approved or corridor not in self.grant_corridors
-                    or UNKNOWN in observed.values()):
+            if (
+                not self.enabled
+                or not self.grant_policy_approved
+                or corridor not in self.grant_corridors
+                or UNKNOWN in observed.values()
+            ):
                 # 발급 보류를 FREE로 표현하면 소비자가 진입 가능으로 오해할 수 있어 불명으로 둡니다.
                 self._state(corridor, BLOCKED_UNKNOWN)
             elif row['owner']:
-                others_inside = any(state == INSIDE for robot, state in observed.items()
-                                    if robot != row['owner'])
+                others_inside = any(
+                    state == INSIDE for robot, state in observed.items() if robot != row['owner']
+                )
                 if others_inside:
                     self._state(corridor, BLOCKED_UNKNOWN)
                 elif observed[row['owner']] == INSIDE:
-                    if corridor in self.entry_rules and not row['entered'] and row['state'] != RESERVED:
+                    if (
+                        corridor in self.entry_rules
+                        and not row['entered']
+                        and row['state'] != RESERVED
+                    ):
                         self._state(corridor, BLOCKED_UNKNOWN)
                     else:
                         self._state(corridor, OCCUPIED, entered=True)
                 elif not row['entered'] and (
-                        not self._authorized_side(corridor, self._observation(row['owner'], corridor)[2]) or
-                        (self.entry_rules.get(corridor) == 'emergency' and
-                         self.emergency_assignments.get(row['owner'], 0.0) <= self.clock())):
+                    not self._authorized_side(
+                        corridor, self._observation(row['owner'], corridor)[2]
+                    )
+                    or (
+                        self.entry_rules.get(corridor) == 'emergency'
+                        and self.emergency_assignments.get(row['owner'], 0.0) <= self.clock()
+                    )
+                ):
                     self._state(corridor, BLOCKED_UNKNOWN)
                 else:
                     # 밖으로 보이더라도 grant를 임의 해제하지 않습니다. ReleaseCorridor로 확인합니다.
                     self._state(corridor, OCCUPIED if row['entered'] else RESERVED)
-            elif (self.entry_rules.get(corridor) == 'emergency'
-                  and not any(deadline > self.clock() for deadline in self.emergency_assignments.values())):
+            elif self.entry_rules.get(corridor) == 'emergency' and not any(
+                deadline > self.clock() for deadline in self.emergency_assignments.values()
+            ):
                 self._state(corridor, BLOCKED_UNKNOWN)
             else:
                 self._state(corridor, BLOCKED_UNKNOWN if INSIDE in observed.values() else FREE)
@@ -211,23 +265,27 @@ class CorridorManager:
         with self._atomic():
             self._refresh()
             revision = self.db.execute(
-                "SELECT value FROM metadata WHERE key='revision'").fetchone()[0]
+                "SELECT value FROM metadata WHERE key='revision'"
+            ).fetchone()[0]
             return revision, [dict(self._row(corridor)) for corridor in self.corridor_ids]
 
     def _cached(self, method, request_id, arguments):
         # 같은 요청 번호는 같은 응답을 돌려줍니다. 번호는 같은데 내용이 달라지면 거절합니다.
         # 역할: 요청 식별자의 기존 응답과 인자 불일치를 확인합니다.
         fingerprint = hashlib.sha256(json.dumps(arguments, sort_keys=True).encode()).hexdigest()
-        row = self.db.execute('SELECT * FROM responses WHERE method=? AND request_id=?',
-                              (method, request_id)).fetchone()
+        row = self.db.execute(
+            'SELECT * FROM responses WHERE method=? AND request_id=?', (method, request_id)
+        ).fetchone()
         if row and row['fingerprint'] != fingerprint:
             return fingerprint, {'reason_code': 'DUPLICATE_REQUEST'}
         return fingerprint, json.loads(row['response']) if row else None
 
     def _save(self, method, request_id, fingerprint, response):
         # 역할: 요청 인자 지문과 응답을 원장에 함께 저장합니다.
-        self.db.execute('INSERT INTO responses VALUES (?, ?, ?, ?)',
-                        (method, request_id, fingerprint, json.dumps(response)))
+        self.db.execute(
+            'INSERT INTO responses VALUES (?, ?, ?, ?)',
+            (method, request_id, fingerprint, json.dumps(response)),
+        )
         return response
 
     def request(self, corridor, robot, request_id):
@@ -252,8 +310,10 @@ class CorridorManager:
                 reason = 'AUTHORITY_INVALID'
             elif self.assignments.get(robot, 0.0) <= self.clock():
                 reason = 'ASSIGNMENT_STALE'
-            elif (self.stops.get(robot, (False, 0))[0] is not True
-                  or self.stops.get(robot, (False, 0))[1] <= self.clock()):
+            elif (
+                self.stops.get(robot, (False, 0))[0] is not True
+                or self.stops.get(robot, (False, 0))[1] <= self.clock()
+            ):
                 # D-01: 정지 요청을 보냈다는 사실이 아니라 실제 정지 확인이 필요합니다.
                 reason = 'STOP_NOT_CONFIRMED'
             elif row['owner'] == robot:
@@ -261,35 +321,62 @@ class CorridorManager:
                 if row['state'] == BLOCKED_UNKNOWN:
                     reason = 'CORRIDOR_BLOCKED'
                 else:
-                    return self._save('entry', request_id, fingerprint, {
-                        'granted': True, 'grant_id': row['grant_id'], 'reason_code': '',
-                        'corridor_revision': row['revision']})
+                    return self._save(
+                        'entry',
+                        request_id,
+                        fingerprint,
+                        {
+                            'granted': True,
+                            'grant_id': row['grant_id'],
+                            'reason_code': '',
+                            'corridor_revision': row['revision'],
+                        },
+                    )
             elif entry_rejection := self._entry_rejection(corridor, robot):
                 reason = entry_rejection
             else:
-                self.db.execute("""INSERT INTO waiters(corridor, robot, deadline) VALUES (?, ?, ?)
+                self.db.execute(
+                    """INSERT INTO waiters(corridor, robot, deadline) VALUES (?, ?, ?)
                     ON CONFLICT(corridor, robot) DO UPDATE SET deadline=excluded.deadline""",
-                                (corridor, robot, self.clock() + 5.0))
+                    (corridor, robot, self.clock() + 5.0),
+                )
                 head = self.db.execute(
                     'SELECT robot FROM waiters WHERE corridor=? ORDER BY ticket LIMIT 1',
-                    (corridor,)).fetchone()
+                    (corridor,),
+                ).fetchone()
                 if row['state'] != FREE or row['owner']:
                     reason = 'CORRIDOR_BLOCKED'
                 elif head['robot'] != robot:
                     # D-02: 이 개발안에서는 순서 대기입니다. 전체 작업 실패 결정은 소비자 몫입니다.
                     reason = 'WAITING_TURN'
             if reason:
-                return self._save('entry', request_id, fingerprint, {
-                    'granted': False, 'grant_id': '', 'reason_code': reason,
-                    'corridor_revision': row['revision'] if row else 0})
+                return self._save(
+                    'entry',
+                    request_id,
+                    fingerprint,
+                    {
+                        'granted': False,
+                        'grant_id': '',
+                        'reason_code': reason,
+                        'corridor_revision': row['revision'] if row else 0,
+                    },
+                )
             grant = 'grant-' + uuid.uuid4().hex
             # 허가 당시의 관측 순번을 기억해, 그보다 이전 OUTSIDE로 곧바로 해제하지 못하게 합니다.
             serial = self._observation(robot, corridor)[1]
             self._state(corridor, RESERVED, owner=robot, grant=grant, entered=False, serial=serial)
             self.db.execute('DELETE FROM waiters WHERE corridor=? AND robot=?', (corridor, robot))
-            return self._save('entry', request_id, fingerprint, {
-                'granted': True, 'grant_id': grant, 'reason_code': '',
-                'corridor_revision': self._row(corridor)['revision']})
+            return self._save(
+                'entry',
+                request_id,
+                fingerprint,
+                {
+                    'granted': True,
+                    'grant_id': grant,
+                    'reason_code': '',
+                    'corridor_revision': self._row(corridor)['revision'],
+                },
+            )
 
     def release(self, corridor, robot, grant, request_id):
         # 보류는 기존 허가 삭제가 아닙니다. 소유권과 완전 이탈 증거가 맞는 정상 해제는 허용합니다.
@@ -302,16 +389,24 @@ class CorridorManager:
                 return dict({'accepted': False, 'corridor_revision': 0}, **cached)
             row = self._row(corridor)
             reason = ''
-            if (not request_id or row is None or not grant
-                    or row['owner'] != robot or row['grant_id'] != grant):
+            if (
+                not request_id
+                or row is None
+                or not grant
+                or row['owner'] != robot
+                or row['grant_id'] != grant
+            ):
                 # D-03: 잘못된 소유권을 임의로 교정하거나 현재 허가를 삭제하지 않습니다.
                 reason = 'GRANT_MISMATCH'
             elif not self.enabled:
                 reason = 'REGIONS_NOT_APPROVED'
             else:
                 state, serial, _ = self._observation(robot, corridor)
-                others = [self._observation(peer, corridor)[0]
-                          for peer in self.robot_ids if peer != robot]
+                others = [
+                    self._observation(peer, corridor)[0]
+                    for peer in self.robot_ids
+                    if peer != robot
+                ]
                 if state != OUTSIDE or serial <= row['grant_serial']:
                     reason = 'EXIT_NOT_CONFIRMED'
                 elif any(state in (UNKNOWN, INSIDE) for state in others):
@@ -319,9 +414,16 @@ class CorridorManager:
                     reason = 'CORRIDOR_BLOCKED'
             if not reason:
                 self._state(corridor, FREE, owner='', grant='', entered=False, serial=0)
-            return self._save('release', request_id, fingerprint, {
-                'accepted': not reason, 'reason_code': reason,
-                'corridor_revision': self._row(corridor)['revision'] if row else 0})
+            return self._save(
+                'release',
+                request_id,
+                fingerprint,
+                {
+                    'accepted': not reason,
+                    'reason_code': reason,
+                    'corridor_revision': self._row(corridor)['revision'] if row else 0,
+                },
+            )
 
     def close(self):
         # 역할: 보유한 원장과 내부 자원을 안전하게 닫습니다.

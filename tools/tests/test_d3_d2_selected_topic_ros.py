@@ -75,3 +75,10 @@ class D2SelectedTopicTests(unittest.TestCase):
                     if node is not None:
                         node.destroy_node()
                 rclpy.try_shutdown()
+
+
+
+if __name__ == '__main__':
+    # 역할: 명령줄에서 실행할 때 unittest가 D3 ROS 시험을 실제로 수집·실행하게 합니다.
+    # 기존 시험은 다른 시험 모듈에서 import될 수 있으므로 import 시에는 자동 실행하지 않습니다.
+    unittest.main()

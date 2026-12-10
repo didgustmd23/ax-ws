@@ -1,4 +1,5 @@
 """공통 ROS 타입으로 통로 허가를 제공하며 주행이나 안전 게이트를 직접 명령하지 않습니다."""
+
 import math
 import os
 from pathlib import Path
@@ -21,8 +22,9 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
 from tf2_ros import Buffer, TransformException, TransformListener
 
-STATE_QOS = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
-                       durability=DurabilityPolicy.TRANSIENT_LOCAL)
+STATE_QOS = QoSProfile(
+    depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL
+)
 
 
 def recent_robot_x(buffer, robot, now_ns):
@@ -47,8 +49,13 @@ def recent_robot_x(buffer, robot, now_ns):
 def stop_evidence_remaining(meta, now_ns):
     """A4 Schema 2의 식별·유효성·정규 시각을 검사해 남은 300ms 수명을 반환합니다."""
     # 공백 문자열도 식별자로 인정하지 않는다. 출처 문자열 검사는 노드 인증을 대신하지 않는다.
-    if (meta.schema_version != 2 or not meta.source_id.strip()
-            or not meta.source_session_id.strip() or meta.revision == 0 or not meta.valid):
+    if (
+        meta.schema_version != 2
+        or not meta.source_id.strip()
+        or not meta.source_session_id.strip()
+        or meta.revision == 0
+        or not meta.valid
+    ):
         return 0.0
     stamp = meta.header.stamp
     # sec에 합산하면 정상 시각처럼 보일 수 있는 비정규 nanosec도 먼저 거절한다.
@@ -71,21 +78,32 @@ class CorridorNode(Node):
         # 역할: 설정과 내부 상태를 준비합니다.
         super().__init__('corridor_manager')
         self.robots = tuple(self.declare_parameter('robot_ids', ['robot_1', 'robot_2']).value)
-        self.fleet_tasks_topic = checked_task_topic(self.declare_parameter(
-            'fleet_tasks_topic', OPERATIONAL_TASK_TOPIC).value)
-        default_regions = (Path(get_package_share_directory('ax_environment'))
-                           / 'config/ax_warehouse_regions.json')
+        self.fleet_tasks_topic = checked_task_topic(
+            self.declare_parameter('fleet_tasks_topic', OPERATIONAL_TASK_TOPIC).value
+        )
+        default_regions = (
+            Path(get_package_share_directory('ax_environment'))
+            / 'config/ax_warehouse_regions.json'
+        )
         region_path = self.declare_parameter('regions_file', '').value or str(default_regions)
         regions_data = Path(region_path).read_bytes()
         regions = parse_regions(regions_data.decode('utf-8'))
-        policy_file = self.declare_parameter('grant_policy_file', '',
-                                             ParameterDescriptor(read_only=True)).value
+        policy_file = self.declare_parameter(
+            'grant_policy_file', '', ParameterDescriptor(read_only=True)
+        ).value
         permitted_corridors, entry_rules, self.emergency_destinations = load_policy(
-            policy_file, regions_data, regions,
-            use_sim_time=self.get_parameter('use_sim_time').value, task_topic=self.fleet_tasks_topic)
+            policy_file,
+            regions_data,
+            regions,
+            use_sim_time=self.get_parameter('use_sim_time').value,
+            task_topic=self.fleet_tasks_topic,
+        )
         corridors = [item['id'] for item in regions['regions'] if item['kind'] == 'corridor']
-        self.entry_bounds = {item['id']: (item['bounds'][0], item['bounds'][2])
-                             for item in regions['regions'] if item['id'] in entry_rules}
+        self.entry_bounds = {
+            item['id']: (item['bounds'][0], item['bounds'][2])
+            for item in regions['regions']
+            if item['id'] in entry_rules
+        }
         if self.entry_bounds:
             self.tf_buffer = Buffer()
             self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -95,14 +113,24 @@ class CorridorNode(Node):
         if regions.get('simulation_only', False):
             if not database or Path(database).resolve() == Path(default_database).resolve():
                 raise ValueError('Gazebo B3 regions require a separate D3 database')
-            if not self.get_parameter('use_sim_time').value or self.fleet_tasks_topic == OPERATIONAL_TASK_TOPIC:
+            if (
+                not self.get_parameter('use_sim_time').value
+                or self.fleet_tasks_topic == OPERATIONAL_TASK_TOPIC
+            ):
                 raise ValueError('Gazebo B3 regions require sim time and a development task topic')
         self.manager = CorridorManager(
-            database or default_database, corridors, self.robots,
-            enabled=regions['approved'], grant_policy_approved=bool(permitted_corridors),
-            grant_corridors=permitted_corridors or None, entry_rules=entry_rules)
+            database or default_database,
+            corridors,
+            self.robots,
+            enabled=regions['approved'],
+            grant_policy_approved=bool(permitted_corridors),
+            grant_corridors=permitted_corridors or None,
+            entry_rules=entry_rules,
+        )
         if permitted_corridors:
-            self.get_logger().info(f'통로 허가 정책 적용: {policy_file} ({", ".join(permitted_corridors)})')
+            self.get_logger().info(
+                f'통로 허가 정책 적용: {policy_file} ({", ".join(permitted_corridors)})'
+            )
         else:
             self.get_logger().warning('통로 허가 정책 미승인: 새 허가 발급 보류, 기존 원장 보존')
         if self.fleet_tasks_topic != OPERATIONAL_TASK_TOPIC:
@@ -116,22 +144,34 @@ class CorridorNode(Node):
         self.last_state_key = None
         self.last_state_time = float('-inf')
         self.publisher = self.create_publisher(
-            CorridorStateList, '/ax/fleet/corridor/state', STATE_QOS)
+            CorridorStateList, '/ax/fleet/corridor/state', STATE_QOS
+        )
         self._input_handles = []
         for robot in self.robots:
-            self._input_handles.extend([
-                self.create_subscription(CorridorObservationList,
-                                         f'/ax/{robot}/perception/corridor_observation',
-                                         lambda message, key=robot:
-                                         self.on_observation(message, key), STATE_QOS),
-                self.create_subscription(ActuationState, f'/ax/{robot}/safety/actuation_state',
-                                         lambda message, key=robot:
-                                         self.on_stop(message, key), STATE_QOS),
-            ])
-        self._input_handles.append(self.create_subscription(
-            GroupTaskList, self.fleet_tasks_topic, self.on_tasks, STATE_QOS))
+            self._input_handles.extend(
+                [
+                    self.create_subscription(
+                        CorridorObservationList,
+                        f'/ax/{robot}/perception/corridor_observation',
+                        lambda message, key=robot: self.on_observation(message, key),
+                        STATE_QOS,
+                    ),
+                    self.create_subscription(
+                        ActuationState,
+                        f'/ax/{robot}/safety/actuation_state',
+                        lambda message, key=robot: self.on_stop(message, key),
+                        STATE_QOS,
+                    ),
+                ]
+            )
+        self._input_handles.append(
+            self.create_subscription(
+                GroupTaskList, self.fleet_tasks_topic, self.on_tasks, STATE_QOS
+            )
+        )
         self.create_service(
-            RequestCorridorEntry, '/ax/fleet/corridor/request_entry', self.on_request)
+            RequestCorridorEntry, '/ax/fleet/corridor/request_entry', self.on_request
+        )
         self.create_service(ReleaseCorridor, '/ax/fleet/corridor/release', self.on_release)
         # 안전 관련 관측은 sim time 정지 중에도 벽시계 무수신 기한을 넘기면 무효입니다.
         self.create_timer(0.2, self.publish_state, clock=Clock(clock_type=ClockType.STEADY_TIME))
@@ -146,8 +186,14 @@ class CorridorNode(Node):
         stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
         age = now - stamp_ns
         lifetime = ttl * 1_000_000_000
-        if (not meta.valid or not meta.source_session_id or meta.revision == 0
-                or now <= 0 or stamp_ns <= 0 or not 0 <= age < lifetime):
+        if (
+            not meta.valid
+            or not meta.source_session_id
+            or meta.revision == 0
+            or now <= 0
+            or stamp_ns <= 0
+            or not 0 <= age < lifetime
+        ):
             return 0.0
         return (lifetime - age) / 1_000_000_000
 
@@ -169,8 +215,11 @@ class CorridorNode(Node):
         x = recent_robot_x(self.tf_buffer, robot, self.get_clock().now().nanoseconds)
         if x is None:
             return {}
-        return {corridor: 'west' if x < west else 'east' for corridor, (west, east) in self.entry_bounds.items()
-                if x < west or x > east}
+        return {
+            corridor: 'west' if x < west else 'east'
+            for corridor, (west, east) in self.entry_bounds.items()
+            if x < west or x > east
+        }
 
     def on_observation(self, message, robot):
         # 목록과 각 통로의 로봇 번호·유효성을 모두 확인한 뒤 점유 판정에 전달합니다.
@@ -183,12 +232,21 @@ class CorridorNode(Node):
         now_ns = clock.now().nanoseconds
         stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
         # The observation and /clock may arrive in either order in Gazebo.
-        if (clock.ros_time_is_active and now_ns > 0 and 0 < stamp_ns - now_ns <= 100_000_000
-                and stamp.sec >= 0 and 0 <= stamp.nanosec < 1_000_000_000
-                and meta.valid and meta.schema_version == 1 and meta.source_id == 'b3_corridor_observer'
-                and meta.header.frame_id == 'map' and meta.source_session_id and meta.revision
-                and message.observations and all(row.position_valid and row.meta.valid
-                                                  for row in message.observations)):
+        if (
+            clock.ros_time_is_active
+            and now_ns > 0
+            and 0 < stamp_ns - now_ns <= 100_000_000
+            and stamp.sec >= 0
+            and 0 <= stamp.nanosec < 1_000_000_000
+            and meta.valid
+            and meta.schema_version == 1
+            and meta.source_id == 'b3_corridor_observer'
+            and meta.header.frame_id == 'map'
+            and meta.source_session_id
+            and meta.revision
+            and message.observations
+            and all(row.position_valid and row.meta.valid for row in message.observations)
+        ):
             queued = self.pending_observations.get(robot)
             if queued is None or stamp_ns > queued[1]:
                 self.pending_observations[robot] = (message, stamp_ns, boottime())
@@ -200,14 +258,20 @@ class CorridorNode(Node):
     def _apply_observation(self, message, robot, maximum_lifetime=1.0):
         """Apply matching B3 evidence with its remaining original lifetime."""
         duration = min(self.remaining(message.meta, 1.0), maximum_lifetime)
-        if self.entry_bounds and (message.meta.source_id != 'b3_corridor_observer'
-                                  or message.meta.header.frame_id != 'map' or message.meta.schema_version != 1):
+        if self.entry_bounds and (
+            message.meta.source_id != 'b3_corridor_observer'
+            or message.meta.header.frame_id != 'map'
+            or message.meta.schema_version != 1
+        ):
             duration = 0.0
         states = {}
         for observation in message.observations:
             lifetime = self.remaining(observation.meta, 1.0)
-            if (observation.robot_id != robot or observation.corridor_id in states
-                    or observation.meta.source_session_id != message.meta.source_session_id):
+            if (
+                observation.robot_id != robot
+                or observation.corridor_id in states
+                or observation.meta.source_session_id != message.meta.source_session_id
+            ):
                 duration = 0.0
             duration = min(duration, lifetime)
             states[observation.corridor_id] = (observation.observation, observation.position_valid)
@@ -245,9 +309,14 @@ class CorridorNode(Node):
         speeds = (message.linear_speed, message.angular_speed, message.max_joint_speed)
         # drive_allowed/arm_allowed는 명령 허가다. 둘 다 False여도 실측 STOPPED일 수 있다.
         # 만료 메시지는 기한만 0으로 두지 않고 정지 플래그도 내려 내부 상태를 일관되게 만든다.
-        stopped = (duration > 0 and message.state == ActuationState.STOPPED
-                   and all(math.isfinite(value) and value >= 0 for value in speeds)
-                   and speeds[0] <= 0.01 and speeds[1] <= 0.02 and speeds[2] <= 0.01)
+        stopped = (
+            duration > 0
+            and message.state == ActuationState.STOPPED
+            and all(math.isfinite(value) and value >= 0 for value in speeds)
+            and speeds[0] <= 0.01
+            and speeds[1] <= 0.02
+            and speeds[2] <= 0.01
+        )
         self.manager.stopped(robot, stopped, duration)
 
     def on_tasks(self, message):
@@ -259,14 +328,21 @@ class CorridorNode(Node):
         eligible = set()
         destinations = {}
         for task in message.tasks:
-            if (task.state in (task.ASSIGNED, task.RUNNING) and task.assignment_generation > 0
-                    and not task.hold_ids and not task.deferred):
+            if (
+                task.state in (task.ASSIGNED, task.RUNNING)
+                and task.assignment_generation > 0
+                and not task.hold_ids
+                and not task.deferred
+            ):
                 for robot in (task.manipulator_robot_id, task.transporter_robot_id):
                     if robot:
                         eligible.add(robot)
                         destinations.setdefault(robot, []).append(task.destination_location_id)
-        emergency = {robot for robot, locations in destinations.items() if len(locations) == 1
-                     and locations[0] in self.emergency_destinations}
+        emergency = {
+            robot
+            for robot, locations in destinations.items()
+            if len(locations) == 1 and locations[0] in self.emergency_destinations
+        }
         self.manager.assign(eligible, duration, emergency_robots=emergency)
 
     def _service(self, method, arguments, reply):
@@ -287,14 +363,19 @@ class CorridorNode(Node):
 
     def on_request(self, request, reply):
         # 역할: 통로 진입 요청을 원장의 허가 판정으로 전달합니다.
-        return self._service(self.manager.request,
-                             (request.corridor_id, request.robot_id, request.request_id), reply)
+        return self._service(
+            self.manager.request,
+            (request.corridor_id, request.robot_id, request.request_id),
+            reply,
+        )
 
     def on_release(self, request, reply):
         # 역할: 통로 해제 요청을 원장의 소유권 및 이탈 검사로 전달합니다.
-        return self._service(self.manager.release,
-                             (request.corridor_id, request.robot_id,
-                              request.grant_id, request.request_id), reply)
+        return self._service(
+            self.manager.release,
+            (request.corridor_id, request.robot_id, request.grant_id, request.request_id),
+            reply,
+        )
 
     def publish_state(self):
         # 현재 owner/grant와 영속 revision을 게시합니다. 허가 응답만으로 실제 점유를 확정하지 않습니다.
@@ -312,14 +393,30 @@ class CorridorNode(Node):
         message.meta.source_session_id = self.session
         message.meta.revision = revision
         now = self.get_clock().now().nanoseconds
-        message.meta.valid = (self.manager.enabled and self.manager.grant_policy_approved
-                              # 영역 승인·유효한 시계만으로 미합의 정책을 활성화하지 않습니다.
-                              and not self.io_failed and now > 0)
+        message.meta.valid = (
+            self.manager.enabled
+            and self.manager.grant_policy_approved
+            # 영역 승인·유효한 시계만으로 미합의 정책을 활성화하지 않습니다.
+            and not self.io_failed
+            and now > 0
+        )
         message.meta.validity_reason = (
-            '' if message.meta.valid else
-            'CORRIDOR_LEDGER_FAILED' if self.io_failed else
-            'REGIONS_NOT_APPROVED' if not self.manager.enabled else
-            'AUTHORITY_INVALID' if not self.manager.grant_policy_approved else 'CLOCK_INVALID')
+            ''
+            if message.meta.valid
+            else (
+                'CORRIDOR_LEDGER_FAILED'
+                if self.io_failed
+                else (
+                    'REGIONS_NOT_APPROVED'
+                    if not self.manager.enabled
+                    else (
+                        'AUTHORITY_INVALID'
+                        if not self.manager.grant_policy_approved
+                        else 'CLOCK_INVALID'
+                    )
+                )
+            )
+        )
         for row in rows:
             state = CorridorState()
             state.corridor_id = row['id']

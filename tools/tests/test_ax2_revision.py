@@ -103,7 +103,8 @@ class Ax2Revision(unittest.TestCase):
 
     def test_worlds_three_clear_corridors_and_two_color_samples(self):
         self.assertEqual({p.relative_to(ROOT).as_posix() for p in ROOT.rglob('*.world')
-                          if not any(part in ('build','install','log') or part.startswith('.')
+                          if not any(part in ('build','install','log') or
+                                     part.startswith(('build_', 'install_', 'log_', '.'))
                                      for part in p.relative_to(ROOT).parts)},
                          {'src/ax_description/worlds/planned/'+name for name in WORLDS})
         for world_name in WORLDS:

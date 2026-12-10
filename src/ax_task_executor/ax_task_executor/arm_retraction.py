@@ -102,7 +102,8 @@ class ArmRetractionObserver:
     def _evaluate(self, ros_now, steady_now):
         if (not math.isfinite(ros_now) or not math.isfinite(steady_now)
                 or (self.last_stamp is not None and ros_now < self.last_stamp)
-                or (self.pending and not 0 <= steady_now - self.pending[0][1] <= self.FEEDBACK_TTL_S)):
+                or (self.pending and not 0 <= steady_now - self.pending[0][1]
+                    <= self.FEEDBACK_TTL_S)):
             return self._reset('JOINT_FEEDBACK_STALE')
         while self.pending and self.pending[0][0] <= ros_now:
             stamp, received, reason = self.pending.popleft()

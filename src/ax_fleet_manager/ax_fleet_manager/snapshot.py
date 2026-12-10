@@ -6,7 +6,7 @@
 from . import group_model as gm
 
 GROUP_TASK_STATUS_FIELDS = (
-    'team_id', 'task_id', 'task_revision', 'state', 'priority', 'schedule_revision',
+    'team_id', 'task_id', 'task_revision', 'state', 'assignment_id', 'priority', 'schedule_revision',
     'deferred', 'object_id', 'source_location_id', 'destination_location_id',
     'manipulator_robot_id', 'transporter_robot_id', 'assignment_generation', 'transfer_id',
     'transfer_state', 'hold_ids', 'failure_event_id',
@@ -23,6 +23,7 @@ def task_status_fields(state):
         'task_id': spec.task_id,
         'task_revision': spec.task_revision,
         'state': state.task_state,
+        'assignment_id': assignment.assignment_id if assignment else '',
         'priority': spec.priority,
         'schedule_revision': spec.schedule_revision,
         'deferred': False,

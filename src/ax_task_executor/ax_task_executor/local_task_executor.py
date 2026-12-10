@@ -36,6 +36,7 @@ from ax_task_executor.lease_check import (
     default_lease_db, DevPolicyAuthority, fill_lease_reply,
     LEASE_SERVICE_QOS, LeaseChecker, LeaseLedger)
 from ax_task_executor.lease_topics import LeaseTopics
+from ax_task_executor.manipulation_dispatcher import ManipulationDispatcher
 from ax_task_executor.mock_executor import execute_action_name, MockExecutor
 from ax_task_executor.operational_retract import OPERATIONAL_KINDS, OperationalRetract
 from ax_task_executor.runtime_authority import RuntimeAuthority
@@ -172,6 +173,8 @@ class LocalTaskExecutor(MockExecutor):
             'dev_allow/dev_deny는 개발 시험 전용입니다.')
         # 모의 계산과 다른 원장·dispatcher를 사용한다. 기본값으로 실제 후퇴를 열지 않는다.
         self.operational = OperationalRetract(self)
+        # A3 내부 PICK/PLACE 요청은 기존 C4 ManipulateObject Action으로 전달합니다.
+        self.manipulation = ManipulationDispatcher(self)
         self.server.register_handle_accepted_callback(self.on_goal_accepted)
 
     def uses_operational_dispatch(self, request):
@@ -201,18 +204,24 @@ class LocalTaskExecutor(MockExecutor):
         """처리 스레드가 시작하기 전에 실제 작업의 원래 Goal UUID를 선점합니다."""
         if self.uses_operational_dispatch(handle.request):
             self.operational.admitted(handle)
+        elif handle.request.task_kind in self.manipulation.TASK_OPERATIONS:
+            self.manipulation.admitted(handle)
         handle.execute()
 
     async def execute_action(self, handle):
         """실제 작업만 운영 실행기로 분기하며 모의 결과 계산을 실제 복구에 재사용하지 않습니다."""
         if self.uses_operational_dispatch(handle.request):
             return await self.operational.execute(handle)
+        if handle.request.task_kind in self.manipulation.TASK_OPERATIONS:
+            return await self.manipulation.execute(handle)
         return await super().execute_action(handle)
 
     def cancel_goal(self, handle):
         """실제 후퇴의 취소는 명령 차단·A4 취소·실제 정지 확인으로 이어집니다."""
         if self.uses_operational_dispatch(handle.request):
             return self.operational.cancel(handle)
+        if handle.request.task_kind in self.manipulation.TASK_OPERATIONS:
+            return self.manipulation.cancel(handle)
         return super().cancel_goal(handle)
 
     def update_task_status(self, phase, execution=None, result=None):

@@ -1,4 +1,5 @@
 """계산된 후보를 읽기 전용으로 게시하며 상대 입력이나 팔 명령을 임의로 만들지 않습니다."""
+
 from dataclasses import asdict
 import hashlib
 import json
@@ -63,7 +64,9 @@ class CandidatePublisher(Node):
         self.gazebo_association = None
         if boxes_file or map_info_file:
             if not (boxes_file and map_info_file and evidence_dir):
-                raise ValueError('Gazebo association requires object, map and path evidence inputs')
+                raise ValueError(
+                    'Gazebo association requires object, map and path evidence inputs'
+                )
             from .gazebo_association import GazeboAssociation
 
             self.gazebo_association = GazeboAssociation(self, boxes_file, map_info_file)
@@ -73,21 +76,37 @@ class CandidatePublisher(Node):
             from .prepared_surface import PreparedSurface
 
             associate = self.gazebo_association.match if self.gazebo_association else None
-            draft_provider = self.gazebo_association.draft_inputs if self.gazebo_association else None
-            provider = PreparedSurface(evidence_dir, associate, offer_drafts=self.draft_dir is not None,
-                                       draft_provider=draft_provider)
+            draft_provider = (
+                self.gazebo_association.draft_inputs if self.gazebo_association else None
+            )
+            provider = PreparedSurface(
+                evidence_dir,
+                associate,
+                offer_drafts=self.draft_dir is not None,
+                draft_provider=draft_provider,
+            )
             self.c2_input.configure(provider, adapt_message, defer_unmatched=True)
-            self.create_timer(0.1, self.retry_c2_surface, clock=Clock(clock_type=ClockType.STEADY_TIME))
+            self.create_timer(
+                0.1, self.retry_c2_surface, clock=Clock(clock_type=ClockType.STEADY_TIME)
+            )
         # C2는 EVENT reliable/depth50이다. 센서 QoS나 STATE 재발행으로 취급하지 않는다.
         self.c2_subscription = self.create_subscription(
-            SurfaceObservation, f'/ax/{self.robot_id}/perception/surfaces',
-            self.on_c2_surface, QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE))
-        qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
-                         durability=DurabilityPolicy.TRANSIENT_LOCAL)
+            SurfaceObservation,
+            f'/ax/{self.robot_id}/perception/surfaces',
+            self.on_c2_surface,
+            QoSProfile(depth=50, reliability=ReliabilityPolicy.RELIABLE),
+        )
+        qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+        )
         self.publisher = self.create_publisher(
-            CandidateSetList, f'/ax/{self.robot_id}/manipulation/candidates', qos)
+            CandidateSetList, f'/ax/{self.robot_id}/manipulation/candidates', qos
+        )
         self.create_timer(
-            1.0, self.publish_snapshot, clock=Clock(clock_type=ClockType.STEADY_TIME))
+            1.0, self.publish_snapshot, clock=Clock(clock_type=ClockType.STEADY_TIME)
+        )
 
     def publish_plan(self, plan):
         """동시 호출을 잠그고 내부 연결부에서 전달한 후보를 접수합니다."""
@@ -105,9 +124,12 @@ class CandidatePublisher(Node):
             self._accept_c2_surface(message)
             return
         previous = self.pending_c2.get(message.camera)
-        if (previous and previous[0].meta.source_session_id == message.meta.source_session_id
-                and (message.stamp_ns, message.meta.revision) <= (
-                    previous[0].stamp_ns, previous[0].meta.revision)):
+        if (
+            previous
+            and previous[0].meta.source_session_id == message.meta.source_session_id
+            and (message.stamp_ns, message.meta.revision)
+            <= (previous[0].stamp_ns, previous[0].meta.revision)
+        ):
             return
         result = self._accept_c2_surface(message)
         if result.reasons in (('C2_CONTEXT_UNAVAILABLE',), ('UNSCREENED_GEOMETRY_DRAFT',)):
@@ -120,11 +142,13 @@ class CandidatePublisher(Node):
         now_sim = self.get_clock().now().nanoseconds
         now_wall = self._steady_seconds()
         for camera, (message, received) in list(self.pending_c2.items()):
-            if not 0 <= now_sim - message.stamp_ns < 1_000_000_000 or now_wall - received >= 1.:
+            if not 0 <= now_sim - message.stamp_ns < 1_000_000_000 or now_wall - received >= 1.0:
                 self.pending_c2.pop(camera, None)
                 continue
             if self._accept_c2_surface(message).reasons not in (
-                    ('C2_CONTEXT_UNAVAILABLE',), ('UNSCREENED_GEOMETRY_DRAFT',)):
+                ('C2_CONTEXT_UNAVAILABLE',),
+                ('UNSCREENED_GEOMETRY_DRAFT',),
+            ):
                 self.pending_c2.pop(camera, None)
 
     def _accept_c2_surface(self, message):
@@ -136,7 +160,8 @@ class CandidatePublisher(Node):
                 self.publish_plan(result.plan)
             except Exception as error:
                 self.last_c2_result = C2HandoffResult(
-                    None, ('C3_CANDIDATE_REJECTED',), result.stamp_ns, result.provenance)
+                    None, ('C3_CANDIDATE_REJECTED',), result.stamp_ns, result.provenance
+                )
                 self.get_logger().error(f'C2 candidate publish rejected: {error!r}')
         elif self.c2_input.last_error:
             self.get_logger().error(f'C2 message input held: {self.c2_input.last_error}')
@@ -147,14 +172,25 @@ class CandidatePublisher(Node):
     def _write_candidate_draft(self, message, result):
         identity = message.meta.source_session_id, message.meta.revision
         now = self._steady_seconds()
-        if identity == self.last_draft or now - self.last_draft_wall < .25:
+        if identity == self.last_draft or now - self.last_draft_wall < 0.25:
             return
         temporary = None
         try:
-            with NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.draft_dir, delete=False) as output:
+            with NamedTemporaryFile(
+                mode='w', encoding='utf-8', dir=self.draft_dir, delete=False
+            ) as output:
                 temporary = Path(output.name)
-                json.dump({'simulation_only': True, 'approved': False, 'observation_id': message.observation_id,
-                           'stamp_ns': result.stamp_ns, 'plan': asdict(result.plan)}, output, allow_nan=False)
+                json.dump(
+                    {
+                        'simulation_only': True,
+                        'approved': False,
+                        'observation_id': message.observation_id,
+                        'stamp_ns': result.stamp_ns,
+                        'plan': asdict(result.plan),
+                    },
+                    output,
+                    allow_nan=False,
+                )
             temporary.replace(self.draft_dir / f'{self.robot_id}.json')
             self.last_draft = identity
             self.last_draft_wall = now
@@ -164,13 +200,20 @@ class CandidatePublisher(Node):
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
-    def publish_c2_result(self, adapted, constraints, now_ns, *,
-                          reachability=None, collision=None, ranker=None):
+    def publish_c2_result(
+        self, adapted, constraints, now_ns, *, reachability=None, collision=None, ranker=None
+    ):
         """C2 어댑터 결과를 검사하고 실행 가능한 후보만 기존 게시 경로에 전달합니다."""
         # 내부 호출 입구다. 노드 실행만으로 C2 결과를 구독하거나 실제 IK 검증기가 연결되지는 않는다.
         result = prepare_c2_candidates(
-            adapted, constraints, now_ns, robot_id=self.robot_id,
-            reachability=reachability, collision=collision, ranker=ranker)
+            adapted,
+            constraints,
+            now_ns,
+            robot_id=self.robot_id,
+            reachability=reachability,
+            collision=collision,
+            ranker=ranker,
+        )
         if result.ready:
             # 보류 입력은 새 후보나 성공 상태를 만들지 않는다. 기존 후보의 TTL·역순 방어는 유지한다.
             self.publish_plan(result.plan)
@@ -186,17 +229,24 @@ class CandidatePublisher(Node):
         self._ensure_history()
         previous = self._plan_history.execute(
             'SELECT scene, constraints, stamp, digest FROM versions WHERE object_id=?',
-            (plan.object_id,)).fetchone()
-        digest = hashlib.sha256(json.dumps(
-            # 버전 번호가 같아도 후보 내용이 바뀌었는지 확인할 내용 지문입니다.
-            asdict(plan), sort_keys=True, allow_nan=False).encode()).hexdigest()
+            (plan.object_id,),
+        ).fetchone()
+        digest = hashlib.sha256(
+            json.dumps(
+                # 버전 번호가 같아도 후보 내용이 바뀌었는지 확인할 내용 지문입니다.
+                asdict(plan),
+                sort_keys=True,
+                allow_nan=False,
+            ).encode()
+        ).hexdigest()
         version = (plan.scene_revision, plan.constraint_version, plan.stamp_s)
         # 활성 후보를 지워도 물체별 이력은 세션 동안 임시 원장에 남깁니다.
         if previous is not None:
             # 도착 순서가 최신 순서는 아닙니다. 세 기준 중 하나라도 과거로 돌아가면 거절합니다.
             if any(incoming < current for incoming, current in zip(version, previous[:3])):
                 raise ValueError(
-                    'older scene, constraints or observation cannot replace current plan')
+                    'older scene, constraints or observation cannot replace current plan'
+                )
             if version == previous[:3]:
                 if digest != previous[3]:
                     raise ValueError('same observation versions contain different candidate data')
@@ -215,7 +265,8 @@ class CandidatePublisher(Node):
             # 공간 부족으로 거절된 요청은 여기까지 오지 않아 최신 이력을 잘못 갱신하지 않습니다.
             'SET scene=excluded.scene, constraints=excluded.constraints, '
             'stamp=excluded.stamp, digest=excluded.digest',
-            (plan.object_id, *version, digest))
+            (plan.object_id, *version, digest),
+        )
         self.plans[plan.object_id] = (plan, now, wall)
         self.publish_snapshot()
 
@@ -228,16 +279,21 @@ class CandidatePublisher(Node):
         self._plan_history.execute('PRAGMA cache_size=-256')
         self._plan_history.execute(
             'CREATE TABLE versions (object_id TEXT PRIMARY KEY, scene INTEGER, '
-            'constraints INTEGER, stamp REAL, digest TEXT)')
+            'constraints INTEGER, stamp REAL, digest TEXT)'
+        )
 
     def _expired(self, record, now, wall):
         """관측 시각과 최초 수신 벽시계 중 어느 기한이라도 끝나면 만료로 판정합니다."""
         plan, received_sim, received_wall = record
         lifetime = min(3.0, plan.valid_for_s)
         # 관측부터 이미 지난 시간은 빼고 계산해 늦게 도착한 후보에 새 유효기간을 주지 않습니다.
-        return (now <= 0 or now < plan.stamp_s or now - plan.stamp_s >= lifetime
-                or wall - received_wall >= min(
-                    3.0, plan.valid_for_s - max(0.0, received_sim - plan.stamp_s)))
+        return (
+            now <= 0
+            or now < plan.stamp_s
+            or now - plan.stamp_s >= lifetime
+            or wall - received_wall
+            >= min(3.0, plan.valid_for_s - max(0.0, received_sim - plan.stamp_s))
+        )
 
     def _prune_expired(self, now, wall):
         """활성 후보만 회수하고 과거 버전 재수신을 막는 이력은 지우지 않습니다."""
@@ -249,6 +305,7 @@ class CandidatePublisher(Node):
     def _steady_seconds(self):
         # 역할: 후보의 실제 경과 시간을 재기 위한 벽시계 값을 반환합니다.
         import time
+
         return time.clock_gettime(time.CLOCK_BOOTTIME)
 
     def publish_snapshot(self):
@@ -272,7 +329,8 @@ class CandidatePublisher(Node):
             item.scene_revision = plan.scene_revision
             item.constraint_version = plan.constraint_version
             alive = plan.valid and not self._expired(
-                (plan, received_sim, received_wall), now, self._steady_seconds())
+                (plan, received_sim, received_wall), now, self._steady_seconds()
+            )
             item.meta.header.stamp = Time(nanoseconds=int(max(0.0, plan.stamp_s) * 1e9)).to_msg()
             item.meta.header.frame_id = plan.frame_id
             item.meta.schema_version = 1
@@ -290,7 +348,8 @@ class CandidatePublisher(Node):
                     position.x, position.y, position.z = candidate.target.position
                     orientation = entry.tool_target.pose.orientation
                     orientation.x, orientation.y, orientation.z, orientation.w = (
-                        candidate.target.orientation)
+                        candidate.target.orientation
+                    )
                     entry.rule_score = float(candidate.rule_score)
                     entry.success_probability = -1.0
                     entry.reachable = candidate.reachable
@@ -299,8 +358,10 @@ class CandidatePublisher(Node):
                     item.default_ranking.append(entry.candidate_id)
                 valid_sets.append(item.candidate_set_id)
             message.candidate_sets.append(item)
-        key = tuple((item.object_id, item.candidate_set_id, item.meta.valid,
-                     item.meta.validity_reason) for item in message.candidate_sets)
+        key = tuple(
+            (item.object_id, item.candidate_set_id, item.meta.valid, item.meta.validity_reason)
+            for item in message.candidate_sets
+        )
         if key != self.previous_content:
             # 내용·유효성이 달라질 때만 revision을 올립니다. 주기 재발행은 같은 상태입니다.
             self.revision += 1

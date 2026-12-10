@@ -11,6 +11,7 @@ string team_id                  # 협업 그룹 ID
 string task_id                  # 그룹 작업 ID
 uint64 task_revision            # D 원장의 작업 revision(재시작 후에도 이어짐). 물체·지점·계획 단계 정의·배정이 바뀔 때 증가. 우선순위·연기는 schedule_revision, 진행 상태 전이로는 증가하지 않는다
 uint8 state                     # 위 상수 중 작업 상태
+string assignment_id            # 현재 배정 ID. D4가 A3 assignment-check 요청과 대조한다
 uint8 priority                  # D가 반영한 작업 우선순위 1~9, 클수록 먼저. 0은 미설정이며 D가 등록 때 기본값을 채운다
 uint64 schedule_revision         # 우선순위·연기 반영마다 증가(D 원장 영속). 일정 관련 제안은 이 값으로 대조
 bool deferred                   # D가 시작 연기를 반영했는지

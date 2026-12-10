@@ -64,8 +64,9 @@ class A4StopConfirmationRosTest(unittest.TestCase):
         self.start_gate()
 
     def start_gate(self, *parameters):
-        executable_value = os.environ.get('AX_GATE_BIN')
-        self.assertTrue(executable_value, 'AX_GATE_BIN must point to the current ax_safety build')
+        executable_value = os.environ.get(
+            'AX_GATE_BIN',
+            str(ROOT / 'install' / 'ax_safety' / 'lib' / 'ax_safety' / 'a4_safety_gate'))
         executable = Path(executable_value)
         self.assertTrue(executable.is_file(), f'ax_safety executable not found: {executable}')
         self.process = subprocess.Popen([
@@ -75,7 +76,8 @@ class A4StopConfirmationRosTest(unittest.TestCase):
             '-p', 'stop_arm_presence:=absent',
             *[argument for value in parameters for argument in ('-p', value)]],
             env=os.environ.copy())
-        deadline = time.monotonic() + 3.0
+        # /mnt/d의 WSL 실행 파일 기동·DDS discovery 지연을 허용하되 무한 대기는 금지한다.
+        deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline and self.safety_pub.get_subscription_count() == 0:
             self.executor.spin_once(timeout_sec=0.05)
         self.assertGreater(self.safety_pub.get_subscription_count(), 0)

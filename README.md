@@ -68,6 +68,26 @@ source install/setup.bash
 ros2 launch ax_control simulation.launch.py robots:=2 tool:=robotiq
 ```
 
+
+### Web console 시험 의존성
+
+`tools/tests/test_console_web.py`는 브라우저를 실행하지 않고 Node.js로 웹 JavaScript
+문법과 가짜 DOM 렌더를 검사한다. Ubuntu/WSL에서 sudo 권한 없이 설치하려면 nvm으로
+사용자 범위 Node.js LTS를 설치한다.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
+export NVM_DIR="$HOME/.nvm"
+source "$NVM_DIR/nvm.sh"
+nvm install --lts
+nvm alias default 'lts/*'
+node --version
+npm --version
+```
+
+ROS 시험은 `/usr/bin/python3`와 시스템 NumPy를 사용하고, Node 시험만 nvm 환경을
+활성화한다. Windows `.venv`의 Python/NumPy 경로를 WSL `PYTHONPATH`에 추가하지 않는다.
+
 ## A3 모의 로컬 작업 실행기
 
 `src/ax_task_executor/`는 김성민 담당 A3의 W0 실행기 골격·모의 서버 패키지다.

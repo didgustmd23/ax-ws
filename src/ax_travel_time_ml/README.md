@@ -109,6 +109,28 @@ ros2 run ax_travel_time_ml ax_eta_train --csv /tmp/syn.csv --catalog /tmp/syn_ca
   rosdep 키가 있는지 확인하지 못해(rosdep 미초기화) `package.xml`에 넣지 않았다. 확인한 뒤 `exec_depend`로 추가한다.
 - xgboost가 없어도 기준선 학습·예측은 동작한다(`ax_eta_train` 종료 코드 4).
 
+
+## ROS 빌드 환경과 선택 의존성
+
+ROS 2 Jazzy 전체 빌드는 Ubuntu 24.04의 시스템 Python으로 실행한다. WSL의
+`/mnt/d` 작업공간에서는 DrvFs 심볼릭 링크 제한으로 `--symlink-install`이
+실패할 수 있으므로, 재현 가능한 검증에는 다음 비심볼릭 경로를 사용한다.
+
+```bash
+export PATH=/opt/ros/jazzy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+unset CMAKE_PREFIX_PATH AMENT_PREFIX_PATH PYTHONPATH PYTHONHOME
+unset CPATH CPLUS_INCLUDE_PATH C_INCLUDE_PATH LIBRARY_PATH
+source /opt/ros/jazzy/setup.bash
+rosdep install --from-paths src --ignore-src --rosdistro jazzy -r -y
+colcon build --build-base build_nosym --install-base install_nosym
+source install_nosym/setup.bash
+```
+
+`jsonschema`는 E1/E3 패키지 계약에 따라 설치한다. XGBoost는 현재 rosdep key가
+확정되지 않은 선택 의존성이므로 Ubuntu 24.04에서 필요할 때만
+`sudo apt install python3-xgboost`로 설치한다. XGBoost가 없을 때는 문서화된
+baseline 경로를 사용하며, 설치하지 않은 상태를 코드 결함으로 간주하지 않는다.
+
 ## 시험
 
 ```bash

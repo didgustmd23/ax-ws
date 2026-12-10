@@ -1,4 +1,5 @@
 """C2 어댑터 결과를 C3 후보 계산에 연결하며 미확인 근거를 기본값으로 채우지 않습니다."""
+
 from dataclasses import dataclass
 import math
 
@@ -20,8 +21,17 @@ class C2HandoffResult:
         return self.plan is not None and self.plan.valid and not self.reasons
 
 
-def prepare_c2_candidates(adapted, constraints, now_ns, *, robot_id,
-                          reachability=None, collision=None, draft=False, ranker=None):
+def prepare_c2_candidates(
+    adapted,
+    constraints,
+    now_ns,
+    *,
+    robot_id,
+    reachability=None,
+    collision=None,
+    draft=False,
+    ranker=None,
+):
     """C2 소유 어댑터가 반환한 결과만 받아 등록 물체·관측 시각을 보존합니다."""
     if type(now_ns) is not int or now_ns <= 0:
         raise ValueError('positive integer ROS now_ns required')
@@ -59,6 +69,13 @@ def prepare_c2_candidates(adapted, constraints, now_ns, *, robot_id,
     if surface.stamp_s != stamp_ns / 1_000_000_000:
         return pending('C2_STAMP_MISMATCH')
     # 기존 Surface/Plan 공개 경계는 float 초다. 정확한 원본 ns와 출처는 별도 결과에 남긴다.
-    plan = plan_candidates(surface, constraints, now_ns / 1_000_000_000,
-                           reachability=reachability, collision=collision, draft=draft, ranker=ranker)
+    plan = plan_candidates(
+        surface,
+        constraints,
+        now_ns / 1_000_000_000,
+        reachability=reachability,
+        collision=collision,
+        draft=draft,
+        ranker=ranker,
+    )
     return C2HandoffResult(plan, () if plan.valid else (plan.reason,), stamp_ns, provenance)

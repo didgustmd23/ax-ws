@@ -59,8 +59,13 @@ for test_file in "${TESTS[@]}"; do
   domain=$((DOMAIN_BASE + index))
   name="$(basename "$test_file" .py)"
   output="$RESULT_DIR/${name}.log"
-  echo "[$index/${#TESTS[@]}] $test_file (ROS_DOMAIN_ID=$domain, timeout=${TEST_TIMEOUT_S}s)"
-  ROS_DOMAIN_ID="$domain" timeout --signal=KILL "${TEST_TIMEOUT_S}s" \
+  test_timeout_s="$TEST_TIMEOUT_S"
+  # A4/B4 sim-clock fixture는 43개 격리 사례를 순차 실행하므로 기본 제한보다 긴 전용 상한을 둔다.
+  if [[ "$name" == "test_a4_b4_sim_clock_params_ros" && "$test_timeout_s" -lt 240 ]]; then
+    test_timeout_s=240
+  fi
+  echo "[$index/${#TESTS[@]}] $test_file (ROS_DOMAIN_ID=$domain, timeout=${test_timeout_s}s)"
+  ROS_DOMAIN_ID="$domain" timeout --signal=KILL "${test_timeout_s}s" \
     /usr/bin/python3 -m pytest -q "$test_file" >"$output" 2>&1
   status=$?
   if [[ $status -eq 0 ]]; then

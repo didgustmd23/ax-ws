@@ -1,4 +1,5 @@
 """관측 표면에서 흡착 후보를 만들며 실제 도달성과 충돌 검증을 요구합니다."""
+
 from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
@@ -20,8 +21,8 @@ class Surface:
     stamp_s: float
     frame_id: str
     center: tuple
-    normal: tuple       # 표면 바깥 방향 법선입니다.
-    tangent: tuple      # 관측한 표면 평면 안의 폭 방향입니다.
+    normal: tuple  # 표면 바깥 방향 법선입니다.
+    tangent: tuple  # 관측한 표면 평면 안의 폭 방향입니다.
     width_m: float
     depth_m: float
     confidence: float
@@ -104,9 +105,12 @@ def quaternion(x, y, z):
     trace = sum(matrix[i][i] for i in range(3))
     if trace > 0:
         scale = math.sqrt(trace + 1) * 2
-        values = ((matrix[2][1] - matrix[1][2]) / scale,
-                  (matrix[0][2] - matrix[2][0]) / scale,
-                  (matrix[1][0] - matrix[0][1]) / scale, scale / 4)
+        values = (
+            (matrix[2][1] - matrix[1][2]) / scale,
+            (matrix[0][2] - matrix[2][0]) / scale,
+            (matrix[1][0] - matrix[0][1]) / scale,
+            scale / 4,
+        )
     else:
         i = max(range(3), key=lambda index: matrix[index][index])
         j, k = (i + 1) % 3, (i + 2) % 3
@@ -133,47 +137,90 @@ def checked(candidate, reachability, collision):
     if reachability is None or collision is None:
         return False
     try:
-        return (all(reachability(pose) is True for pose in
-                    (candidate.approach, candidate.target, candidate.retreat))
-                and collision(candidate.approach, candidate.target, candidate.retreat) is True)
+        return (
+            all(
+                reachability(pose) is True
+                for pose in (candidate.approach, candidate.target, candidate.retreat)
+            )
+            and collision(candidate.approach, candidate.target, candidate.retreat) is True
+        )
     except Exception:
         # 검증기 실패를 도달 가능·충돌 없음으로 바꾸지 않습니다.
         return False
 
 
-def plan_candidates(surface, constraints, now_s, *, reachability=None, collision=None, draft=False, ranker=None):
+def plan_candidates(
+    surface, constraints, now_s, *, reachability=None, collision=None, draft=False, ranker=None
+):
     """관측 표면과 공구 조건에서 검증된 흡착 후보와 기본 순위를 만듭니다."""
     # 관측·공구 조건 → 후보 생성 → 도달·충돌 필터 → 규칙 점수 순으로 계산합니다.
     # C3 사유 코드는 공통 계약 추가 제안입니다. 재관측·전략 전환·작업 종료를 여기서 대신 결정하지 않습니다.
     # 조건이 여러 개 틀려도 아래 검사 순서의 첫 사유만 반환합니다. 모든 오류를 모은 목록은 아닙니다.
     def invalid(reason):
         # 역할: 입력 식별자와 무효 사유를 보존한 빈 후보 결과를 만듭니다.
-        return Plan(surface.robot_id, surface.object_id, surface.scene_revision,
-                    constraints.version, surface.frame_id, surface.stamp_s,
-                    constraints.candidate_ttl_s, '', (), reason)
+        return Plan(
+            surface.robot_id,
+            surface.object_id,
+            surface.scene_revision,
+            constraints.version,
+            surface.frame_id,
+            surface.stamp_s,
+            constraints.candidate_ttl_s,
+            '',
+            (),
+            reason,
+        )
 
     scalar_values = [getattr(constraints, name) for name in asdict(constraints)]
-    scalar_values += [surface.width_m, surface.depth_m, surface.confidence,
-                      surface.flatness_error_m, surface.mass_kg, surface.stamp_s, now_s]
+    scalar_values += [
+        surface.width_m,
+        surface.depth_m,
+        surface.confidence,
+        surface.flatness_error_m,
+        surface.mass_kg,
+        surface.stamp_s,
+        now_s,
+    ]
     finite_scalars = all(isinstance(v, (int, float)) and math.isfinite(v) for v in scalar_values)
-    if (not finite_scalars
-            or len(surface.center) != 3 or not all(math.isfinite(x) for x in surface.center)):
+    if (
+        not finite_scalars
+        or len(surface.center) != 3
+        or not all(math.isfinite(x) for x in surface.center)
+    ):
         return invalid('INVALID_GEOMETRY')
-    if (not surface.robot_id or not surface.object_id or not surface.frame_id
-            or surface.scene_revision <= 0 or constraints.version <= 0
-            or surface.stamp_s <= 0
-            or not 0 <= now_s - surface.stamp_s <= constraints.observation_ttl_s):
+    if (
+        not surface.robot_id
+        or not surface.object_id
+        or not surface.frame_id
+        or surface.scene_revision <= 0
+        or constraints.version <= 0
+        or surface.stamp_s <= 0
+        or not 0 <= now_s - surface.stamp_s <= constraints.observation_ttl_s
+    ):
         return invalid('OBSERVATION_STALE_OR_INVALID')
-    if (min(constraints.contact_width_m, constraints.contact_depth_m, constraints.max_mass_kg,
-            constraints.approach_m, constraints.retreat_m, constraints.observation_ttl_s,
-            constraints.candidate_ttl_s) <= 0 or constraints.edge_margin_m < 0
-            or not 0 <= constraints.min_confidence <= 1
-            or constraints.max_flatness_error_m < 0):
+    if (
+        min(
+            constraints.contact_width_m,
+            constraints.contact_depth_m,
+            constraints.max_mass_kg,
+            constraints.approach_m,
+            constraints.retreat_m,
+            constraints.observation_ttl_s,
+            constraints.candidate_ttl_s,
+        )
+        <= 0
+        or constraints.edge_margin_m < 0
+        or not 0 <= constraints.min_confidence <= 1
+        or constraints.max_flatness_error_m < 0
+    ):
         return invalid('CONSTRAINTS_INVALID')
-    if (not surface.suction_suitable or not 0 <= surface.confidence <= 1
-            or surface.confidence < constraints.min_confidence
-            or not 0 <= surface.mass_kg <= constraints.max_mass_kg
-            or not 0 <= surface.flatness_error_m <= constraints.max_flatness_error_m):
+    if (
+        not surface.suction_suitable
+        or not 0 <= surface.confidence <= 1
+        or surface.confidence < constraints.min_confidence
+        or not 0 <= surface.mass_kg <= constraints.max_mass_kg
+        or not 0 <= surface.flatness_error_m <= constraints.max_flatness_error_m
+    ):
         return invalid('TOOL_CONDITIONS_NOT_MET')
     if not draft and (reachability is None or collision is None):
         # C-07: 검증기 미제공과, 제공된 검증기가 후보를 불가능하다고 판정한 경우를 구분합니다.
@@ -197,59 +244,111 @@ def plan_candidates(surface, constraints, now_s, *, reachability=None, collision
     rotation = quaternion(tangent, cross(tcp_z, tangent), tcp_z)
     result = []
     # 기본은 중심과 네 방향의 안쪽 후보입니다. 학습 성공률이 없으면 규칙 점수만 사용합니다.
-    offsets = list(dict.fromkeys([(0.0, 0.0), (room_x / 2, 0.0), (-room_x / 2, 0.0),
-                                 (0.0, room_y / 2), (0.0, -room_y / 2)]))
+    offsets = list(
+        dict.fromkeys(
+            [
+                (0.0, 0.0),
+                (room_x / 2, 0.0),
+                (-room_x / 2, 0.0),
+                (0.0, room_y / 2),
+                (0.0, -room_y / 2),
+            ]
+        )
+    )
     for dx, dy in offsets:
         position = tuple(surface.center[i] + dx * tangent[i] + dy * across[i] for i in range(3))
         target = Pose(position, rotation)
-        approach = Pose(tuple(position[i] + constraints.approach_m * normal[i]
-                              for i in range(3)), rotation)
-        retreat = Pose(tuple(position[i] + constraints.retreat_m * normal[i]
-                             for i in range(3)), rotation)
+        approach = Pose(
+            tuple(position[i] + constraints.approach_m * normal[i] for i in range(3)), rotation
+        )
+        retreat = Pose(
+            tuple(position[i] + constraints.retreat_m * normal[i] for i in range(3)), rotation
+        )
         score = surface.confidence * 100 - math.hypot(dx, dy) * 100
-        candidate_data = [surface.object_id, surface.scene_revision,
-                          asdict(target), asdict(constraints)]
+        candidate_data = [
+            surface.object_id,
+            surface.scene_revision,
+            asdict(target),
+            asdict(constraints),
+        ]
         candidate_id = identifier('cand-', candidate_data)
-        candidate = Candidate(candidate_id, target, approach, retreat, score,
-                              reachable=not draft, collision_free=not draft)
+        candidate = Candidate(
+            candidate_id,
+            target,
+            approach,
+            retreat,
+            score,
+            reachable=not draft,
+            collision_free=not draft,
+        )
         if draft or checked(candidate, reachability, collision):
             result.append(candidate)
     if ranker is not None and result and not draft:
         try:
             scores = ranker(surface, result)
-            if (scores is not None and len(scores) == len(result)
-                    and all(math.isfinite(score) and 0 <= score <= 1 for score in scores)):
-                result = [replace(candidate, success_probability=score)
-                          for candidate, score in zip(result, scores)]
+            if (
+                scores is not None
+                and len(scores) == len(result)
+                and all(math.isfinite(score) and 0 <= score <= 1 for score in scores)
+            ):
+                result = [
+                    replace(candidate, success_probability=score)
+                    for candidate, score in zip(result, scores)
+                ]
         except (ValueError, TypeError, RuntimeError):
             # An unusable model falls back to the deterministic verified-candidate order.
             pass
-    result.sort(key=lambda candidate: (-candidate.success_probability,
-                                       -candidate.rule_score, candidate.candidate_id))
+    result.sort(
+        key=lambda candidate: (
+            -candidate.success_probability,
+            -candidate.rule_score,
+            candidate.candidate_id,
+        )
+    )
     # 학습 모델이 없으므로 성공 확률은 -1입니다. 같은 점수는 후보 ID로 정렬해 결과를 일정하게 합니다.
     if not result:
         # C-02: 검증 실패·예외로 후보가 전부 제거돼도 좌표를 만들어 실행 가능하다고 하지 않습니다.
         return invalid('NO_VALID_CANDIDATES')
     set_id = identifier(
-        'cset-', [asdict(surface), asdict(constraints), [asdict(c) for c in result]])
-    return Plan(surface.robot_id, surface.object_id, surface.scene_revision,
-                constraints.version, surface.frame_id, surface.stamp_s,
-                constraints.candidate_ttl_s, set_id, tuple(result), 'UNSCREENED_GEOMETRY_DRAFT' if draft else '')
+        'cset-', [asdict(surface), asdict(constraints), [asdict(c) for c in result]]
+    )
+    return Plan(
+        surface.robot_id,
+        surface.object_id,
+        surface.scene_revision,
+        constraints.version,
+        surface.frame_id,
+        surface.stamp_s,
+        constraints.candidate_ttl_s,
+        set_id,
+        tuple(result),
+        'UNSCREENED_GEOMETRY_DRAFT' if draft else '',
+    )
 
 
-def select_candidate(plan, now_s, *, scene_revision, constraint_version,
-                     reachability, collision, preference=None):
+def select_candidate(
+    plan, now_s, *, scene_revision, constraint_version, reachability, collision, preference=None
+):
     """현재 버전과 기한을 확인하고 재검증을 통과한 후보를 선택합니다."""
     # 실행 직전에 현재 장면·제약 버전·기한을 다시 확인합니다. 예전 후보를 그대로 신뢰하지 않습니다.
-    if (not plan.valid or scene_revision != plan.scene_revision
-            or constraint_version != plan.constraint_version or not math.isfinite(now_s)
-            or not 0 <= now_s - plan.stamp_s < plan.valid_for_s):
+    if (
+        not plan.valid
+        or scene_revision != plan.scene_revision
+        or constraint_version != plan.constraint_version
+        or not math.isfinite(now_s)
+        or not 0 <= now_s - plan.stamp_s < plan.valid_for_s
+    ):
         return None
     ordered = list(plan.candidates)
-    if (preference is not None and preference.candidate_set_id == plan.candidate_set_id
-            and preference.scene_revision == plan.scene_revision and preference.proposal_id):
+    if (
+        preference is not None
+        and preference.candidate_set_id == plan.candidate_set_id
+        and preference.scene_revision == plan.scene_revision
+        and preference.proposal_id
+    ):
         # 선호는 등록된 후보의 검토 순서만 바꿉니다. 부적합하면 유효한 기본 후보로 넘어갑니다.
         ordered.sort(key=lambda candidate: candidate.candidate_id != preference.candidate_id)
     # 새 의견을 기다리거나 실행 중 의견으로 이미 고른 결과를 바꾸지 않습니다.
-    return next((candidate for candidate in ordered
-                 if checked(candidate, reachability, collision)), None)
+    return next(
+        (candidate for candidate in ordered if checked(candidate, reachability, collision)), None
+    )

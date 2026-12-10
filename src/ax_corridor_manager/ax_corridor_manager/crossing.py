@@ -1,11 +1,15 @@
 """Drive one authorized corridor crossing through the existing D1 client."""
+
 import math
 from uuid import uuid4
 
 from ax_corridor_manager.manager import boottime
 from ax_corridor_manager.node import recent_robot_x, STATE_QOS
 from ax_interfaces.msg import (
-    CorridorObservation, CorridorObservationList, CorridorState, CorridorStateList,
+    CorridorObservation,
+    CorridorObservationList,
+    CorridorState,
+    CorridorStateList,
 )
 from ax_interfaces.srv import ReleaseCorridor, RequestCorridorEntry
 from tf2_ros import Buffer, TransformListener
@@ -34,9 +38,15 @@ class Evidence:
     def fresh(self, meta):
         """Check provenance and sender time before accepting an observation."""
         stamp = stamp_ns(meta)
-        return (meta.valid and meta.schema_version == 1 and meta.source_id == self.source
-                and bool(meta.source_session_id) and meta.revision > 0 and stamp > 0
-                and 0 <= self.node.get_clock().now().nanoseconds - stamp < self.ttl * 1e9)
+        return (
+            meta.valid
+            and meta.schema_version == 1
+            and meta.source_id == self.source
+            and bool(meta.source_session_id)
+            and meta.revision > 0
+            and stamp > 0
+            and 0 <= self.node.get_clock().now().nanoseconds - stamp < self.ttl * 1e9
+        )
 
     def receive(self, message):
         """Replace the latest evidence, including explicit invalidation."""
@@ -44,7 +54,13 @@ class Evidence:
         if meta.source_id != self.source or meta.source_session_id in self.retired:
             return
         cursor = meta.source_session_id, meta.revision, stamp_ns(meta)
-        if not meta.valid or meta.schema_version != 1 or not cursor[0] or not cursor[1] or not cursor[2]:
+        if (
+            not meta.valid
+            or meta.schema_version != 1
+            or not cursor[0]
+            or not cursor[1]
+            or not cursor[2]
+        ):
             self.sample = None
             self.pending = None
             return
@@ -96,17 +112,37 @@ class CorridorCrossing:
     """Request, cross and release one lane. Poll advance() on D1's executor."""
 
     TRANSIENT_ENTRY_REASONS = {
-        'ASSIGNMENT_STALE', 'STOP_NOT_CONFIRMED', 'WAITING_TURN', 'CORRIDOR_BLOCKED',
+        'ASSIGNMENT_STALE',
+        'STOP_NOT_CONFIRMED',
+        'WAITING_TURN',
+        'CORRIDOR_BLOCKED',
     }
     TRANSIENT_EXIT_REASONS = {'EXIT_NOT_CONFIRMED', 'CORRIDOR_BLOCKED'}
     TERMINAL_NAV = {'ARRIVED', 'REJECTED', 'ABORTED', 'CANCELED', 'UNKNOWN'}
 
-    def __init__(self, node, navigation, regions, corridor_id, entrance, *, execution_id,
-                 assignment_id, assignment_generation, timeout_s=210.0, tf_buffer=None):
+    def __init__(
+        self,
+        node,
+        navigation,
+        regions,
+        corridor_id,
+        entrance,
+        *,
+        execution_id,
+        assignment_id,
+        assignment_generation,
+        timeout_s=210.0,
+        tf_buffer=None,
+    ):
         """Use the same approved rev3 region catalog that B3 and D3 load."""
-        if (regions.get('approved') is not True or regions.get('frame_id') != 'map'
-                or regions.get('map_revision') != 3 or entrance not in ('west', 'east')
-                or not math.isfinite(timeout_s) or timeout_s <= 0):
+        if (
+            regions.get('approved') is not True
+            or regions.get('frame_id') != 'map'
+            or regions.get('map_revision') != 3
+            or entrance not in ('west', 'east')
+            or not math.isfinite(timeout_s)
+            or timeout_s <= 0
+        ):
             raise ValueError('Approved warehouse rev3 regions and an entrance side are required')
         if not execution_id or not assignment_id or assignment_generation <= 0:
             raise ValueError('Execution and current assignment IDs are required')
@@ -145,11 +181,16 @@ class CorridorCrossing:
         self.tf_listener = TransformListener(self.tf_buffer, node) if tf_buffer is None else None
         self.subscriptions = [
             node.create_subscription(
-                CorridorObservationList, f'/ax/{self.robot}/perception/corridor_observation',
-                self._observe, STATE_QOS,
+                CorridorObservationList,
+                f'/ax/{self.robot}/perception/corridor_observation',
+                self._observe,
+                STATE_QOS,
             ),
             node.create_subscription(
-                CorridorStateList, '/ax/fleet/corridor/state', self.permits.receive, STATE_QOS,
+                CorridorStateList,
+                '/ax/fleet/corridor/state',
+                self.permits.receive,
+                STATE_QOS,
             ),
         ]
 
@@ -163,14 +204,20 @@ class CorridorCrossing:
             return CorridorObservation.UNKNOWN
         states = {}
         for row in message.observations:
-            if (row.corridor_id in states or row.robot_id != self.robot or not row.position_valid
-                    or row.meta.source_session_id != message.meta.source_session_id
-                    or row.meta.header.frame_id != 'map' or not self.observations.fresh(row.meta)):
+            if (
+                row.corridor_id in states
+                or row.robot_id != self.robot
+                or not row.position_valid
+                or row.meta.source_session_id != message.meta.source_session_id
+                or row.meta.header.frame_id != 'map'
+                or not self.observations.fresh(row.meta)
+            ):
                 return CorridorObservation.UNKNOWN
             states[row.corridor_id] = row.observation
         if set(states) != set(self.corridors) or any(
             value != CorridorObservation.OUTSIDE
-            for key, value in states.items() if key != self.corridor_id
+            for key, value in states.items()
+            if key != self.corridor_id
         ):
             return CorridorObservation.UNKNOWN
         return states[self.corridor_id]
@@ -201,9 +248,13 @@ class CorridorCrossing:
 
     def _owns(self, states):
         row = self._permit()
-        return (row is not None and row.state in states and row.owner_robot_id == self.robot
-                and row.active_grant_id == self.grant_id
-                and row.corridor_revision >= self.grant_revision)
+        return (
+            row is not None
+            and row.state in states
+            and row.owner_robot_id == self.robot
+            and row.active_grant_id == self.grant_id
+            and row.corridor_revision >= self.grant_revision
+        )
 
     def _service(self, client, request, ready):
         now = boottime()
@@ -251,7 +302,9 @@ class CorridorCrossing:
             self._fail('robot is at the opposite entrance')
         if self.phase == 'entry':
             request = RequestCorridorEntry.Request(
-                corridor_id=self.corridor_id, robot_id=self.robot, request_id=self.request_id,
+                corridor_id=self.corridor_id,
+                robot_id=self.robot,
+                request_id=self.request_id,
             )
             result = self._service(self.entry, request, side == self.entrance)
             if result and result.granted and result.grant_id and result.corridor_revision:
@@ -261,8 +314,11 @@ class CorridorCrossing:
                 self._retry(result.reason_code)
             elif result:
                 self._fail(result.reason_code or 'invalid corridor grant')
-        if self.phase == 'reserved' and side == self.entrance and self._owns(
-                (CorridorState.RESERVED,)):
+        if (
+            self.phase == 'reserved'
+            and side == self.entrance
+            and self._owns((CorridorState.RESERVED,))
+        ):
             self._start_navigation()
         if self.phase in ('driving', 'stopping'):
             self._drive(position)
@@ -273,15 +329,21 @@ class CorridorCrossing:
     def _start_navigation(self):
         x, y, yaw = self.target
         request = {
-            'execution_id': self.execution_id, 'assignment_id': self.assignment_id,
-            'assignment_generation': self.assignment_generation, 'x': x, 'y': y, 'yaw': yaw,
+            'execution_id': self.execution_id,
+            'assignment_id': self.assignment_id,
+            'assignment_generation': self.assignment_generation,
+            'x': x,
+            'y': y,
+            'yaw': yaw,
         }
         try:
             if self.staged_stop_id:
                 if not self.navigation.recovery_status(self.staged_stop_id)['drive_allowed']:
                     return
                 self.navigation.submit_corridor_crossing(
-                    **request, previous_execution_id=self.staged_stop_id, grant_id=self.grant_id,
+                    **request,
+                    previous_execution_id=self.staged_stop_id,
+                    grant_id=self.grant_id,
                     permit_current=lambda: self._owns((CorridorState.RESERVED,)),
                 )
             else:
@@ -298,8 +360,10 @@ class CorridorCrossing:
             valid_positions = (CorridorObservation.APPROACHING, CorridorObservation.INSIDE)
             if self.entered:
                 valid_positions += (CorridorObservation.OUTSIDE,)
-            if (not self._owns((CorridorState.RESERVED, CorridorState.OCCUPIED))
-                    or position not in valid_positions):
+            if (
+                not self._owns((CorridorState.RESERVED, CorridorState.OCCUPIED))
+                or position not in valid_positions
+            ):
                 self._fail('fresh corridor authority lost')
             self.entered |= position == CorridorObservation.INSIDE
         if self.phase == 'stopping':
@@ -315,12 +379,16 @@ class CorridorCrossing:
             self.phase = 'failed'
 
     def _exit(self, position):
-        ready = (position == CorridorObservation.OUTSIDE
-                 and self._side() == self.departure
-                 and self.navigation.stopped_after_arrival(self.execution_id))
+        ready = (
+            position == CorridorObservation.OUTSIDE
+            and self._side() == self.departure
+            and self.navigation.stopped_after_arrival(self.execution_id)
+        )
         request = ReleaseCorridor.Request(
-            corridor_id=self.corridor_id, robot_id=self.robot,
-            grant_id=self.grant_id, request_id=self.request_id,
+            corridor_id=self.corridor_id,
+            robot_id=self.robot,
+            grant_id=self.grant_id,
+            request_id=self.request_id,
         )
         result = self._service(self.release, request, ready)
         if result and result.accepted:

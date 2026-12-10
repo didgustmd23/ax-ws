@@ -61,15 +61,24 @@ class C2MessageInput:
         meta = message.meta
         if message.robot_id != self.robot_id:
             return self._pending(message, 'C2_ROBOT_MISMATCH')
-        if (meta.schema_version != 1 or meta.revision <= 0
-                or any(not isinstance(value, str) or not value.strip() or len(value) > 512
-                       for value in (meta.source_id, meta.source_session_id, message.camera))):
+        if (
+            meta.schema_version != 1
+            or meta.revision <= 0
+            or any(
+                not isinstance(value, str) or not value.strip() or len(value) > 512
+                for value in (meta.source_id, meta.source_session_id, message.camera)
+            )
+        ):
             return self._pending(message, 'C2_META_INVALID')
         # epoch 초의 float 비교에서 사라지는 1ns 차이도 원본 정수 시각으로 거절한다.
         stamp = message.stamp_ns
         header = meta.header.stamp.sec * 1_000_000_000 + meta.header.stamp.nanosec
-        if (type(now_ns) is not int or type(stamp) is not int
-                or not 0 < stamp <= now_ns or stamp != header):
+        if (
+            type(now_ns) is not int
+            or type(stamp) is not int
+            or not 0 < stamp <= now_ns
+            or stamp != header
+        ):
             return self._pending(message, 'C2_STAMP_INVALID')
         key = (meta.source_id, message.camera)
         previous = self.sources.get(key)
@@ -98,9 +107,15 @@ class C2MessageInput:
         # 물체 ID·질량·대응 MATCH를 C2 평면으로 만들지 않는다. 상대 소유 어댑터가 검증한다.
         adapted = self.adapter(message, context.inputs, context.max_text_len, frame=context.frame)
         return prepare_c2_candidates(
-            adapted, context.constraints, now_ns, robot_id=self.robot_id,
-            reachability=context.reachability, collision=context.collision, draft=context.draft,
-            ranker=self.ranker)
+            adapted,
+            context.constraints,
+            now_ns,
+            robot_id=self.robot_id,
+            reachability=context.reachability,
+            collision=context.collision,
+            draft=context.draft,
+            ranker=self.ranker,
+        )
 
     def _remember(self, key, previous, meta, stamp):
         if previous and previous[0] != meta.source_session_id:

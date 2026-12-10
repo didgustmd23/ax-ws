@@ -55,6 +55,13 @@ def setup_nodes(context):
     if bool(assignment_store) != bool(assignment_source):
         raise ValueError('assignment checks require both the D2 store path and exact source ID')
     remap = [(OPERATIONAL_TASK_TOPIC, task_topic)] if assignment_store else []
+    with_d4 = LaunchConfiguration('with_d4', default='false').perform(context).lower()
+    if with_d4 not in ('true', 'false'):
+        raise ValueError('with_d4 must be true or false')
+    if with_d4 == 'true' and task_topic != OPERATIONAL_TASK_TOPIC:
+        raise ValueError(
+            'with_d4=true requires the operational /ax/fleet/tasks topic; '
+            'development /ax/dev topics cannot grant operational authority')
     nodes = []
     for robot, model in zip(robot_ids, models):
         # 기본은 로봇별 A3·B3다. 상대 파트 노드나 안전 허용 설정은 변경하지 않는다.
@@ -100,6 +107,15 @@ def setup_nodes(context):
                 package='ax_grasp_planner', executable='candidate_publisher',
                 namespace=f'/ax/{robot}', name='candidate_publisher', output='screen',
                 parameters=[common]))
+    if with_d4 == 'true':
+        nodes.append(Node(
+            package='ax_d4', executable='d4_assignment_publisher',
+            name='d4_assignment_publisher', output='screen',
+            parameters=[{
+                'tasks_topic': task_topic,
+                'robot_ids': robot_ids,
+                'use_sim_time': True,
+            }]))
     if with_w3 == 'true':
         # D3는 전체 로봇을 받는 단일 원장이다.
         database = LaunchConfiguration('corridor_database', default='').perform(context)
@@ -144,6 +160,7 @@ def generate_launch_description():
                               choices=['false', 'true']),
         DeclareLaunchArgument('sim_world_name', default_value='ax_test'),
         DeclareLaunchArgument('arm_retraction_profiles_file', default_value=''),
+        DeclareLaunchArgument('with_d4', default_value='false'),
         DeclareLaunchArgument('corridor_database', default_value=''),
         DeclareLaunchArgument('grant_policy_file', default_value=''),
         DeclareLaunchArgument('fleet_tasks_topic', default_value=OPERATIONAL_TASK_TOPIC),

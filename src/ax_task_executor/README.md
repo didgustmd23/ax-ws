@@ -356,6 +356,15 @@ ROS_DOMAIN_ID와 같은 /clock을 사용한다. 기존 실행 중인 내 노드�
 ros2 launch ax_task_executor team_handoff.launch.py with_w3:=true
 ```
 
+운영 A3↔D4 assignment 확인까지 같은 실행 구성으로 연결하려면 `with_d4:=true`를 지정한다.
+이 옵션은 운영 입력 `/ax/fleet/tasks`에서만 D4 assignment publisher를 시작하며,
+`/ax/dev/...` 개발 토픽을 운영 권한 경로로 승격하지 않는다.
+
+```bash
+ros2 launch ax_task_executor team_handoff.launch.py with_d4:=true \
+  fleet_tasks_topic:=/ax/fleet/tasks
+```
+
 AX_1으로 명시한 로봇마다 C3 후보 게시 노드, 전체 로봇 목록을 받는 D3 노드 하나를 추가한다.
 `corridor_database`로 D3 원장 경로를 지정할 수 있다. 기본 실행은 기존 A3/B3만 유지한다.
 이 옵션은 C2/C4 입력·IK 검증기·D4 배정을 만들거나 B3/D3 승인값을 켜지 않는다.
@@ -412,8 +421,8 @@ python3 tools/tests/test_b3_b4_handoff_ros.py
 4. 취소 시 `authority.revoke(...)`를 먼저 호출한 뒤 철회 Topic·Action cancel을 보낸다.
    하위 종료 시 `authority.finish_goal(...)`, 배정 무효화 시 `authority.invalidate_assignment()`을 호출한다.
 
-**구현 범위:** 네 가지 명령 검사와 D4 응답 연결을 구현했다. 실제 C4 Goal 전송,
-lease FIRST/RENEW/grant/revoke Topic 발급기·영속 세대·재동기화 절차·실제 dispatcher는 아직 없다.
+**구현 범위:** 네 가지 명령 검사와 D4 응답 연결, lease FIRST/RENEW/grant/revoke Topic
+발급기·영속 세대·재동기화 절차·manipulation dispatcher 연결을 구현했다.
 모의 `CONFIRM_LOAD`는 위 API로 운영 권한을 만들지 않으므로, 노드를 실행하는 것만으로
 실제 명령이 허용되지 않는다. 이것을 피하려고 운영에서 `dev_allow`로 바꾸지 않는다.
 
@@ -522,7 +531,7 @@ ros2 run ax_task_executor lease_check --ros-args -p robot_id:=robot_1           
 | `PICK_AND_STOW`·`UNLOAD_AND_PLACE` | A3 조건부 실행 경로 구현. 기본 비활성(`enable_pick_and_place=false`) | C4 `ManipulateObject`(`/ax/<robot_id>/manipulation/execute`), lease, 물체별 보유·해제 관측 |
 | `RETRACT_ARM` | 조건부 구현. 기본 비활성(`enable_retract_arm=false`), 아래 2026-12-06 절 참고 | A4 `ProtectedArmTrajectory`(`/ax/<robot_id>/arm/execute_trajectory`, `AUTH_A3_LOCAL_TASK`), `joint_states`로 완료 확인 |
 | `CONFIRM_LOAD` | 조건부 STOWED·EMPTY 확인 구현. 기본은 기존 모의 실행 | 최신 유효 `load/state` 및 자기 A4 정차·잠금 확인 |
-| 배정 확인 | A3 요청·응답 대조·주기 확인·만료 및 오류 무효화 구현. D4 실제 응답은 미구현 | D4 `assignment_check/request·response` heartbeat |
+| 배정 확인 | A3 요청·응답 대조·주기 확인·만료 및 오류 무효화 구현. `with_d4:=true`일 때 D4 publisher를 연결하되, 개발 `/ax/dev` 입력은 운영 권한으로 간주하지 않음 | D4 `assignment_check/request·response` heartbeat 및 D2 운영 `/ax/fleet/tasks` |
 
 `team_handoff.launch.py enable_pick_and_place:=true`로 AX1의 실행 경로를 열 수 있다.
 신선한 D2 인계 상태, D4 배정 확인, PICK·PLACE 실행 ID에 위임된 예산이 모두 필요하다.

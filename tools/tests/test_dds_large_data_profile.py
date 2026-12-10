@@ -128,7 +128,11 @@ class LaunchScopeTest(unittest.TestCase):
         from launch import LaunchContext
 
         context = LaunchContext()
-        context.launch_configurations.update({'robot_ids': 'robot_1,robot_2', 'tool': 'epick'})
+        # setup()을 직접 호출하므로 generate_launch_description의 기본값도 함께 주입한다.
+        context.launch_configurations.update({
+            'robot_ids': 'robot_1,robot_2', 'tool': 'epick', 'process_cameras': 'true',
+            'lazy_rgb': 'false', 'lazy_arm_rgbd': 'false',
+        })
         lookup = share_with_src_description(SENSORS.get_package_share_directory)
 
         with patch.object(SENSORS, 'get_package_share_directory', side_effect=lookup):

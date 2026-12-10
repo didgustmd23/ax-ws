@@ -57,27 +57,34 @@ def setup_nodes(context):
     execute_post_contact = LaunchConfiguration('execute_post_contact').perform(context) == 'true'
     if reload_trajectories and not task_topic.startswith('/ax/dev/'):
         raise ValueError('Reloading trajectories requires a development task topic')
-    if execute_post_contact and not (task_topic.startswith('/ax/dev/') and trajectories and with_c4):
+    if execute_post_contact and not (
+            task_topic.startswith('/ax/dev/') and trajectories and with_c4):
         raise ValueError('Post-contact execution requires a development C4 trajectory catalog')
     surface_evidence = LaunchConfiguration('gazebo_surface_evidence_dir').perform(context)
     candidate_drafts = LaunchConfiguration('gazebo_candidate_drafts_dir').perform(context)
     ranking_model = LaunchConfiguration('c3_ranking_model_dir').perform(context)
     association_boxes = LaunchConfiguration('gazebo_association_boxes').perform(context)
     association_map_info = LaunchConfiguration('gazebo_association_map_info').perform(context)
-    if (association_boxes or association_map_info) and not (association_boxes and association_map_info and surface_evidence):
-        raise ValueError('Gazebo association needs box geometry, map metadata and surface evidence')
+    if (association_boxes or association_map_info) and not (
+            association_boxes and association_map_info and surface_evidence):
+        raise ValueError(
+            'Gazebo association needs box geometry, map metadata and surface evidence')
     if candidate_drafts and not surface_evidence:
         raise ValueError('Gazebo geometry drafts need surface evidence')
     candidate_env = {}
     if surface_evidence:
         if not task_topic.startswith('/ax/dev/') or with_w3 != 'true':
-            raise ValueError('Prepared Gazebo surface evidence requires the development candidate nodes')
+            raise ValueError(
+                'Prepared Gazebo surface evidence requires the development candidate nodes')
         adapter_path = Path(get_package_prefix('ax_perception')) / 'lib' / 'ax_perception'
         inherited = os.environ.get('PYTHONPATH', '')
         candidate_env['PYTHONPATH'] = os.pathsep.join(filter(None, (str(adapter_path), inherited)))
-    arm_timing = {key: float(LaunchConfiguration(key).perform(context))
-                  for key in ('retraction_duration_s', 'retraction_timeout_s', 'pick_and_place_timeout_s')
-                  if LaunchConfiguration(key).perform(context)}
+    timing_keys = ('retraction_duration_s', 'retraction_timeout_s',
+                   'pick_and_place_timeout_s')
+    arm_timing = {
+        key: float(LaunchConfiguration(key).perform(context))
+        for key in timing_keys if LaunchConfiguration(key).perform(context)
+    }
     if bool(assignment_store) != bool(assignment_source):
         raise ValueError('assignment checks require both the D2 store path and exact source ID')
     remap = [(OPERATIONAL_TASK_TOPIC, task_topic)] if assignment_store else []
@@ -95,10 +102,13 @@ def setup_nodes(context):
         arm = profiles.get(robot)
         retraction = {}
         if arm is not None:
-            retraction = dict(enable_retract_arm=True, retraction_pose_approved=True,
-                              retraction_joint_names=list(arm.names),
-                              retraction_joint_positions=list(map(float, arm.positions)),
-                              retraction_position_tolerance_rad=float(arm.tolerance))
+            retraction = {
+                'enable_retract_arm': True,
+                'retraction_pose_approved': True,
+                'retraction_joint_names': list(arm.names),
+                'retraction_joint_positions': list(map(float, arm.positions)),
+                'retraction_position_tolerance_rad': float(arm.tolerance),
+            }
         # 상대가 Gazebo 시각으로 보낸 stamp를 벽시계와 비교하지 않도록 내 노드의 시계를 맞춘다.
         nodes.extend([
             Node(package='ax_task_executor', executable='local_task_executor',
@@ -121,13 +131,15 @@ def setup_nodes(context):
                 remappings=remap,
                 parameters=[dict(common, cargo_geometry_file=cargo_geometry,
                                  complete_cargo_geometry=complete_geometry == 'true',
-                                 world_name=LaunchConfiguration('sim_world_name').perform(context))]))
+                                 world_name=LaunchConfiguration(
+                                     'sim_world_name').perform(context))]))
         if with_c4 and model == 'AX_1':
             nodes.append(Node(
                 package='ax_c4', executable='manipulate_object_server',
                 namespace=f'/ax/{robot}', name='manipulate_object_server', output='screen',
                 remappings=remap, parameters=[dict(common, mock_execution=False,
-                                                   reload_verified_trajectories=reload_trajectories,
+                                                   reload_verified_trajectories=
+                                                   reload_trajectories,
                                                    execute_post_contact=execute_post_contact,
                                                    verified_trajectories_file=trajectories)]))
         if with_w3 == 'true' and model == 'AX_1':
@@ -183,8 +195,11 @@ def generate_launch_description():
         DeclareLaunchArgument('with_w3', default_value='false'),
         DeclareLaunchArgument('with_c4', default_value='false', choices=['false', 'true']),
         DeclareLaunchArgument('c4_verified_trajectories_file', default_value=''),
-        DeclareLaunchArgument('reload_verified_trajectories', default_value='false', choices=['false', 'true']),
-        DeclareLaunchArgument('execute_post_contact', default_value='false', choices=['false', 'true']),
+        DeclareLaunchArgument(
+            'reload_verified_trajectories', default_value='false',
+            choices=['false', 'true']),
+        DeclareLaunchArgument(
+            'execute_post_contact', default_value='false', choices=['false', 'true']),
         DeclareLaunchArgument('gazebo_surface_evidence_dir', default_value=''),
         DeclareLaunchArgument('gazebo_candidate_drafts_dir', default_value=''),
         DeclareLaunchArgument('c3_ranking_model_dir', default_value=''),

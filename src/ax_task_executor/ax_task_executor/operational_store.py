@@ -115,8 +115,9 @@ class OperationalStore:
                      AND json_extract(request, '$.execution.assignment_generation')=?
                      AND json_extract(request, '$.execution.transfer_id')=?
                    ORDER BY rowid DESC LIMIT 1""",
-                (self.robot_id, execution.task_id, execution.task_revision, execution.assignment_id,
-                 execution.assignment_generation, execution.transfer_id)).fetchone()
+                (self.robot_id, execution.task_id, execution.task_revision,
+                 execution.assignment_id, execution.assignment_generation,
+                 execution.transfer_id)).fetchone()
             return None if row is None else json.loads(row[0]).get('load_state')
 
     def finish(self, execution_id, phase, result):

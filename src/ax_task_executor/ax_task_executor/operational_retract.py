@@ -74,7 +74,8 @@ def checked_request(request):
         if (not ref.transfer_id or not re.fullmatch(r'robot_[1-4]', request.peer_robot_id)
                 or not request.object_id or request.inventory_revision <= 0
                 or not request.source_location_id or request.source_location_revision <= 0
-                or not request.destination_location_id or request.destination_location_revision <= 0):
+                or not request.destination_location_id
+                or request.destination_location_revision <= 0):
             raise ValueError('transfer request requires peer, object and location revisions')
         for pose, frame in zip((request.pick_pose, request.place_pose), frames):
             p, q = pose.pose.position, pose.pose.orientation
@@ -95,8 +96,9 @@ def checked_request(request):
     else:
         if request.pick_pose != PoseStamped() or request.place_pose != PoseStamped():
             raise ValueError('non-manipulation actions do not take target poses')
-        if request.task_kind in HANDOFF_CHECKS and (not ref.transfer_id or not request.peer_robot_id
-                                                    or not request.object_id):
+        if (request.task_kind in HANDOFF_CHECKS and
+                (not ref.transfer_id or not request.peer_robot_id
+                 or not request.object_id)):
             raise ValueError('handoff observation requires a transfer, peer and object')
     for name, prefix in (('task_id', 'task-'), ('assignment_id', 'asg-'),
                          ('root_execution_id', 'exec-')):
@@ -175,8 +177,10 @@ class OperationalRetract:
             node.create_subscription(ActuationState, f'/ax/{node.robot_id}/safety/actuation_state',
                                      self.inputs.on_stop, qos)
             if self.manipulation_enabled or self.handoff_enabled:
-                node.create_subscription(ToolHoldState, f'/ax/{node.robot_id}/manipulation/hold_state',
-                                         self.inputs.on_hold, qos)
+                node.create_subscription(
+                    ToolHoldState,
+                    f'/ax/{node.robot_id}/manipulation/hold_state',
+                    self.inputs.on_hold, qos)
             if self.handoff_enabled:
                 node.create_subscription(LoadState, f'/ax/{node.robot_id}/load/state',
                                          self.inputs.on_load, qos)
@@ -221,7 +225,8 @@ class OperationalRetract:
                     await self.pause()
             if not replay and (self.closed or self.failed or not self.inputs.matches(request)):
                 self.node.get_logger().warn(
-                    f'Operational goal rejected: no matching fleet state for {request.execution.step_key}')
+                    'Operational goal rejected: no matching fleet state for '
+                    f'{request.execution.step_key}')
                 return GoalResponse.REJECT
             if self.node.store.contains(request.execution.execution_id):
                 return GoalResponse.REJECT
@@ -482,21 +487,24 @@ class OperationalRetract:
             with self.node.authority.lock:
                 assignment = self.node.authority.assignment
             ref = request.execution
-            if assignment != (ref.assignment_id, ref.assignment_generation) or not self.inputs.matches(request):
+            if (assignment != (ref.assignment_id, ref.assignment_generation)
+                    or not self.inputs.matches(request)):
                 return task_result(ResultStatus.UNCERTAIN, 'ASSIGNMENT_STALE')
             if self.inputs.stopped_after(started, ros_ns, handoff_locked=True):
                 if locking:
                     return task_result(ResultStatus.SUCCEEDED)
                 if unlocking and not transport_unlock:
                     if (self.node.arm_retraction_evidence().state == 'RETRACTED'
-                            and self.inputs.confirms_hold(request.object_id, ToolHoldState.RELEASED,
-                                                          ros_ns, started, None)):
+                            and self.inputs.confirms_hold(
+                                request.object_id, ToolHoldState.RELEASED,
+                                ros_ns, started, None)):
                         self.phase(ref, 'UNLOCKING', handle)
                         return task_result(ResultStatus.SUCCEEDED)
                     await self.pause()
                     continue
                 load = self.inputs.load_state_after(request.object_id, started, ros_ns)
-                if load in (LoadState.STOWED, LoadState.EMPTY) and (not unlocking or load == expected_load):
+                if (load in (LoadState.STOWED, LoadState.EMPTY)
+                        and (not unlocking or load == expected_load)):
                     if unlocking:
                         self.phase(ref, 'UNLOCKING', handle)
                     result = task_result(ResultStatus.SUCCEEDED)
@@ -513,16 +521,20 @@ class OperationalRetract:
         end = started_task + self.manipulation_timeout
         stowing = request.task_kind == ExecuteLocalTask.Goal.PICK_AND_STOW
         for operation, pose, expected, phase in (
-                ('PICK', request.pick_pose, ToolHoldState.HELD, 'PICKING' if stowing else 'UNLOADING'),
-                ('PLACE', request.place_pose, ToolHoldState.RELEASED, 'STOWING' if stowing else 'PLACING')):
+                ('PICK', request.pick_pose, ToolHoldState.HELD,
+                 'PICKING' if stowing else 'UNLOADING'),
+                ('PLACE', request.place_pose, ToolHoldState.RELEASED,
+                 'STOWING' if stowing else 'PLACING')):
             if self.cancel_requested(handle):
                 aggregate.status = ResultStatus(
-                    outcome=ResultStatus.UNCERTAIN if operation == 'PLACE' else ResultStatus.CANCELED)
+                    outcome=(ResultStatus.UNCERTAIN if operation == 'PLACE'
+                             else ResultStatus.CANCELED))
                 return aggregate
             if (self.failed or not self.inputs.matches(request)
                     or not self.manipulation.server_is_ready() or time.monotonic() >= end):
                 aggregate.status = ResultStatus(
-                    outcome=ResultStatus.UNCERTAIN if operation == 'PLACE' else ResultStatus.FAILED,
+                    outcome=(ResultStatus.UNCERTAIN if operation == 'PLACE'
+                             else ResultStatus.FAILED),
                     error_code='AUTHORITY_INVALID')
                 return aggregate
             child = deepcopy(request.execution)

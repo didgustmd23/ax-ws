@@ -78,8 +78,9 @@ class OperationalInputs:
                     or self._stamp(message.meta) <= ros_ns
                     or not 0 <= self.clock() - received < 0.5
                     or not self._fresh(message.meta, 500_000_000, 1)
-                    or message.source not in (LoadState.SOURCE_SENSOR, LoadState.SOURCE_GROUND_TRUTH,
-                                              LoadState.SOURCE_COMBINED)):
+                    or message.source not in (
+                        LoadState.SOURCE_SENSOR, LoadState.SOURCE_GROUND_TRUTH,
+                        LoadState.SOURCE_COMBINED)):
                 return LoadState.UNKNOWN
             if message.state == LoadState.STOWED and not message.in_zone:
                 return LoadState.UNKNOWN
@@ -104,11 +105,13 @@ class OperationalInputs:
                 return False
             message, received = value
             current = (message.meta.source_session_id, message.meta.revision)
-            return (current != previous and message.object_id == object_id and message.state == state
-                    and bool(message.evidence) and not message.evidence.startswith('MOCK')
-                    and self._fresh(message.meta, 500_000_000, 1)
-                    and self._stamp(message.meta) > after_ns
-                    and received > after_wall and 0 <= self.clock() - received < 0.5)
+            return (
+                current != previous and message.object_id == object_id
+                and message.state == state and bool(message.evidence)
+                and not message.evidence.startswith('MOCK')
+                and self._fresh(message.meta, 500_000_000, 1)
+                and self._stamp(message.meta) > after_ns
+                and received > after_wall and 0 <= self.clock() - received < 0.5)
 
     def matches(self, request, *, pending_transfer=False):
         """현재 작업·배정·역할·상대 로봇이 Goal과 맞는지 수락과 실행 중에 확인합니다."""
@@ -128,12 +131,16 @@ class OperationalInputs:
             peer_ok = (request.peer_robot_id == task.transporter_robot_id
                        if request.peer_robot_id else not ref.transfer_id)
             role_ok = task.manipulator_robot_id == self.robot_id
-            handoff_phases = ((GroupTaskStatus.TRANSFER_UNKNOWN,) if pending_transfer else
-                              (GroupTaskStatus.TRANSFER_LOCKED, GroupTaskStatus.TRANSFER_IN_PROGRESS))
+            handoff_phases = (
+                (GroupTaskStatus.TRANSFER_UNKNOWN,) if pending_transfer else (
+                    GroupTaskStatus.TRANSFER_LOCKED,
+                    GroupTaskStatus.TRANSFER_IN_PROGRESS))
             if ref.operation in ('LOCK_HANDOFF', 'UNLOCK_HANDOFF', 'CONFIRM_LOAD'):
                 transporter = self.robot_id == task.transporter_robot_id
                 role_ok = transporter or (role_ok and ref.operation != 'CONFIRM_LOAD')
-                expected_peer = task.manipulator_robot_id if transporter else task.transporter_robot_id
+                expected_peer = (
+                    task.manipulator_robot_id if transporter
+                    else task.transporter_robot_id)
                 peer_ok = (bool(expected_peer) and request.peer_robot_id == expected_peer
                            and task.object_id == request.object_id)
                 if ref.operation == 'LOCK_HANDOFF':

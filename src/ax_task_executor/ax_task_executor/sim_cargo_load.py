@@ -39,7 +39,7 @@ def rotation(quaternion):
 
 
 def cargo_bounds(robot, box, size, cargo_transform):
-    corners = np.array(list(product(*(tuple((-side / 2, side / 2)) for side in size))))
+    corners = np.array(list(product(*((-side / 2, side / 2) for side in size))))
     r = rotation(robot.orientation)
     origin = np.array([robot.position.x, robot.position.y, robot.position.z])
     center = np.array([box.position.x, box.position.y, box.position.z])
@@ -73,7 +73,8 @@ class SimCargoLoad(Node):
                 or not all(isinstance(size, list) and len(size) == 3
                            and all(type(side) in (int, float) and math.isfinite(side) and side > 0
                                    for side in size) for size in self.geometry.values())):
-            raise ValueError('cargo geometry must map exact model names to a positive XYZ box size')
+            raise ValueError(
+                'cargo geometry must map exact model names to a positive XYZ box size')
         self.session, self.revision, self.previous = uuid4().hex, 0, None
         self.last_ros_ns = 0
         self.lock = Lock()
@@ -130,8 +131,10 @@ class SimCargoLoad(Node):
                     and 0 <= wall - received < 3
                     and 0 < stamp_ns(snapshot.meta.header.stamp) <= ros.nanoseconds
                     and ros.nanoseconds - stamp_ns(snapshot.meta.header.stamp) < 3_000_000_000):
-                active = [task for task in snapshot.tasks if task.transporter_robot_id == self.robot
-                          and task.state in (GroupTaskStatus.ASSIGNED, GroupTaskStatus.RUNNING)]
+                active = [
+                    task for task in snapshot.tasks
+                    if task.transporter_robot_id == self.robot
+                    and task.state in (GroupTaskStatus.ASSIGNED, GroupTaskStatus.RUNNING)]
                 if len(active) == 1:
                     message.object_id = active[0].object_id
         if message.object_id in self.geometry and poses is not None:
@@ -168,7 +171,9 @@ class SimCargoLoad(Node):
                     pass
                 if message.state in (LoadState.STOWED, LoadState.EMPTY):
                     message.meta.valid = True
-        fields = (message.object_id, message.state, message.source, message.contact, message.in_zone)
+        fields = (
+            message.object_id, message.state, message.source,
+            message.contact, message.in_zone)
         if fields != self.previous:
             self.revision += 1
             self.previous = fields

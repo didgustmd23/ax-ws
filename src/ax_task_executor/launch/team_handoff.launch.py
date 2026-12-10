@@ -1,6 +1,6 @@
 """김성민 담당 노드를 상대 파트의 공통 경로에 연결해 실행합니다."""
-from pathlib import Path
 import os
+from pathlib import Path
 
 from ament_index_python.packages import get_package_prefix, get_package_share_directory
 from ax_corridor_manager.task_inputs import checked_task_topic, OPERATIONAL_TASK_TOPIC
@@ -33,14 +33,17 @@ def setup_nodes(context):
                               / 'config' / 'ax_warehouse_regions.json')
     region_revision = load_regions(region_path)['map_revision']
     if region_revision != revision:
-        raise ValueError(f'regions_file map_revision={region_revision} does not match launch map_revision={revision}')
+        raise ValueError(
+            f'regions_file map_revision={region_revision} does not match '
+            f'launch map_revision={revision}')
     with_w3 = LaunchConfiguration('with_w3', default='false').perform(context).lower()
     if with_w3 not in ('true', 'false'):
         raise ValueError('with_w3 must be true or false')
     manipulation = LaunchConfiguration('enable_pick_and_place', default='false').perform(context)
     handoff_checks = LaunchConfiguration('enable_handoff_checks', default='false').perform(context)
     cargo_geometry = LaunchConfiguration('sim_cargo_geometry_file', default='').perform(context)
-    complete_geometry = LaunchConfiguration('sim_complete_cargo_geometry', default='false').perform(context)
+    complete_geometry = LaunchConfiguration(
+        'sim_complete_cargo_geometry', default='false').perform(context)
     arm_file = LaunchConfiguration('arm_retraction_profiles_file', default='').perform(context)
     profiles = load_retraction_profiles(arm_file, robot_ids) if arm_file else {}
     if any(robot in profiles and model != 'AX_1' for robot, model in zip(robot_ids, models)):
@@ -53,7 +56,8 @@ def setup_nodes(context):
     assignment_source = LaunchConfiguration('assignment_fleet_source').perform(context)
     with_c4 = LaunchConfiguration('with_c4').perform(context) == 'true'
     trajectories = LaunchConfiguration('c4_verified_trajectories_file').perform(context)
-    reload_trajectories = LaunchConfiguration('reload_verified_trajectories').perform(context) == 'true'
+    reload_trajectories = LaunchConfiguration(
+        'reload_verified_trajectories').perform(context) == 'true'
     execute_post_contact = LaunchConfiguration('execute_post_contact').perform(context) == 'true'
     if reload_trajectories and not task_topic.startswith('/ax/dev/'):
         raise ValueError('Reloading trajectories requires a development task topic')
@@ -137,11 +141,13 @@ def setup_nodes(context):
             nodes.append(Node(
                 package='ax_c4', executable='manipulate_object_server',
                 namespace=f'/ax/{robot}', name='manipulate_object_server', output='screen',
-                remappings=remap, parameters=[dict(common, mock_execution=False,
-                                                   reload_verified_trajectories=
-                                                   reload_trajectories,
-                                                   execute_post_contact=execute_post_contact,
-                                                   verified_trajectories_file=trajectories)]))
+                remappings=remap,
+                parameters=[dict(
+                    common,
+                    mock_execution=False,
+                    reload_verified_trajectories=reload_trajectories,
+                    execute_post_contact=execute_post_contact,
+                    verified_trajectories_file=trajectories)]))
         if with_w3 == 'true' and model == 'AX_1':
             # C3는 조작 역할 모델에만 시작한다. 실제 C2/C4 호출·검증기가 없으면 후보는 비어 있다.
             nodes.append(Node(

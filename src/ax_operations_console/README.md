@@ -97,6 +97,18 @@ python3 -m pytest tools/tests/test_console_state.py tools/tests/test_console_con
 
 `test_console_web.py`는 node로 문법을 검사하고 가짜 DOM 렌더 점검을 한다(브라우저 대체 아님, node가 없으면 실패).
 
+
+Ubuntu/WSL에서는 다음처럼 사용자 범위 Node.js LTS를 설치한다. sudo 권한이 필요한
+apt 설치 대신 nvm을 사용하므로 Windows Python venv와 독립적이다.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
+export NVM_DIR="$HOME/.nvm"
+source "$NVM_DIR/nvm.sh"
+nvm install --lts
+nvm alias default 'lts/*'
+```
+
 `test_console_ros.py`는 ROS_DOMAIN_ID 60~69 중 빈 곳을 잡는다.
 렌더링은 자동 시험이 없으므로 사람이 브라우저로 확인한다.
 
